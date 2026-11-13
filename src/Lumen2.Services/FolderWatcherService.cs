@@ -43,6 +43,17 @@ public sealed class FolderWatcherService : IDisposable
         }
     }
 
+    internal int PendingTimerCount
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _pendingTimers.Count;
+            }
+        }
+    }
+
     /// <summary>
     /// Starts watching <paramref name="folderPath"/> for new or renamed supported media files.
     /// </summary>
@@ -243,17 +254,13 @@ public sealed class FolderWatcherService : IDisposable
         }
 
         PendingDebounce? pending;
-        bool shouldEmit;
+        bool shouldEmit = false;
 
         lock (_lock)
         {
             if (_pendingTimers.Remove(fullPath, out pending))
             {
                 shouldEmit = !_disposed && _activeWatchers.Contains(pending.Watcher);
-            }
-            else
-            {
-                shouldEmit = false;
             }
         }
 

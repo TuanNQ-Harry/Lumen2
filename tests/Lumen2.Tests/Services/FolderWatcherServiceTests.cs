@@ -64,25 +64,34 @@ public sealed class FolderWatcherServiceTests : IDisposable
     [Fact]
     public async Task UnwatchFolder_CancelsImmediateRaceAndPostTimerPendingDebounceAndHandlesDriveRoot()
     {
-        using var watcher = new FolderWatcherService(TimeSpan.FromMilliseconds(250));
+        using var watcher = new FolderWatcherService(TimeSpan.FromMilliseconds(1000));
         int firedCount = 0;
         watcher.FileAdded += _ => Interlocked.Increment(ref firedCount);
 
-        // (a) Immediate unwatch right after file creation (pre-timer / in-flight callback race).
+        // (a) Immediate synchronous unwatch right after file creation (pre-timer / in-flight callback race).
         watcher.WatchFolder(_watchDir);
         string immediateFile = Path.Combine(_watchDir, "cancelled_immediate.mp4");
-        await File.WriteAllTextAsync(immediateFile, "media");
+        File.WriteAllText(immediateFile, "media");
         watcher.UnwatchFolder(_watchDir);
-        await Task.Delay(350);
+        watcher.PendingTimerCount.Should().Be(0);
+        await Task.Delay(1100);
         firedCount.Should().Be(0);
 
-        // (b) Post-timer-scheduled cancellation: wait briefly so OS watcher schedules debounce timer, then unwatch.
+        // (b) Post-timer-scheduled cancellation: wait deterministically until debounce timer is scheduled, then unwatch.
         watcher.WatchFolder(_watchDir);
         string delayedFile = Path.Combine(_watchDir, "cancelled_pending_timer.mp4");
-        await File.WriteAllTextAsync(delayedFile, "media");
-        await Task.Delay(60);
+        File.WriteAllText(delayedFile, "media");
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (watcher.PendingTimerCount == 0 && sw.ElapsedMilliseconds < 750)
+        {
+            await Task.Delay(10);
+        }
+
+        watcher.PendingTimerCount.Should().BeGreaterThan(0);
         watcher.UnwatchFolder(_watchDir);
-        await Task.Delay(350);
+        watcher.PendingTimerCount.Should().Be(0);
+        await Task.Delay(1100);
         firedCount.Should().Be(0);
 
         // Drive root path ("C:\\") must normalize cleanly without double-backslash prefix issues.
