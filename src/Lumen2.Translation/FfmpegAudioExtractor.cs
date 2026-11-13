@@ -1,0 +1,264 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+
+namespace Lumen2.Translation;
+
+/// <summary>
+/// Extracts 16 kHz mono IEEE 32-bit float PCM directly from FFmpeg stdout (<c>-f f32le</c>)
+/// using <see cref="ProcessStartInfo.ArgumentList"/>, concurrent stderr draining, and tree-kill cancellation.
+/// </summary>
+public sealed class FfmpegAudioExtractor : IAudioExtractor
+{
+    public const int TargetSampleRateHz = 16_000;
+    private const int StdoutReadBufferSize = 32_768;
+
+    private readonly Lazy<string?> _ffmpegPath;
+
+    /// <summary>
+    /// Initializes a new <see cref="FfmpegAudioExtractor"/> with an optional explicit FFmpeg executable path.
+    /// </summary>
+    public FfmpegAudioExtractor(string? ffmpegPath = null)
+    {
+        _ffmpegPath = string.IsNullOrWhiteSpace(ffmpegPath)
+            ? new Lazy<string?>(FindFfmpegExecutable)
+            : new Lazy<string?>(() => ffmpegPath);
+    }
+
+    /// <summary>Gets the resolved path to <c>ffmpeg.exe</c>, or <see langword="null"/> if not found.</summary>
+    public string? ResolvedFfmpegPath => _ffmpegPath.Value;
+
+    /// <summary>
+    /// Builds safe FFmpeg CLI argument tokens for <see cref="ProcessStartInfo.ArgumentList"/>
+    /// outputting raw 16 kHz mono float32 PCM to <c>pipe:1</c> without gain modification.
+    /// </summary>
+    public static IReadOnlyList<string> BuildArguments(string mediaPath, TimeSpan start, TimeSpan duration)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(mediaPath);
+        ArgumentOutOfRangeException.ThrowIfLessThan(start, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(duration, TimeSpan.Zero);
+
+        return
+        [
+            "-nostdin",
+            "-v",
+            "error",
+            "-ss",
+            start.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture),
+            "-t",
+            duration.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture),
+            "-i",
+            mediaPath,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            TargetSampleRateHz.ToString(CultureInfo.InvariantCulture),
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "pipe:1"
+        ];
+    }
+
+    /// <summary>
+    /// Converts raw little-endian 32-bit float PCM bytes into a managed <see cref="float"/> array.
+    /// </summary>
+    public static float[] BytesToFloatPcm(ReadOnlySpan<byte> rawBytes)
+    {
+        int alignedByteLength = rawBytes.Length & ~3;
+        if (alignedByteLength == 0)
+        {
+            return [];
+        }
+
+        return MemoryMarshal.Cast<byte, float>(rawBytes[..alignedByteLength]).ToArray();
+    }
+
+    /// <inheritdoc />
+    public async Task<float[]> ExtractPcm16kMonoAsync(
+        string mediaPath,
+        TimeSpan start,
+        TimeSpan duration,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(mediaPath);
+        ct.ThrowIfCancellationRequested();
+
+        if (!File.Exists(mediaPath))
+        {
+            throw new FileNotFoundException("Media file not found for audio extraction.", mediaPath);
+        }
+
+        string ffmpeg = _ffmpegPath.Value
+            ?? throw new FileNotFoundException("ffmpeg.exe could not be located on PATH or standard install paths.", "ffmpeg.exe");
+
+        IReadOnlyList<string> args = BuildArguments(mediaPath, start, duration);
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = ffmpeg,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = false
+        };
+
+        foreach (string arg in args)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
+        using var process = new Process { StartInfo = startInfo };
+        if (!process.Start())
+        {
+            throw new InvalidOperationException("Failed to start ffmpeg.exe process.");
+        }
+
+        using CancellationTokenRegistration cancelRegistration = ct.Register(
+            static state => TryKillProcessTree((Process)state!),
+            process);
+
+        // Drain stderr concurrently without cancellation token so the pipe closes naturally on exit/kill.
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+        byte[] rawBytes;
+        string stderr;
+        try
+        {
+            rawBytes = await ReadStdoutBytesAsync(process.StandardOutput.BaseStream, ct).ConfigureAwait(false);
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
+            stderr = (await stderrTask.ConfigureAwait(false)).Trim();
+        }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            TryKillProcessTree(process);
+            throw new OperationCanceledException(ct);
+        }
+        catch
+        {
+            TryKillProcessTree(process);
+            throw;
+        }
+        finally
+        {
+            await ObserveQuietlyAsync(stderrTask).ConfigureAwait(false);
+        }
+
+        ct.ThrowIfCancellationRequested();
+
+        if (process.ExitCode != 0)
+        {
+            throw new InvalidOperationException(
+                string.IsNullOrEmpty(stderr)
+                    ? $"ffmpeg exited with code {process.ExitCode}."
+                    : $"ffmpeg exited with code {process.ExitCode}: {stderr}");
+        }
+
+        return BytesToFloatPcm(rawBytes);
+    }
+
+    /// <summary>
+    /// Locates <c>ffmpeg.exe</c> across the application directory, <c>C:\ffmpeg\bin</c>, local app data, and <c>PATH</c>.
+    /// </summary>
+    public static string? FindFfmpegExecutable()
+    {
+        const string executableName = "ffmpeg.exe";
+        string[] directCandidates =
+        [
+            Path.Combine(AppContext.BaseDirectory, executableName),
+            Path.Combine(@"C:\ffmpeg\bin", executableName),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ffmpeg", executableName)
+        ];
+
+        foreach (string candidate in directCandidates)
+        {
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrWhiteSpace(pathEnv))
+        {
+            return null;
+        }
+
+        foreach (string segment in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            try
+            {
+                string candidate = Path.Combine(segment.Trim('"'), executableName);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
+            {
+                // Skip malformed PATH entries safely.
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task<byte[]> ReadStdoutBytesAsync(Stream stdoutStream, CancellationToken ct)
+    {
+        using var output = new MemoryStream();
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(StdoutReadBufferSize);
+        try
+        {
+            while (true)
+            {
+                int read = await stdoutStream.ReadAsync(buffer.AsMemory(0, StdoutReadBufferSize), ct).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                output.Write(buffer, 0, read);
+            }
+
+            return output.ToArray();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static async Task ObserveQuietlyAsync(Task<string> task)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch
+        {
+            // Ignore pipe error during cancellation cleanup.
+        }
+    }
+
+    private static void TryKillProcessTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // Process already exited.
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // Process terminating concurrently.
+        }
+    }
+}
