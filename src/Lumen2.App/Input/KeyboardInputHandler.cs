@@ -1,0 +1,269 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using Lumen2.App.ViewModels;
+using Lumen2.App.Views;
+
+namespace Lumen2.App.Input;
+
+/// <summary>Routes keyboard shortcuts and photo/video navigation keys cleanly through <see cref="MainViewModel"/>.</summary>
+public sealed class KeyboardInputHandler
+{
+    private readonly MainViewModel _vm;
+    private readonly Func<PhotoViewer?>? _photoViewerProvider;
+
+    /// <summary>Creates a keyboard shortcut router for <paramref name="viewModel"/>.</summary>
+    public KeyboardInputHandler(MainViewModel viewModel, Func<PhotoViewer?>? photoViewerProvider = null)
+    {
+        ArgumentNullException.ThrowIfNull(viewModel);
+        _vm = viewModel;
+        _photoViewerProvider = photoViewerProvider;
+    }
+
+    /// <summary>Handles WPF KeyDown events from the main window or fullscreen overlay.</summary>
+    public void OnKeyDown(object sender, KeyEventArgs e)
+    {
+        ArgumentNullException.ThrowIfNull(e);
+        var isTextFocused = Keyboard.FocusedElement is TextBox;
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (HandleKey(key, Keyboard.Modifiers, isTextFocused))
+        {
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>Processes a key gesture deterministically (testable without an active Win32 focus loop).</summary>
+    public bool HandleKey(Key key, ModifierKeys modifiers, bool isTextInputFocused = false)
+    {
+        if (isTextInputFocused && key != Key.Escape)
+        {
+            return false;
+        }
+
+        if (modifiers == ModifierKeys.Control)
+        {
+            return HandleControlShortcut(key);
+        }
+
+        if (modifiers == ModifierKeys.Alt && key == Key.Enter)
+        {
+            _vm.ToggleFullscreenCommand.Execute(null);
+            return true;
+        }
+
+        if (modifiers is not (ModifierKeys.None or ModifierKeys.Shift))
+        {
+            return false;
+        }
+
+        if (modifiers == ModifierKeys.None && TryGetFavoriteSlot(key, out var slot))
+        {
+            _ = _vm.Playlist.MoveToFavoriteSlotAsync(slot);
+            return true;
+        }
+
+        return HandleUnmodifiedKey(key, modifiers);
+    }
+
+    private bool HandleControlShortcut(Key key)
+    {
+        switch (key)
+        {
+            case Key.Z:
+                _vm.Playlist.ExecuteUndo();
+                return true;
+            case Key.O:
+                _vm.OpenFolderCommand.Execute(null);
+                return true;
+            case Key.U:
+                _vm.OpenUrlCommand.Execute(null);
+                return true;
+            case Key.OemComma:
+                _vm.OpenSettingsCommand.Execute(null);
+                return true;
+            case Key.Left:
+                _vm.Playback.SeekRelative(-30);
+                return true;
+            case Key.Right:
+                _vm.Playback.SeekRelative(30);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private bool HandleUnmodifiedKey(Key key, ModifierKeys modifiers)
+    {
+        var cfg = _vm.ConfigService.GetSnapshot();
+        var photoViewer = _photoViewerProvider?.Invoke();
+
+        switch (key)
+        {
+            case Key.T:
+                _vm.ToggleLiveTranslationCommand.Execute(null);
+                return true;
+            case Key.Space:
+            case Key.K:
+                _vm.TogglePlayPauseCommand.Execute(null);
+                return true;
+            case Key.S:
+                _vm.StopCommand.Execute(null);
+                return true;
+            case Key.Escape:
+                if (_vm.IsFullscreen)
+                {
+                    _vm.IsFullscreen = false;
+                }
+                else if (_vm.IsThumbnailGridVisible)
+                {
+                    _vm.IsThumbnailGridVisible = false;
+                }
+                else
+                {
+                    _vm.StopCommand.Execute(null);
+                }
+
+                return true;
+            case Key.Left:
+                if (_vm.IsPhotoMode)
+                {
+                    _vm.PreviousCommand.Execute(null);
+                }
+                else
+                {
+                    _vm.Playback.SeekRelative(modifiers == ModifierKeys.Shift ? -1 : -cfg.SeekSeconds);
+                }
+
+                return true;
+            case Key.Right:
+                if (_vm.IsPhotoMode)
+                {
+                    _vm.NextCommand.Execute(null);
+                }
+                else
+                {
+                    _vm.Playback.SeekRelative(modifiers == ModifierKeys.Shift ? 1 : cfg.SeekSeconds);
+                }
+
+                return true;
+            case Key.Up:
+                if (_vm.IsPhotoMode)
+                {
+                    photoViewer?.ZoomIn();
+                }
+                else
+                {
+                    _vm.Playback.AdjustVolume(cfg.VolumeStep);
+                }
+
+                return true;
+            case Key.Down:
+                if (_vm.IsPhotoMode)
+                {
+                    photoViewer?.ZoomOut();
+                }
+                else
+                {
+                    _vm.Playback.AdjustVolume(-cfg.VolumeStep);
+                }
+
+                return true;
+            case Key.M:
+                _vm.Playback.ToggleMuteCommand.Execute(null);
+                return true;
+            case Key.F:
+            case Key.F11:
+                _vm.ToggleFullscreenCommand.Execute(null);
+                return true;
+            case Key.B:
+                _vm.ToggleSidebarCommand.Execute(null);
+                return true;
+            case Key.L:
+                _vm.TogglePlaylistCommand.Execute(null);
+                return true;
+            case Key.G:
+                _vm.ToggleThumbnailGridCommand.Execute(null);
+                return true;
+            case Key.N:
+            case Key.PageDown:
+                _vm.NextCommand.Execute(null);
+                return true;
+            case Key.P:
+            case Key.PageUp:
+                _vm.PreviousCommand.Execute(null);
+                return true;
+            case Key.V:
+                _vm.Playback.CycleSubtitlesCommand.Execute(null);
+                return true;
+            case Key.A:
+                _vm.Playback.CycleAudioCommand.Execute(null);
+                return true;
+            case Key.OemCloseBrackets:
+                _vm.Playback.CycleSpeedCommand.Execute(null);
+                return true;
+            case Key.Back:
+                _vm.Playback.ResetSpeedCommand.Execute(null);
+                return true;
+            case Key.OemPeriod:
+                _vm.Playback.StepForwardCommand.Execute(null);
+                return true;
+            case Key.OemComma:
+                _vm.Playback.StepBackwardCommand.Execute(null);
+                return true;
+            case Key.R:
+                if (_vm.IsPhotoMode)
+                {
+                    photoViewer?.RotateClockwise();
+                    return true;
+                }
+
+                return false;
+            case Key.D0:
+            case Key.NumPad0:
+                if (_vm.IsPhotoMode)
+                {
+                    photoViewer?.ResetZoom();
+                    return true;
+                }
+
+                return false;
+            case Key.I:
+                _vm.ShowMediaInfoCommand.Execute(null);
+                return true;
+            case Key.Delete:
+                RecycleTargetSelection();
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private void RecycleTargetSelection()
+    {
+        var selected = _vm.Playlist.Items
+            .Where(r => r.IsSelected && !r.IsGroupHeader)
+            .Select(r => r.FilePath)
+            .ToList();
+
+        if (selected.Count == 0 && _vm.CurrentMediaItem is { } active && !string.IsNullOrWhiteSpace(active.FilePath))
+        {
+            selected.Add(active.FilePath);
+        }
+
+        if (selected.Count > 0)
+        {
+            _ = _vm.Playlist.RecyclePathsAsync(selected);
+        }
+    }
+
+    internal static bool TryGetFavoriteSlot(Key key, out int slotNumber)
+    {
+        slotNumber = key switch
+        {
+            >= Key.D1 and <= Key.D9 => (key - Key.D1) + 1,
+            >= Key.NumPad1 and <= Key.NumPad9 => (key - Key.NumPad1) + 1,
+            _ => 0
+        };
+        return slotNumber is >= 1 and <= 9;
+    }
+}

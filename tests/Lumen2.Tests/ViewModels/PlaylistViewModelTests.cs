@@ -1,0 +1,153 @@
+using System.Reflection;
+using FluentAssertions;
+using Lumen2.App.ViewModels;
+using Lumen2.Core.Models;
+using Lumen2.Services;
+
+namespace Lumen2.Tests.ViewModels;
+
+public sealed class PlaylistViewModelTests
+{
+    [Fact]
+    public void RemovePaths_RemovesBatchItemsInLinearPassAndUpdatesRows()
+    {
+        using var scope = new TempTestScope();
+        var config = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        var vm = new PlaylistViewModel(config, new FileOperationService(), new PlaylistIoService());
+
+        var items = Enumerable.Range(1, 10)
+            .Select(i => new PlaylistItem(Path.Combine(scope.RootDir, $"video_{i:D2}.mp4"), 1024))
+            .ToList();
+        vm.SetItems(items);
+        vm.PlayAt(2);
+
+        var toRemove = items.Where((_, idx) => idx % 2 == 0).Select(x => x.FilePath).ToList();
+        var removedCount = vm.RemovePaths(toRemove);
+
+        removedCount.Should().Be(5);
+        vm.Model.Count.Should().Be(5);
+        vm.Items.Should().HaveCount(5);
+        vm.Items.Select(r => r.FileName).Should().Equal(
+            "video_02.mp4", "video_04.mp4", "video_06.mp4", "video_08.mp4", "video_10.mp4");
+    }
+
+    [Fact]
+    public async Task MoveToFavoriteSlot_ThenExecuteUndo_MovesFileBackAndUpdatesPlaylistAndStore()
+    {
+        using var scope = new TempTestScope();
+        var sourceDir = scope.CreateSubDir("Inbox");
+        var favDir = scope.CreateSubDir("Favorites");
+        var clipPath = scope.CreateDummyFile(Path.Combine("Inbox", "sample_clip.mp4"), 256);
+        var otherPath = scope.CreateDummyFile(Path.Combine("Inbox", "keep_clip.mp4"), 256);
+
+        var config = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        config.Update(cfg => cfg.FavoriteFolders[0] = favDir);
+
+        await using var store = new MediaLibraryStore(Path.Combine(scope.RootDir, "library.db"));
+        await store.SavePlaybackPositionAsync(clipPath, 42.5);
+
+        var vm = new PlaylistViewModel(config, new FileOperationService(), new PlaylistIoService(), store);
+        vm.SetItems([
+            new PlaylistItem(otherPath, 256),
+            new PlaylistItem(clipPath, 256)
+        ]);
+        vm.PlayAt(1);
+
+        var moved = await vm.MoveToFavoriteSlotAsync(1);
+        moved.Should().BeTrue();
+        vm.CanUndo.Should().BeTrue();
+
+        File.Exists(clipPath).Should().BeFalse();
+        var expectedDest = Path.Combine(favDir, "sample_clip.mp4");
+        File.Exists(expectedDest).Should().BeTrue();
+        vm.Model.Count.Should().Be(1);
+        vm.Items.Should().ContainSingle(r => r.FilePath == otherPath);
+
+        var undone = vm.ExecuteUndo();
+        undone.Should().BeTrue();
+        vm.CanUndo.Should().BeFalse();
+
+        File.Exists(clipPath).Should().BeTrue();
+        File.Exists(expectedDest).Should().BeFalse();
+        vm.Model.Count.Should().Be(2);
+        vm.Items.Should().Contain(r => string.Equals(r.FilePath, clipPath, StringComparison.OrdinalIgnoreCase));
+
+        await Task.Delay(120);
+        var restoredEntry = await store.GetEntryAsync(clipPath);
+        restoredEntry.Should().NotBeNull();
+        restoredEntry!.LastPosition.Should().BeApproximately(42.5, 0.01);
+    }
+
+    [Fact]
+    public async Task RefreshPlaylistItemsAsync_WithGroupingOnWorkerThread_CreatesHeadersWithoutCrash()
+    {
+        using var scope = new TempTestScope();
+        var config = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        var vm = new PlaylistViewModel(config, new FileOperationService(), new PlaylistIoService());
+
+        var items = Enumerable.Range(0, 100)
+            .Select(i => new PlaylistItem(Path.Combine(scope.RootDir, $"Folder{i % 4}", $"clip_{i:D3}.mp4"), 100))
+            .ToList();
+        vm.SetItems(items);
+        vm.GroupByFolder = true;
+
+        await vm.RefreshPlaylistItemsAsync();
+
+        var headers = vm.Items.Where(r => r.IsGroupHeader).ToList();
+        headers.Should().HaveCount(4);
+        headers.Should().OnlyContain(h => h.ToggleExpandCommand != null);
+        vm.Items.Count(r => !r.IsGroupHeader).Should().Be(100);
+
+        headers[0].ToggleExpandCommand!.Execute(null);
+        vm.Items.Count(r => !r.IsGroupHeader).Should().Be(75);
+    }
+
+    [Fact]
+    public void PlaylistViewModel_ExposesZeroDiscontinuedFeatureMembers()
+    {
+        var members = typeof(PlaylistViewModel)
+            .GetMembers(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
+            .Select(m => m.Name)
+            .ToList();
+
+        var disallowed = new[]
+        {
+            string.Concat("Auto", "Volume"),
+            string.Concat("Duplicate", "Detector"),
+            string.Concat("Export", "Srt")
+        };
+
+        foreach (var fragment in disallowed)
+        {
+            members.Should().NotContain(m => m.Contains(fragment, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Fact]
+    public async Task RecyclePathsAsync_AwaitsStopPlaybackBeforeFileAction_AndRemovesSoleItemCleanly()
+    {
+        using var scope = new TempTestScope();
+        var config = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        var vm = new PlaylistViewModel(config, new FileOperationService(), new PlaylistIoService());
+
+        var events = new List<string>();
+        vm.StopPlaybackBeforeFileActionAsync += async () =>
+        {
+            events.Add("stop:begin");
+            await Task.Delay(40);
+            events.Add("stop:end");
+        };
+        vm.StatusMessage += msg => events.Add($"status:{msg}");
+
+        var ghostPath = Path.Combine(scope.RootDir, "sole_clip.mp4");
+        vm.SetItems([new PlaylistItem(ghostPath, 512)]);
+        vm.PlayAt(0);
+
+        var count = await vm.RecyclePathsAsync([ghostPath]);
+
+        count.Should().Be(1);
+        vm.Model.Count.Should().Be(0);
+        vm.Model.CurrentItem.Should().BeNull();
+        events.Should().ContainInOrder("stop:begin", "stop:end", "status:Recycled sole_clip.mp4");
+    }
+}

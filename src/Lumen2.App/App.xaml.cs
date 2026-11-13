@@ -1,10 +1,156 @@
 using System.Windows;
+using System.Windows.Threading;
+using Lumen2.App.Services;
+using Lumen2.App.ViewModels;
+using Lumen2.Playback;
+using Lumen2.Services;
+using Lumen2.Translation;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Lumen2.App;
 
-/// <summary>
-/// WPF application entry point for Lumen2.
-/// </summary>
+/// <summary>Application composition root wiring DI services, single-instance IPC, and startup instrumentation.</summary>
 public partial class App : Application
 {
+    private const string BenchmarkExitFlag = "--benchmark-startup-exit";
+
+    private ServiceProvider? _serviceProvider;
+    private SingleInstanceCoordinator? _singleInstance;
+
+    /// <inheritdoc />
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        var isBenchmarkExit = e.Args.Any(a => string.Equals(a, BenchmarkExitFlag, StringComparison.OrdinalIgnoreCase));
+        var openArgs = e.Args
+            .Where(a => !string.Equals(a, BenchmarkExitFlag, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+
+        if (!isBenchmarkExit)
+        {
+            _singleInstance = new SingleInstanceCoordinator();
+            if (!_singleInstance.IsPrimaryInstance)
+            {
+                SingleInstanceCoordinator.TrySendArgumentsToPrimary(openArgs);
+                _singleInstance.Dispose();
+                _singleInstance = null;
+                Shutdown(0);
+                return;
+            }
+
+            _singleInstance.StartListening();
+        }
+
+        _serviceProvider = BuildServiceProvider();
+        var perfLog = _serviceProvider.GetRequiredService<PerformanceLogService>();
+        var mainVm = _serviceProvider.GetRequiredService<MainViewModel>();
+        var mainWindow = _serviceProvider.GetRequiredService<MainWindow>();
+
+        MainWindow = mainWindow;
+        mainWindow.Show();
+        perfLog.Mark("startup", "main_window_shown");
+
+        if (_singleInstance is not null)
+        {
+            _singleInstance.ArgumentsReceived += incomingArgs =>
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (mainWindow.WindowState == WindowState.Minimized)
+                    {
+                        mainWindow.WindowState = WindowState.Normal;
+                    }
+
+                    mainWindow.Activate();
+                    _ = mainVm.OpenPathsAsync(incomingArgs, autoplayFirst: true);
+                });
+            };
+        }
+
+        if (isBenchmarkExit)
+        {
+            mainWindow.ContentRendered += (_, _) =>
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+                {
+                    var managedMb = Math.Round(GC.GetTotalMemory(forceFullCollection: false) / 1_048_576.0, 2);
+                    var workingSetMb = Math.Round(Environment.WorkingSet / 1_048_576.0, 2);
+                    perfLog.LogEvent(
+                        "info",
+                        "benchmark",
+                        "startup_idle_complete",
+                        context: new Dictionary<string, object?>
+                        {
+                            ["managed_mb"] = managedMb,
+                            ["working_set_mb"] = workingSetMb
+                        });
+                    Shutdown(0);
+                });
+            };
+            return;
+        }
+
+        if (openArgs.Length > 0)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+                _ = mainVm.OpenPathsAsync(openArgs, autoplayFirst: true));
+        }
+    }
+
+    /// <inheritdoc />
+    protected override void OnExit(ExitEventArgs e)
+    {
+        if (_serviceProvider is not null)
+        {
+            try
+            {
+                _serviceProvider.GetService<MainViewModel>()?.Dispose();
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        _singleInstance?.Dispose();
+        _singleInstance = null;
+
+        _serviceProvider?.Dispose();
+        _serviceProvider = null;
+
+        base.OnExit(e);
+    }
+
+    private static ServiceProvider BuildServiceProvider()
+    {
+        var services = new ServiceCollection();
+
+        services.AddSingleton(_ => new PerformanceLogService());
+        services.AddSingleton(_ => new ConfigService());
+        services.AddSingleton(_ => new MediaLibraryStore());
+        services.AddSingleton<FileOperationService>();
+        services.AddSingleton<IPlaylistIoService, PlaylistIoService>();
+        services.AddSingleton<MediaScannerService>();
+        services.AddSingleton<MediaProbeService>();
+        services.AddSingleton<ThumbnailService>();
+        services.AddSingleton<FolderWatcherService>();
+        services.AddSingleton<GpuService>();
+        services.AddSingleton<ImageCacheService>();
+
+        services.AddSingleton(_ => new WhisperModelManager());
+        services.AddSingleton<IAudioExtractor>(_ => new FfmpegAudioExtractor());
+
+        services.AddSingleton<MpvPlayer>();
+        services.AddSingleton<IMediaPlaybackEngine, MpvPlaybackEngine>();
+        services.AddSingleton<ISubtitleOverlayTarget, MpvSubtitleOverlayTarget>();
+        services.AddSingleton<ILiveTranslationSessionFactory, WhisperLiveTranslationSessionFactory>();
+
+        services.AddSingleton<FolderTreeViewModel>();
+        services.AddSingleton<PlaylistViewModel>();
+        services.AddSingleton<PlaybackViewModel>();
+        services.AddSingleton<MainViewModel>();
+        services.AddSingleton<MainWindow>();
+
+        return services.BuildServiceProvider();
+    }
 }

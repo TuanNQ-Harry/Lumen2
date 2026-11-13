@@ -1,0 +1,216 @@
+using System.Reflection;
+using FluentAssertions;
+using Lumen2.App.ViewModels;
+using Lumen2.Core.Models;
+using Lumen2.Services;
+using Lumen2.Translation;
+using Whisper.net.Ggml;
+
+namespace Lumen2.Tests.ViewModels;
+
+public sealed class SettingsViewModelTests
+{
+    [Fact]
+    public void FavoriteSlots_HaveOneThroughNineNumpadLabels()
+    {
+        using var scope = new TempTestScope();
+        var configService = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        var modelManager = new WhisperModelManager(scope.CreateSubDir("models"));
+        using var vm = new SettingsViewModel(configService, modelManager);
+
+        vm.FavoriteSlots.Should().HaveCount(9);
+        vm.FavoriteSlots.Select(s => s.SlotNumber).Should().Equal(1, 2, 3, 4, 5, 6, 7, 8, 9);
+        vm.FavoriteSlots.Select(s => s.DisplayLabel).Should().Equal(
+            "Numpad 1:", "Numpad 2:", "Numpad 3:",
+            "Numpad 4:", "Numpad 5:", "Numpad 6:",
+            "Numpad 7:", "Numpad 8:", "Numpad 9:");
+    }
+
+    [Fact]
+    public void BrowseFavoriteFolderCommand_AcceptsBoxedIntAndStringParameters()
+    {
+        using var scope = new TempTestScope();
+        var configService = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        var modelManager = new WhisperModelManager(scope.CreateSubDir("models"));
+
+        var favDirA = scope.CreateSubDir("FavA");
+        var favDirB = scope.CreateSubDir("FavB");
+        var picks = new Queue<string?>([favDirA, favDirB]);
+
+        using var vm = new SettingsViewModel(
+            configService,
+            modelManager,
+            folderPicker: _ => picks.Count > 0 ? picks.Dequeue() : null);
+
+        vm.BrowseFavoriteFolderCommand.Execute((object)2);
+        vm.BrowseFavoriteFolderCommand.Execute("7");
+
+        vm.FavoriteSlots[1].FolderPath.Should().Be(favDirA);
+        vm.FavoriteSlots[6].FolderPath.Should().Be(favDirB);
+
+        var snapshot = configService.GetSnapshot();
+        snapshot.FavoriteFolders[1].Should().Be(favDirA);
+        snapshot.FavoriteFolders[6].Should().Be(favDirB);
+    }
+
+    [Fact]
+    public void SharedConfigService_UpdatesLiveWithoutClobberingWindowBounds()
+    {
+        using var scope = new TempTestScope();
+        var configPath = Path.Combine(scope.RootDir, "config.json");
+        var configService = new ConfigService(configPath);
+        configService.Update(cfg =>
+        {
+            cfg.WindowLeft = 140;
+            cfg.WindowTop = 75;
+            cfg.WindowWidth = 1640;
+            cfg.WindowHeight = 920;
+            cfg.FolderTreeWidth = 235;
+            cfg.PlaylistWidth = 360;
+        });
+
+        var modelManager = new WhisperModelManager(scope.CreateSubDir("models"));
+        using var vm = new SettingsViewModel(configService, modelManager);
+
+        vm.SelectedTranslationModel = TranslationModelOption.LargeModelFileName;
+        vm.TranslationUseVulkan = false;
+        vm.SubFontSize = 36;
+        vm.TranslationLookaheadSeconds = 28;
+        vm.ConfirmBeforeMove = true;
+
+        var reloaded = new ConfigService(configPath).GetSnapshot();
+        reloaded.TranslationModel.Should().Be(TranslationModelOption.LargeModelFileName);
+        reloaded.TranslationUseVulkan.Should().BeFalse();
+        reloaded.SubFontSize.Should().Be(36);
+        reloaded.TranslationLookaheadSeconds.Should().Be(28);
+        reloaded.ConfirmBeforeMove.Should().BeTrue();
+
+        reloaded.WindowLeft.Should().Be(140);
+        reloaded.WindowTop.Should().Be(75);
+        reloaded.WindowWidth.Should().Be(1640);
+        reloaded.WindowHeight.Should().Be(920);
+        reloaded.FolderTreeWidth.Should().Be(235);
+        reloaded.PlaylistWidth.Should().Be(360);
+    }
+
+    [Fact]
+    public void RefreshModelStatuses_ReflectsInstalledModelWeights()
+    {
+        using var scope = new TempTestScope();
+        var modelsDir = scope.CreateSubDir("models");
+        File.WriteAllBytes(Path.Combine(modelsDir, TranslationModelOption.DefaultModelFileName), new byte[128]);
+        File.WriteAllBytes(Path.Combine(modelsDir, TranslationModelOption.VadModelFileName), new byte[64]);
+
+        var configService = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        var modelManager = new WhisperModelManager(modelsDir);
+        using var vm = new SettingsViewModel(configService, modelManager);
+
+        vm.IsVadInstalled.Should().BeTrue();
+        var defaultEntry = vm.TranslationModels.Single(m => m.FileName == TranslationModelOption.DefaultModelFileName);
+        defaultEntry.IsInstalled.Should().BeTrue();
+        defaultEntry.StatusBadge.Should().Contain("Installed");
+
+        var fallbackEntry = vm.TranslationModels.Single(m => m.FileName == TranslationModelOption.FallbackModelFileName);
+        fallbackEntry.IsInstalled.Should().BeFalse();
+        fallbackEntry.StatusBadge.Should().Contain("Not installed");
+    }
+
+    [Fact]
+    public void SettingsViewModel_ExposesZeroDiscontinuedCommandsOrProperties()
+    {
+        var members = typeof(SettingsViewModel)
+            .GetMembers(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static)
+            .Select(m => m.Name)
+            .ToList();
+
+        var disallowedFragments = new[]
+        {
+            string.Concat("Auto", "Volume"),
+            string.Concat("Export", "Srt"),
+            string.Concat("Duplicate", "Detector"),
+            string.Concat("FindSubtitles", "Online")
+        };
+
+        foreach (var fragment in disallowedFragments)
+        {
+            members.Should().NotContain(m => m.Contains(fragment, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Fact]
+    public async Task DownloadModelCommand_DownloadsModelAndVad_UpdatesProgressAndStatus_AndSupportsCancel()
+    {
+        using var scope = new TempTestScope();
+        var modelsDir = scope.CreateSubDir("models");
+        var config = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+
+        var modelRequested = false;
+        var vadRequested = false;
+        var manager = new WhisperModelManager(
+            modelsDir,
+            modelStreamFactory: (type, quant, _) =>
+            {
+                modelRequested = type == GgmlType.Base && quant == QuantizationType.NoQuantization;
+                return Task.FromResult<Stream>(new MemoryStream(new byte[128 * 1024]));
+            },
+            vadStreamFactory: _ =>
+            {
+                vadRequested = true;
+                return Task.FromResult<Stream>(new MemoryStream(new byte[32 * 1024]));
+            });
+
+        using var vm = new SettingsViewModel(config, manager, uiDispatch: a => a());
+        vm.SelectedTranslationModel = TranslationModelOption.FallbackModelFileName;
+
+        var observedProgress = new List<double>();
+        vm.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(SettingsViewModel.DownloadProgress))
+            {
+                observedProgress.Add(vm.DownloadProgress);
+            }
+        };
+
+        vm.DownloadModelCommand.Execute(null);
+        vm.ActiveDownloadTask.Should().NotBeNull();
+        await vm.ActiveDownloadTask!;
+
+        modelRequested.Should().BeTrue();
+        vadRequested.Should().BeTrue();
+        observedProgress.Should().NotBeEmpty();
+        vm.IsDownloading.Should().BeFalse();
+        vm.DownloadProgress.Should().Be(100);
+        vm.DownloadStatusText.Should().Be($"Ready: {TranslationModelOption.FallbackModelFileName}");
+        vm.IsVadInstalled.Should().BeTrue();
+        vm.SelectedModelOption!.IsInstalled.Should().BeTrue();
+
+        // Now verify CancelDownloadCommand cancels an in-flight download cleanly
+        var cancelModelsDir = scope.CreateSubDir("models_cancel");
+        var streamStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancellableManager = new WhisperModelManager(
+            cancelModelsDir,
+            modelStreamFactory: async (_, _, ct) =>
+            {
+                streamStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return Stream.Null;
+            });
+
+        using var cancelVm = new SettingsViewModel(config, cancellableManager, uiDispatch: a => a());
+        cancelVm.SelectedTranslationModel = TranslationModelOption.FallbackModelFileName;
+
+        cancelVm.DownloadModelCommand.Execute(null);
+        await streamStarted.Task;
+
+        cancelVm.IsDownloading.Should().BeTrue();
+        cancelVm.DownloadModelCommand.CanExecute(null).Should().BeFalse();
+        cancelVm.CancelDownloadCommand.CanExecute(null).Should().BeTrue();
+
+        cancelVm.CancelDownloadCommand.Execute(null);
+        await cancelVm.ActiveDownloadTask!;
+
+        cancelVm.IsDownloading.Should().BeFalse();
+        cancelVm.DownloadStatusText.Should().Be("Download cancelled.");
+        cancellableManager.IsModelInstalled(TranslationModelOption.FallbackModelFileName).Should().BeFalse();
+    }
+}

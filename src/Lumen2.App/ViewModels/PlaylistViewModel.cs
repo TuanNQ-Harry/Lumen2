@@ -1,0 +1,930 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.IO;
+using System.Windows;
+using System.Windows.Input;
+using Lumen2.App.Helpers;
+using Lumen2.Core.Models;
+using Lumen2.Services;
+
+namespace Lumen2.App.ViewModels;
+
+/// <summary>Repeat behavior when playlist playback reaches the end.</summary>
+public enum RepeatMode
+{
+    /// <summary>Stop after the last item.</summary>
+    None = 0,
+
+    /// <summary>Wrap around to the first item.</summary>
+    All = 1,
+
+    /// <summary>Repeat the current item.</summary>
+    One = 2
+}
+
+/// <summary>Manages playlist items, sorting, folder grouping, 9-slot quick-move, and undo history.</summary>
+public sealed class PlaylistViewModel : ViewModelBase
+{
+    private readonly ConfigService _configService;
+    private readonly FileOperationService _fileOperations;
+    private readonly IPlaylistIoService _playlistIo;
+    private readonly MediaLibraryStore? _libraryStore;
+    private readonly PerformanceLogService? _perfLog;
+    private readonly Func<string, bool>? _confirmMove;
+
+    private readonly PlaylistModel _playlist = new();
+    private readonly HashSet<string> _collapsedGroups = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, double> _watchProgressByPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Stack<UndoMoveRecord> _undoStack = new();
+
+    private PlaylistItemViewModel? _selectedItem;
+    private string _searchText = string.Empty;
+    private SortMode _sortMode;
+    private RepeatMode _repeatMode = RepeatMode.All;
+    private bool _isShuffled;
+    private bool _groupByFolder;
+
+    private sealed record UndoMoveRecord(
+        FileMoveResult MoveResult,
+        PlaylistItem OriginalItem,
+        bool WasPlaying);
+
+    private sealed record DisplayRowDescriptor(
+        bool IsGroupHeader,
+        string GroupFolderPath,
+        int GroupItemCount,
+        bool IsExpanded,
+        PlaylistItem? Item,
+        int VisibleIndex,
+        double WatchProgress);
+
+    /// <summary>Creates a new PlaylistViewModel wired to Lumen2 services.</summary>
+    public PlaylistViewModel(
+        ConfigService configService,
+        FileOperationService fileOperations,
+        IPlaylistIoService playlistIo,
+        MediaLibraryStore? libraryStore = null,
+        PerformanceLogService? perfLog = null,
+        Func<string, bool>? confirmMove = null)
+    {
+        ArgumentNullException.ThrowIfNull(configService);
+        ArgumentNullException.ThrowIfNull(fileOperations);
+        ArgumentNullException.ThrowIfNull(playlistIo);
+
+        _configService = configService;
+        _fileOperations = fileOperations;
+        _playlistIo = playlistIo;
+        _libraryStore = libraryStore;
+        _perfLog = perfLog;
+        _confirmMove = confirmMove;
+
+        var snapshot = _configService.GetSnapshot();
+        _sortMode = snapshot.LastSortMode;
+        _playlist.SetSortMode(_sortMode);
+
+        ToggleShuffleCommand = new RelayCommand(() => IsShuffled = !IsShuffled);
+        CycleRepeatCommand = new RelayCommand(CycleRepeat);
+        ToggleGroupByFolderCommand = new RelayCommand(() => GroupByFolder = !GroupByFolder);
+        ClearPlaylistCommand = new RelayCommand(ClearAll);
+        UndoMoveCommand = new RelayCommand(() => ExecuteUndo(), () => CanUndo);
+        RemoveSelectedCommand = new RelayCommand(RemoveSelected);
+    }
+
+    /// <summary>Raised when an item should begin playback.</summary>
+    public event Action<PlaylistItem>? PlayRequested;
+
+    /// <summary>Awaited before modifying or deleting the active playing file on disk.</summary>
+    public event Func<Task>? StopPlaybackBeforeFileActionAsync;
+
+    /// <summary>Raised when playlist clearing or removal leaves no active item.</summary>
+    public event Action? PlaylistEmptied;
+
+    /// <summary>Raised when a non-fatal status notification should appear.</summary>
+    public event Action<string>? StatusMessage;
+
+    /// <summary>Raised when sorting switches to a mode needing missing media duration/dimension metadata.</summary>
+    public event Action<SortMode>? SortMetadataNeeded;
+
+    /// <summary>Underlying core playlist model.</summary>
+    public PlaylistModel Model => _playlist;
+
+    /// <summary>Visible playlist rows (media items and optional folder headers).</summary>
+    public ObservableCollection<PlaylistItemViewModel> Items { get; } = [];
+
+    /// <summary>Currently selected row in the playlist.</summary>
+    public PlaylistItemViewModel? SelectedItem
+    {
+        get => _selectedItem;
+        set => SetField(ref _selectedItem, value);
+    }
+
+    /// <summary>Live search query filtering visible playlist entries.</summary>
+    public string SearchText
+    {
+        get => _searchText;
+        set
+        {
+            var normalized = value ?? string.Empty;
+            if (SetField(ref _searchText, normalized))
+            {
+                RefreshPlaylistItems();
+            }
+        }
+    }
+
+    /// <summary>Active sort mode.</summary>
+    public SortMode SortMode
+    {
+        get => _sortMode;
+        set
+        {
+            if (SetField(ref _sortMode, value))
+            {
+                _playlist.SetSortMode(value);
+                _configService.Update(cfg => cfg.LastSortMode = value);
+                if (value is SortMode.DurationAsc or SortMode.DurationDesc or SortMode.ResolutionAsc or SortMode.ResolutionDesc)
+                {
+                    SortMetadataNeeded?.Invoke(value);
+                }
+
+                RefreshPlaylistItems();
+            }
+        }
+    }
+
+    /// <summary>Repeat behavior at end of playlist.</summary>
+    public RepeatMode RepeatMode
+    {
+        get => _repeatMode;
+        set
+        {
+            if (SetField(ref _repeatMode, value))
+            {
+                OnPropertyChanged(nameof(RepeatModeLabel));
+            }
+        }
+    }
+
+    /// <summary>Short UI label for repeat button.</summary>
+    public string RepeatModeLabel => RepeatMode switch
+    {
+        RepeatMode.All => "Repeat: All",
+        RepeatMode.One => "Repeat: One",
+        _ => "Repeat: Off"
+    };
+
+    /// <summary>True when shuffle order is enabled.</summary>
+    public bool IsShuffled
+    {
+        get => _isShuffled;
+        set => SetField(ref _isShuffled, value);
+    }
+
+    /// <summary>True when items are visually grouped by parent folder.</summary>
+    public bool GroupByFolder
+    {
+        get => _groupByFolder;
+        set
+        {
+            if (SetField(ref _groupByFolder, value))
+            {
+                _playlist.GroupByFolder = value;
+                RefreshPlaylistItems();
+            }
+        }
+    }
+
+    /// <summary>True when at least one quick-move operation can be undone.</summary>
+    public bool CanUndo => _undoStack.Count > 0;
+
+    /// <summary>Summary count text shown in playlist header.</summary>
+    public string ItemCountText => _playlist.Count == 1
+        ? "1 item"
+        : string.Create(CultureInfo.InvariantCulture, $"{_playlist.Count} items");
+
+    /// <summary>Available sort options.</summary>
+    public IReadOnlyList<SortMode> SortModes { get; } = Enum.GetValues<SortMode>();
+
+    /// <summary>Toggles playlist shuffle.</summary>
+    public ICommand ToggleShuffleCommand { get; }
+
+    /// <summary>Cycles RepeatMode (All -> One -> None).</summary>
+    public ICommand CycleRepeatCommand { get; }
+
+    /// <summary>Toggles folder grouping.</summary>
+    public ICommand ToggleGroupByFolderCommand { get; }
+
+    /// <summary>Clears all items from the playlist.</summary>
+    public ICommand ClearPlaylistCommand { get; }
+
+    /// <summary>Undoes the most recent Numpad quick-move.</summary>
+    public ICommand UndoMoveCommand { get; }
+
+    /// <summary>Removes currently selected items from the playlist (without deleting files).</summary>
+    public ICommand RemoveSelectedCommand { get; }
+
+    /// <summary>Finds the zero-based index of <paramref name="filePath"/> in the model, or -1.</summary>
+    public int FindIndexByPath(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return -1;
+        }
+
+        for (var i = 0; i < _playlist.Items.Count; i++)
+        {
+            if (string.Equals(_playlist.Items[i].FilePath, filePath, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    /// <summary>Replaces the entire playlist contents and applies the active sort mode.</summary>
+    public void SetItems(IEnumerable<PlaylistItem> items)
+    {
+        _playlist.SetItems(items);
+        _playlist.SetSortMode(_sortMode);
+        RefreshPlaylistItems();
+    }
+
+    /// <summary>Appends new items cleanly without clearing existing entries.</summary>
+    public void AddItems(IEnumerable<PlaylistItem> items)
+    {
+        _playlist.AddItems(items);
+        RefreshPlaylistItems();
+    }
+
+    /// <summary>Clears the playlist and collapsed group cache.</summary>
+    public void ClearAll()
+    {
+        var hadItems = _playlist.Count > 0;
+        _playlist.SetItems([]);
+        _collapsedGroups.Clear();
+        RefreshPlaylistItems();
+        if (hadItems)
+        {
+            PlaylistEmptied?.Invoke();
+        }
+    }
+
+    /// <summary>Synchronizes the active playing row index without firing PlayRequested.</summary>
+    internal void SyncCurrentItem(string filePath)
+    {
+        var idx = FindIndexByPath(filePath);
+        if (idx >= 0)
+        {
+            _playlist.CurrentIndex = idx;
+            SyncPlayingStates();
+        }
+    }
+
+    /// <summary>Starts or requests playback of the item at <paramref name="index"/> in the core model.</summary>
+    public PlaylistItem? PlayAt(int index)
+    {
+        if (index < 0 || index >= _playlist.Count)
+        {
+            return null;
+        }
+
+        _playlist.CurrentIndex = index;
+        var item = _playlist.CurrentItem;
+        SyncPlayingStates();
+        if (item is not null)
+        {
+            PlayRequested?.Invoke(item);
+        }
+
+        return item;
+    }
+
+    /// <summary>Plays a specific <see cref="PlaylistItem"/>.</summary>
+    public bool PlayItem(PlaylistItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        var idx = FindIndexByPath(item.FilePath);
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        PlayAt(idx);
+        return true;
+    }
+
+    /// <summary>Advances to the next playable item respecting RepeatMode and shuffle.</summary>
+    public PlaylistItem? Next(bool fromEndOfFile = false)
+    {
+        if (_playlist.Count == 0)
+        {
+            return null;
+        }
+
+        if (fromEndOfFile && RepeatMode == RepeatMode.One && _playlist.CurrentItem is { } current)
+        {
+            PlayRequested?.Invoke(current);
+            return current;
+        }
+
+        if (_isShuffled && _playlist.Count > 1)
+        {
+            var nextIdx = Random.Shared.Next(_playlist.Count);
+            if (nextIdx == _playlist.CurrentIndex)
+            {
+                nextIdx = (nextIdx + 1) % _playlist.Count;
+            }
+
+            return PlayAt(nextIdx);
+        }
+
+        if (RepeatMode == RepeatMode.None && _playlist.CurrentIndex + 1 >= _playlist.Count)
+        {
+            return null;
+        }
+
+        var movedIndex = _playlist.MoveNext();
+        if (movedIndex < 0)
+        {
+            return null;
+        }
+
+        SyncPlayingStates();
+        var next = _playlist.CurrentItem;
+        if (next is not null)
+        {
+            PlayRequested?.Invoke(next);
+        }
+
+        return next;
+    }
+
+    /// <summary>Steps back to the previous item respecting RepeatMode.</summary>
+    public PlaylistItem? Previous()
+    {
+        if (_playlist.Count == 0)
+        {
+            return null;
+        }
+
+        if (RepeatMode == RepeatMode.None && _playlist.CurrentIndex <= 0)
+        {
+            return null;
+        }
+
+        var movedIndex = _playlist.MovePrevious();
+        if (movedIndex < 0)
+        {
+            return null;
+        }
+
+        SyncPlayingStates();
+        var prev = _playlist.CurrentItem;
+        if (prev is not null)
+        {
+            PlayRequested?.Invoke(prev);
+        }
+
+        return prev;
+    }
+
+    /// <summary>Updates active playing row highlights across visible rows.</summary>
+    public void SyncPlayingStates()
+    {
+        var currentPath = _playlist.CurrentItem?.FilePath;
+        foreach (var row in Items)
+        {
+            row.IsPlaying = !row.IsGroupHeader &&
+                            !string.IsNullOrWhiteSpace(currentPath) &&
+                            string.Equals(row.FilePath, currentPath, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>Removes selected rows from the playlist using O(N) batch removal.</summary>
+    public void RemoveSelected()
+    {
+        var selectedPaths = Items
+            .Where(r => r.IsSelected && !r.IsGroupHeader)
+            .Select(r => r.FilePath)
+            .ToList();
+
+        if (selectedPaths.Count == 0 && SelectedItem is { IsGroupHeader: false } single)
+        {
+            selectedPaths.Add(single.FilePath);
+        }
+
+        if (selectedPaths.Count == 0)
+        {
+            return;
+        }
+
+        RemovePaths(selectedPaths);
+    }
+
+    /// <summary>Removes the specified paths from the playlist using O(N) <see cref="PlaylistModel.RemoveItems"/>.</summary>
+    public int RemovePaths(IEnumerable<string> paths)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        var pathSet = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+        if (pathSet.Count == 0)
+        {
+            return 0;
+        }
+
+        var currentPath = _playlist.CurrentItem?.FilePath;
+        var removed = _playlist.RemoveItems(pathSet);
+        if (removed > 0)
+        {
+            RefreshPlaylistItems();
+            if (!string.IsNullOrWhiteSpace(currentPath) && pathSet.Contains(currentPath))
+            {
+                if (_playlist.CurrentItem is { } next)
+                {
+                    PlayRequested?.Invoke(next);
+                }
+                else
+                {
+                    PlaylistEmptied?.Invoke();
+                }
+            }
+            else if (_playlist.Count == 0)
+            {
+                PlaylistEmptied?.Invoke();
+            }
+        }
+
+        return removed;
+    }
+
+    /// <summary>Moves files to Recycle Bin safely after awaiting playback/translation unlock, and removes them in O(N).</summary>
+    public async Task<int> RecyclePathsAsync(IEnumerable<string> paths)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        var list = paths.Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (list.Count == 0)
+        {
+            return 0;
+        }
+
+        var currentPath = _playlist.CurrentItem?.FilePath;
+        var hitsActive = !string.IsNullOrWhiteSpace(currentPath) &&
+                         list.Contains(currentPath, StringComparer.OrdinalIgnoreCase);
+
+        if (hitsActive)
+        {
+            await InvokeStopPlaybackBeforeFileActionAsync().ConfigureAwait(true);
+        }
+
+        var recycled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in list)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    _fileOperations.RecycleFile(path);
+                }
+
+                recycled.Add(path);
+                if (_libraryStore is not null)
+                {
+                    _ = _libraryStore.RemovePathAsync(path);
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusMessage?.Invoke($"Failed to recycle {Path.GetFileName(path)}: {ex.Message}");
+            }
+        }
+
+        if (recycled.Count == 0)
+        {
+            return 0;
+        }
+
+        _playlist.RemoveItems(recycled);
+        RefreshPlaylistItems();
+
+        if (hitsActive && _playlist.CurrentItem is { } nextItem)
+        {
+            PlayRequested?.Invoke(nextItem);
+        }
+        else if (!hitsActive && _playlist.Count == 0)
+        {
+            PlaylistEmptied?.Invoke();
+        }
+
+        StatusMessage?.Invoke(recycled.Count == 1
+            ? $"Recycled {Path.GetFileName(recycled.First())}"
+            : string.Create(CultureInfo.InvariantCulture, $"Recycled {recycled.Count} items"));
+        return recycled.Count;
+    }
+
+    /// <summary>Moves selected items (or active item) to configured Favorite slot 1..9 after awaiting file unlock.</summary>
+    public async Task<bool> MoveToFavoriteSlotAsync(int slotNumber, IEnumerable<string>? explicitPaths = null)
+    {
+        if (slotNumber is < 1 or > AppConfig.FavoriteSlotCount)
+        {
+            return false;
+        }
+
+        var config = _configService.GetSnapshot();
+        var targetFolder = config.FavoriteFolders is not null && slotNumber - 1 < config.FavoriteFolders.Length
+            ? config.FavoriteFolders[slotNumber - 1]
+            : null;
+
+        if (string.IsNullOrWhiteSpace(targetFolder))
+        {
+            StatusMessage?.Invoke(string.Create(CultureInfo.InvariantCulture, $"Favorite slot {slotNumber} is not configured in Settings."));
+            return false;
+        }
+
+        var targets = ResolveTargetPaths(explicitPaths);
+        if (targets.Count == 0)
+        {
+            return false;
+        }
+
+        if (config.ConfirmBeforeMove && _confirmMove is not null)
+        {
+            var prompt = targets.Count == 1
+                ? $"Move '{Path.GetFileName(targets[0])}' to '{targetFolder}'?"
+                : string.Create(CultureInfo.InvariantCulture, $"Move {targets.Count} files to '{targetFolder}'?");
+            if (!_confirmMove(prompt))
+            {
+                return false;
+            }
+        }
+
+        var currentPath = _playlist.CurrentItem?.FilePath;
+        var hitsActive = !string.IsNullOrWhiteSpace(currentPath) &&
+                         targets.Contains(currentPath, StringComparer.OrdinalIgnoreCase);
+
+        if (hitsActive)
+        {
+            await InvokeStopPlaybackBeforeFileActionAsync().ConfigureAwait(true);
+        }
+
+        var movedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var sourcePath in targets)
+        {
+            var itemIdx = FindIndexByPath(sourcePath);
+            var originalItem = itemIdx >= 0
+                ? _playlist.Items[itemIdx]
+                : DisplayFormatHelper.CreatePlaylistItem(sourcePath);
+
+            try
+            {
+                var moveResult = _fileOperations.MoveFileWithRename(sourcePath, targetFolder);
+                movedSet.Add(sourcePath);
+                _undoStack.Push(new UndoMoveRecord(
+                    moveResult,
+                    originalItem,
+                    WasPlaying: hitsActive && string.Equals(sourcePath, currentPath, StringComparison.OrdinalIgnoreCase)));
+
+                if (_libraryStore is not null)
+                {
+                    _ = _libraryStore.RenamePathAsync(moveResult.SourcePath, moveResult.DestinationPath);
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusMessage?.Invoke($"Failed to move {Path.GetFileName(sourcePath)}: {ex.Message}");
+            }
+        }
+
+        if (movedSet.Count == 0)
+        {
+            return false;
+        }
+
+        _playlist.RemoveItems(movedSet);
+        RefreshPlaylistItems();
+        OnPropertyChanged(nameof(CanUndo));
+        (UndoMoveCommand as RelayCommand)?.RaiseCanExecuteChanged();
+
+        StatusMessage?.Invoke(movedSet.Count == 1
+            ? $"Moved {Path.GetFileName(movedSet.First())} to slot {slotNumber} (Ctrl+Z to undo)"
+            : string.Create(CultureInfo.InvariantCulture, $"Moved {movedSet.Count} files to slot {slotNumber} (Ctrl+Z to undo)"));
+
+        if (hitsActive && _playlist.CurrentItem is { } next)
+        {
+            PlayRequested?.Invoke(next);
+        }
+        else if (!hitsActive && _playlist.Count == 0)
+        {
+            PlaylistEmptied?.Invoke();
+        }
+
+        return true;
+    }
+
+    private async Task InvokeStopPlaybackBeforeFileActionAsync()
+    {
+        var handler = StopPlaybackBeforeFileActionAsync;
+        if (handler is null)
+        {
+            return;
+        }
+
+        foreach (var subscriber in handler.GetInvocationList().Cast<Func<Task>>())
+        {
+            await subscriber().ConfigureAwait(true);
+        }
+    }
+
+    /// <summary>Undoes the most recent Numpad favorite move and restores the item into the playlist model.</summary>
+    public bool ExecuteUndo()
+    {
+        if (_undoStack.Count == 0)
+        {
+            return false;
+        }
+
+        var record = _undoStack.Pop();
+        OnPropertyChanged(nameof(CanUndo));
+        (UndoMoveCommand as RelayCommand)?.RaiseCanExecuteChanged();
+
+        try
+        {
+            var restored = _fileOperations.UndoMove(record.MoveResult);
+            var restoredItem = CloneWithPath(record.OriginalItem, restored.DestinationPath);
+            _playlist.AddItems([restoredItem]);
+            _playlist.ReapplySort();
+            RefreshPlaylistItems();
+
+            if (_libraryStore is not null)
+            {
+                _ = _libraryStore.RenamePathAsync(record.MoveResult.DestinationPath, restored.DestinationPath);
+            }
+
+            StatusMessage?.Invoke($"Undo: restored {Path.GetFileName(restored.DestinationPath)}");
+
+            if (record.WasPlaying)
+            {
+                PlayItem(restoredItem);
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            StatusMessage?.Invoke($"Undo failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>Loads folder watch progress ONLY for the active folder (zero full-library dump).</summary>
+    public async Task LoadFolderWatchProgressAsync(string folderPath, CancellationToken ct = default)
+    {
+        if (_libraryStore is null || string.IsNullOrWhiteSpace(folderPath))
+        {
+            return;
+        }
+
+        try
+        {
+            var entries = await _libraryStore.GetByFolderAsync(folderPath, 5000, ct).ConfigureAwait(false);
+            foreach (var entry in entries)
+            {
+                if (entry.Duration is > 0 && entry.LastPosition > 0)
+                {
+                    _watchProgressByPath[entry.FilePath] = Math.Clamp(entry.LastPosition / entry.Duration.Value, 0d, 1d);
+                }
+            }
+
+            await UiDispatcher.InvokeAsync(null, ApplyWatchProgressToVisibleRows).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    /// <summary>Updates cached normalized watch progress for a single item.</summary>
+    public void UpdateWatchProgress(string filePath, double positionSeconds, double durationSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || durationSeconds <= 0)
+        {
+            return;
+        }
+
+        var progress = Math.Clamp(positionSeconds / durationSeconds, 0d, 1d);
+        _watchProgressByPath[filePath] = progress;
+        foreach (var row in Items)
+        {
+            if (!row.IsGroupHeader &&
+                string.Equals(row.FilePath, filePath, StringComparison.OrdinalIgnoreCase))
+            {
+                row.WatchProgress = progress;
+                break;
+            }
+        }
+    }
+
+    /// <summary>Refreshes metadata text on rows whose item dimensions/duration changed after probing.</summary>
+    public void RefreshRowMetadata(IEnumerable<string>? paths = null)
+    {
+        HashSet<string>? filter = paths is null ? null : new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+        foreach (var row in Items)
+        {
+            if (!row.IsGroupHeader && (filter is null || filter.Contains(row.FilePath)))
+            {
+                row.RefreshMetadata();
+            }
+        }
+    }
+
+    /// <summary>Rebuilds the visible UI row collection cleanly on the calling thread.</summary>
+    public void RefreshPlaylistItems()
+    {
+        using var scope = _perfLog?.Measure("playlist", "refresh_items");
+        var descriptors = BuildDescriptors();
+        ApplyDescriptors(descriptors);
+    }
+
+    /// <summary>Builds sorted/grouped row descriptors on a worker thread without touching WPF UI objects.</summary>
+    public async Task RefreshPlaylistItemsAsync(CancellationToken ct = default)
+    {
+        using var scope = _perfLog?.Measure("playlist", "refresh_items_async");
+        var descriptors = await Task.Run(() => BuildDescriptors(ct), ct).ConfigureAwait(false);
+        if (ct.IsCancellationRequested)
+        {
+            return;
+        }
+
+        await UiDispatcher.InvokeAsync(null, () => ApplyDescriptors(descriptors)).ConfigureAwait(false);
+    }
+
+    /// <summary>Saves the active playlist to an M3U8 file.</summary>
+    public void SavePlaylist(string m3uPath) =>
+        _playlistIo.SaveM3u(m3uPath, _playlist.Items.Select(i => i.FilePath));
+
+    /// <summary>Loads an M3U/M3U8 playlist file.</summary>
+    public void LoadPlaylist(string m3uPath)
+    {
+        var loadedPaths = _playlistIo.LoadM3u(m3uPath);
+        SetItems(loadedPaths.Select(DisplayFormatHelper.CreatePlaylistItem));
+    }
+
+    private List<DisplayRowDescriptor> BuildDescriptors(CancellationToken ct = default)
+    {
+        var source = _playlist.Items;
+        var hasFilter = !string.IsNullOrWhiteSpace(_searchText);
+        var filtered = new List<PlaylistItem>(source.Count);
+
+        for (var i = 0; i < source.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var item = source[i];
+            if (!hasFilter ||
+                item.FileName.Contains(_searchText, StringComparison.OrdinalIgnoreCase) ||
+                item.FilePath.Contains(_searchText, StringComparison.OrdinalIgnoreCase))
+            {
+                filtered.Add(item);
+            }
+        }
+
+        var rows = new List<DisplayRowDescriptor>(filtered.Count + 8);
+        if (!_groupByFolder)
+        {
+            for (var i = 0; i < filtered.Count; i++)
+            {
+                var item = filtered[i];
+                _watchProgressByPath.TryGetValue(item.FilePath, out var progress);
+                rows.Add(new DisplayRowDescriptor(false, string.Empty, 0, true, item, i, progress));
+            }
+
+            return rows;
+        }
+
+        var groups = filtered
+            .GroupBy(i => i.FolderPath, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
+
+        var rowIdx = 0;
+        foreach (var group in groups)
+        {
+            ct.ThrowIfCancellationRequested();
+            var expanded = !_collapsedGroups.Contains(group.Key);
+            var groupList = group.ToList();
+            rows.Add(new DisplayRowDescriptor(true, group.Key, groupList.Count, expanded, null, rowIdx++, 0));
+
+            if (!expanded)
+            {
+                continue;
+            }
+
+            foreach (var item in groupList)
+            {
+                _watchProgressByPath.TryGetValue(item.FilePath, out var progress);
+                rows.Add(new DisplayRowDescriptor(false, group.Key, groupList.Count, true, item, rowIdx++, progress));
+            }
+        }
+
+        return rows;
+    }
+
+    private void ApplyDescriptors(List<DisplayRowDescriptor> descriptors)
+    {
+        Items.Clear();
+        var currentPath = _playlist.CurrentItem?.FilePath;
+
+        foreach (var desc in descriptors)
+        {
+            if (desc.IsGroupHeader)
+            {
+                Items.Add(new PlaylistItemViewModel(
+                    desc.GroupFolderPath,
+                    desc.GroupItemCount,
+                    desc.IsExpanded,
+                    ToggleGroupExpansion));
+                continue;
+            }
+
+            if (desc.Item is null)
+            {
+                continue;
+            }
+
+            var vm = new PlaylistItemViewModel(desc.Item, desc.VisibleIndex, desc.WatchProgress)
+            {
+                IsPlaying = !string.IsNullOrWhiteSpace(currentPath) &&
+                            string.Equals(desc.Item.FilePath, currentPath, StringComparison.OrdinalIgnoreCase)
+            };
+            Items.Add(vm);
+        }
+
+        OnPropertyChanged(nameof(ItemCountText));
+    }
+
+    private void ApplyWatchProgressToVisibleRows()
+    {
+        foreach (var row in Items)
+        {
+            if (!row.IsGroupHeader && _watchProgressByPath.TryGetValue(row.FilePath, out var progress))
+            {
+                row.WatchProgress = progress;
+            }
+        }
+    }
+
+    private void ToggleGroupExpansion(string folderPath)
+    {
+        if (!_collapsedGroups.Add(folderPath))
+        {
+            _collapsedGroups.Remove(folderPath);
+        }
+
+        RefreshPlaylistItems();
+    }
+
+    private void CycleRepeat()
+    {
+        RepeatMode = RepeatMode switch
+        {
+            RepeatMode.All => RepeatMode.One,
+            RepeatMode.One => RepeatMode.None,
+            _ => RepeatMode.All
+        };
+    }
+
+    private List<string> ResolveTargetPaths(IEnumerable<string>? explicitPaths)
+    {
+        if (explicitPaths is not null)
+        {
+            var explicitList = explicitPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+            if (explicitList.Count > 0)
+            {
+                return explicitList;
+            }
+        }
+
+        var selected = Items
+            .Where(r => r.IsSelected && !r.IsGroupHeader)
+            .Select(r => r.FilePath)
+            .ToList();
+        if (selected.Count > 0)
+        {
+            return selected;
+        }
+
+        if (SelectedItem is { IsGroupHeader: false } singleSelected && !string.IsNullOrWhiteSpace(singleSelected.FilePath))
+        {
+            return [singleSelected.FilePath];
+        }
+
+        if (_playlist.CurrentItem is { } current && !string.IsNullOrWhiteSpace(current.FilePath))
+        {
+            return [current.FilePath];
+        }
+
+        return [];
+    }
+
+    private static PlaylistItem CloneWithPath(PlaylistItem source, string newPath) =>
+        new(newPath, source.FileSize, source.Duration, source.PixelWidth, source.PixelHeight);
+}
