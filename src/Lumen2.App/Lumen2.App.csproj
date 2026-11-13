@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Lumen2.Core\Lumen2.Core.csproj" />
+    <ProjectReference Include="..\Lumen2.Services\Lumen2.Services.csproj" />
+    <ProjectReference Include="..\Lumen2.Playback\Lumen2.Playback.csproj" />
+    <ProjectReference Include="..\Lumen2.Translation\Lumen2.Translation.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\libs\libmpv-2.dll">
+      <Link>libmpv-2.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+</Project>

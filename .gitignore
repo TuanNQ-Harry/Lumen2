@@ -1,0 +1,25 @@
+# Build artifacts
+[Bb]in/
+[Oo]bj/
+.vs/
+.idea/
+TestResults/
+packages/
+
+# User-specific files
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.cache
+
+# Local runtime databases & logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.jsonl
+
+# Local Whisper models if accidentally placed in repo
+*.bin
+!libs/*.dll

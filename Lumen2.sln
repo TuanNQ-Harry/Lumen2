@@ -1,0 +1,64 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{328607EB-2348-4969-B65A-99501A466C26}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Lumen2.Core", "src\Lumen2.Core\Lumen2.Core.csproj", "{DBCE0222-4E98-48AD-98FF-7D938CF58EAE}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Lumen2.Services", "src\Lumen2.Services\Lumen2.Services.csproj", "{92AFA1A8-2EA2-4E8B-A41F-33C6D55C91A0}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Lumen2.Playback", "src\Lumen2.Playback\Lumen2.Playback.csproj", "{5A030E2D-DA60-4884-A239-988A4FC93334}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Lumen2.Translation", "src\Lumen2.Translation\Lumen2.Translation.csproj", "{83C2FDA2-66C4-46AE-852C-F8C519491EC0}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Lumen2.App", "src\Lumen2.App\Lumen2.App.csproj", "{2FEB3A60-FC01-4B85-A5E3-59A5C0E84985}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{A712E8FF-8FBF-4EF6-AD58-5EBC8E08D14B}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Lumen2.Tests", "tests\Lumen2.Tests\Lumen2.Tests.csproj", "{C8F9FC05-B5DE-41C2-B220-F640384A76A4}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{DBCE0222-4E98-48AD-98FF-7D938CF58EAE}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{DBCE0222-4E98-48AD-98FF-7D938CF58EAE}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{DBCE0222-4E98-48AD-98FF-7D938CF58EAE}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{DBCE0222-4E98-48AD-98FF-7D938CF58EAE}.Release|Any CPU.Build.0 = Release|Any CPU
+		{92AFA1A8-2EA2-4E8B-A41F-33C6D55C91A0}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{92AFA1A8-2EA2-4E8B-A41F-33C6D55C91A0}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{92AFA1A8-2EA2-4E8B-A41F-33C6D55C91A0}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{92AFA1A8-2EA2-4E8B-A41F-33C6D55C91A0}.Release|Any CPU.Build.0 = Release|Any CPU
+		{5A030E2D-DA60-4884-A239-988A4FC93334}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{5A030E2D-DA60-4884-A239-988A4FC93334}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{5A030E2D-DA60-4884-A239-988A4FC93334}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{5A030E2D-DA60-4884-A239-988A4FC93334}.Release|Any CPU.Build.0 = Release|Any CPU
+		{83C2FDA2-66C4-46AE-852C-F8C519491EC0}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{83C2FDA2-66C4-46AE-852C-F8C519491EC0}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{83C2FDA2-66C4-46AE-852C-F8C519491EC0}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{83C2FDA2-66C4-46AE-852C-F8C519491EC0}.Release|Any CPU.Build.0 = Release|Any CPU
+		{2FEB3A60-FC01-4B85-A5E3-59A5C0E84985}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{2FEB3A60-FC01-4B85-A5E3-59A5C0E84985}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{2FEB3A60-FC01-4B85-A5E3-59A5C0E84985}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{2FEB3A60-FC01-4B85-A5E3-59A5C0E84985}.Release|Any CPU.Build.0 = Release|Any CPU
+		{C8F9FC05-B5DE-41C2-B220-F640384A76A4}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C8F9FC05-B5DE-41C2-B220-F640384A76A4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C8F9FC05-B5DE-41C2-B220-F640384A76A4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C8F9FC05-B5DE-41C2-B220-F640384A76A4}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{DBCE0222-4E98-48AD-98FF-7D938CF58EAE} = {328607EB-2348-4969-B65A-99501A466C26}
+		{92AFA1A8-2EA2-4E8B-A41F-33C6D55C91A0} = {328607EB-2348-4969-B65A-99501A466C26}
+		{5A030E2D-DA60-4884-A239-988A4FC93334} = {328607EB-2348-4969-B65A-99501A466C26}
+		{83C2FDA2-66C4-46AE-852C-F8C519491EC0} = {328607EB-2348-4969-B65A-99501A466C26}
+		{2FEB3A60-FC01-4B85-A5E3-59A5C0E84985} = {328607EB-2348-4969-B65A-99501A466C26}
+		{C8F9FC05-B5DE-41C2-B220-F640384A76A4} = {A712E8FF-8FBF-4EF6-AD58-5EBC8E08D14B}
+	EndGlobalSection
+EndGlobal

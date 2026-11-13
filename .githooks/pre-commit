@@ -1,0 +1,20 @@
+#!/bin/sh
+# Lumen2 — Local Git Pre-Commit Security, Contract & Anti-Pattern Hygiene Hook
+
+echo "[PRE-COMMIT] Running Lumen2 hygiene check..."
+if command -v pwsh >/dev/null 2>&1; then
+  pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/Check-Hygiene.ps1
+elif command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/Check-Hygiene.ps1
+else
+  echo "[PRE-COMMIT ERROR] Neither pwsh nor powershell.exe found on PATH."
+  exit 1
+fi
+
+if [ $? -ne 0 ]; then
+  echo "[PRE-COMMIT ERROR] Lumen2 hygiene check failed! Commit blocked."
+  exit 1
+fi
+
+echo "[PRE-COMMIT SUCCESS] All hygiene checks passed cleanly."
+exit 0
