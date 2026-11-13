@@ -1,0 +1,201 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Lumen2.Core.Models;
+
+namespace Lumen2.Services;
+
+/// <summary>
+/// Thread-safe, atomic JSON configuration manager holding a single authoritative in-memory <see cref="AppConfig"/>.
+/// Stored at <c>%LOCALAPPDATA%\Lumen2\config.json</c> by default.
+/// </summary>
+public sealed class ConfigService
+{
+    private static readonly JsonSerializerOptions SerializerOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly object _syncRoot = new();
+    private AppConfig _current;
+
+    /// <summary>
+    /// Initializes a new <see cref="ConfigService"/> loading from <paramref name="configPath"/> or the default path.
+    /// </summary>
+    public ConfigService(string? configPath = null)
+    {
+        ConfigPath = string.IsNullOrWhiteSpace(configPath) ? GetDefaultConfigPath() : configPath;
+        _current = LoadFromDisk(ConfigPath);
+    }
+
+    /// <summary>Full path to the backing JSON configuration file.</summary>
+    public string ConfigPath { get; }
+
+    /// <summary>Raised outside the internal lock whenever configuration is updated or saved.</summary>
+    public event EventHandler<AppConfig>? ConfigChanged;
+
+    /// <summary>
+    /// Returns the default configuration file path under <c>%LOCALAPPDATA%\Lumen2\config.json</c>.
+    /// </summary>
+    public static string GetDefaultConfigPath()
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(localAppData, "Lumen2", "config.json");
+    }
+
+    /// <summary>
+    /// Returns an isolated deep clone of the current authoritative configuration.
+    /// </summary>
+    public AppConfig GetSnapshot()
+    {
+        lock (_syncRoot)
+        {
+            return _current.Clone();
+        }
+    }
+
+    /// <summary>
+    /// Applies a mutation to a copy of the authoritative configuration, saves it atomically,
+    /// updates the in-memory state, and raises <see cref="ConfigChanged"/>.
+    /// </summary>
+    public AppConfig Update(Action<AppConfig> mutator)
+    {
+        ArgumentNullException.ThrowIfNull(mutator);
+
+        AppConfig eventSnapshot;
+        lock (_syncRoot)
+        {
+            var next = _current.Clone();
+            mutator(next);
+            next = NormalizeClone(next);
+            SaveAtomic(ConfigPath, next);
+            _current = next.Clone();
+            eventSnapshot = next.Clone();
+        }
+
+        ConfigChanged?.Invoke(this, eventSnapshot);
+        return eventSnapshot.Clone();
+    }
+
+    /// <summary>
+    /// Persists <paramref name="config"/> atomically, updates the authoritative in-memory snapshot,
+    /// and raises <see cref="ConfigChanged"/>.
+    /// </summary>
+    public void Save(AppConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+
+        AppConfig eventSnapshot;
+        lock (_syncRoot)
+        {
+            var normalized = NormalizeClone(config);
+            SaveAtomic(ConfigPath, normalized);
+            _current = normalized.Clone();
+            eventSnapshot = normalized.Clone();
+        }
+
+        ConfigChanged?.Invoke(this, eventSnapshot);
+    }
+
+    /// <summary>
+    /// Reloads configuration from disk into the authoritative snapshot.
+    /// </summary>
+    public AppConfig Reload()
+    {
+        lock (_syncRoot)
+        {
+            _current = LoadFromDisk(ConfigPath);
+            return _current.Clone();
+        }
+    }
+
+    private static AppConfig LoadFromDisk(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return NormalizeClone(new AppConfig());
+        }
+
+        try
+        {
+            var json = File.ReadAllText(path);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return NormalizeClone(new AppConfig());
+            }
+
+            var loaded = JsonSerializer.Deserialize<AppConfig>(json, SerializerOptions);
+            return NormalizeClone(loaded ?? new AppConfig());
+        }
+        catch (Exception ex) when (
+            ex is JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return NormalizeClone(new AppConfig());
+        }
+    }
+
+    private static AppConfig NormalizeClone(AppConfig config)
+    {
+        var clone = config.Clone();
+        for (int i = 0; i < clone.FavoriteFolders.Length; i++)
+        {
+            if (string.IsNullOrWhiteSpace(clone.FavoriteFolders[i]))
+            {
+                clone.FavoriteFolders[i] = null;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(clone.GpuAdapter))
+        {
+            clone.GpuAdapter = "Auto";
+        }
+
+        if (string.IsNullOrWhiteSpace(clone.TranslationModel))
+        {
+            clone.TranslationModel = TranslationModelOption.DefaultModelFileName;
+        }
+
+        return clone;
+    }
+
+    private static void SaveAtomic(string targetPath, AppConfig config)
+    {
+        var dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var fileName = Path.GetFileName(targetPath);
+        var tempPath = string.IsNullOrEmpty(dir)
+            ? $".{fileName}.{Guid.NewGuid():N}.tmp"
+            : Path.Combine(dir, $".{fileName}.{Guid.NewGuid():N}.tmp");
+
+        var json = JsonSerializer.Serialize(config, SerializerOptions);
+        try
+        {
+            File.WriteAllText(tempPath, json);
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Ignore cleanup failure when preserving original save exception.
+            }
+
+            throw;
+        }
+    }
+}

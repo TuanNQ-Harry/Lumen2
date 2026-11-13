@@ -44,16 +44,7 @@ public sealed class PlaylistItem
         Duration = duration;
         PixelWidth = pixelWidth;
         PixelHeight = pixelHeight;
-        Type = DetermineMediaType(FilePath);
-    }
-
-    private static MediaType DetermineMediaType(string path)
-    {
-        var ext = Path.GetExtension(path);
-        if (SupportedExtensions.Video.Contains(ext)) return MediaType.Video;
-        if (SupportedExtensions.Image.Contains(ext)) return MediaType.Image;
-        if (SupportedExtensions.Audio.Contains(ext)) return MediaType.Audio;
-        return MediaType.Unknown;
+        Type = SupportedExtensions.GetMediaType(FilePath);
     }
 
     public override string ToString() => FileName;

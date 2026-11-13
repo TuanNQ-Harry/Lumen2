@@ -53,4 +53,21 @@ public static class SupportedExtensions
 
         return All.Contains(Path.GetExtension(filePath));
     }
+
+    /// <summary>
+    /// Categorizes <paramref name="filePath"/> into a <see cref="MediaType"/> based on its extension.
+    /// </summary>
+    public static MediaType GetMediaType(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return MediaType.Unknown;
+        }
+
+        var ext = Path.GetExtension(filePath);
+        if (Video.Contains(ext)) return MediaType.Video;
+        if (Image.Contains(ext)) return MediaType.Image;
+        if (Audio.Contains(ext)) return MediaType.Audio;
+        return MediaType.Unknown;
+    }
 }
