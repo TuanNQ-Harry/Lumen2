@@ -153,8 +153,10 @@ public sealed class ContextMenuHandler
 
     private void RegisterFileAssociations()
     {
-        var ok = FileAssociationHelper.RegisterAll();
-        _vm.ShowOsd(ok ? "Lumen2 file associations registered" : "Could not register file associations");
+        var status = FileAssociationHelper.RegisterAndOpenDefaultApps();
+        _vm.ShowOsd(status.OverriddenByUserChoiceCount > 0
+            ? $"Registered ({status.DefaultCount}/{status.TotalCount} active) — select Set default in Windows Settings"
+            : $"Lumen2 set as default for {status.TotalCount} media extensions");
     }
 
     private static void RevealInExplorer(string filePath)

@@ -343,12 +343,22 @@
                                                            Foreground="{StaticResource TextSecondaryBrush}"
                                                            VerticalAlignment="Center"
                                                            Margin="0,0,8,0" />
-                                                <TextBlock DockPanel.Dock="Right"
-                                                           Text="{Binding DurationText}"
-                                                           Foreground="{StaticResource TextSecondaryBrush}"
-                                                           FontSize="11.5"
-                                                           VerticalAlignment="Center"
-                                                           Margin="8,0,0,0" />
+                                                <StackPanel DockPanel.Dock="Right"
+                                                            Orientation="Horizontal"
+                                                            VerticalAlignment="Center"
+                                                            Margin="8,0,0,0">
+                                                    <TextBlock Text="{Binding DurationText}"
+                                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                                               FontSize="11.5"
+                                                               VerticalAlignment="Center"
+                                                               Margin="0,0,6,0"
+                                                               Visibility="{Binding DurationText, Converter={StaticResource NotNullToVisibilityConverter}}" />
+                                                    <TextBlock Text="{Binding SizeText}"
+                                                               Foreground="{StaticResource TextMutedBrush}"
+                                                               FontSize="11"
+                                                               VerticalAlignment="Center"
+                                                               Visibility="{Binding SizeText, Converter={StaticResource NotNullToVisibilityConverter}}" />
+                                                </StackPanel>
                                                 <TextBlock Text="{Binding FileName}"
                                                            ToolTip="{Binding FilePath}"
                                                            Foreground="{StaticResource TextPrimaryBrush}"

@@ -100,6 +100,8 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private readonly WhisperModelManager _modelManager;
     private readonly Func<string?, string?> _folderPicker;
     private readonly Action<Action>? _uiDispatch;
+    private readonly Func<AssociationStatusSummary> _getAssociationStatus;
+    private readonly Func<AssociationStatusSummary> _registerDefaultApps;
     private CancellationTokenSource? _downloadCts;
     private bool _isUpdatingFromConfig;
     private bool _disposed;
@@ -118,6 +120,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private double _downloadProgress;
     private string _downloadStatusText = string.Empty;
     private bool _isVadInstalled;
+    private string _defaultAppStatusText = string.Empty;
 
     /// <summary>Tracks the most recent asynchronous model download operation for deterministic UI testing.</summary>
     internal Task? ActiveDownloadTask { get; private set; }
@@ -128,7 +131,9 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         WhisperModelManager modelManager,
         GpuService? gpuService = null,
         Func<string?, string?>? folderPicker = null,
-        Action<Action>? uiDispatch = null)
+        Action<Action>? uiDispatch = null,
+        Func<AssociationStatusSummary>? getAssociationStatus = null,
+        Func<AssociationStatusSummary>? registerDefaultApps = null)
     {
         ArgumentNullException.ThrowIfNull(configService);
         ArgumentNullException.ThrowIfNull(modelManager);
@@ -137,6 +142,8 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         _modelManager = modelManager;
         _folderPicker = folderPicker ?? DefaultPickFolder;
         _uiDispatch = uiDispatch;
+        _getAssociationStatus = getAssociationStatus ?? FileAssociationHelper.GetAssociationStatus;
+        _registerDefaultApps = registerDefaultApps ?? (() => FileAssociationHelper.RegisterAndOpenDefaultApps());
 
         GpuAdapters.Add("Auto");
         if (gpuService is not null)
@@ -164,6 +171,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         ClearFavoriteFolderCommand = new RelayCommand(ExecuteClearFavoriteFolder);
         DownloadModelCommand = new RelayCommand(ExecuteDownloadModel, () => !IsDownloading);
         CancelDownloadCommand = new RelayCommand(ExecuteCancelDownload, () => IsDownloading);
+        SetDefaultMediaAppCommand = new RelayCommand(ExecuteSetDefaultMediaApp);
         SaveCommand = new RelayCommand(() =>
         {
             PersistAll();
@@ -173,6 +181,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         _configService.ConfigChanged += OnExternalConfigChanged;
         ApplySnapshot(snapshot);
         RefreshModelStatuses();
+        RefreshDefaultAppStatus();
     }
 
     /// <summary>Raised when the Settings window should close cleanly.</summary>
@@ -202,8 +211,18 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     /// <summary>Cancels an in-flight model download.</summary>
     public ICommand CancelDownloadCommand { get; }
 
+    /// <summary>Registers Lumen2 file associations and opens Windows Default Apps settings when needed.</summary>
+    public ICommand SetDefaultMediaAppCommand { get; }
+
     /// <summary>Saves settings and requests dialog closure.</summary>
     public ICommand SaveCommand { get; }
+
+    /// <summary>Human-readable summary of HKCU file association coverage.</summary>
+    public string DefaultAppStatusText
+    {
+        get => _defaultAppStatusText;
+        private set => SetField(ref _defaultAppStatusText, value);
+    }
 
     /// <summary>Seek interval in seconds.</summary>
     public int SeekSeconds
@@ -540,6 +559,42 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private sealed class InlineProgress(Action<double> handler) : IProgress<double>
     {
         public void Report(double value) => handler(value);
+    }
+
+    private void ExecuteSetDefaultMediaApp()
+    {
+        try
+        {
+            var status = _registerDefaultApps();
+            ApplyDefaultAppStatus(status);
+        }
+        catch (Exception ex)
+        {
+            DefaultAppStatusText = $"Could not update file associations: {ex.Message}";
+        }
+    }
+
+    private void RefreshDefaultAppStatus()
+    {
+        try
+        {
+            ApplyDefaultAppStatus(_getAssociationStatus());
+        }
+        catch (Exception)
+        {
+            DefaultAppStatusText = "Windows default association status unavailable.";
+        }
+    }
+
+    private void ApplyDefaultAppStatus(AssociationStatusSummary status)
+    {
+        DefaultAppStatusText = status.OverriddenByUserChoiceCount > 0
+            ? string.Create(
+                CultureInfo.InvariantCulture,
+                $"{status.DefaultCount}/{status.TotalCount} extensions active in Lumen2 ({status.OverriddenByUserChoiceCount} managed by Windows UserChoice — click \"Set default\" for Lumen2 Media Player in Windows Settings).")
+            : status.DefaultCount >= status.TotalCount
+                ? string.Create(CultureInfo.InvariantCulture, $"Lumen2 is registered as default for all {status.TotalCount} supported media formats.")
+                : string.Create(CultureInfo.InvariantCulture, $"{status.DefaultCount}/{status.TotalCount} supported media formats defaulted to Lumen2.");
     }
 
     private void ExecuteCancelDownload() => _downloadCts?.Cancel();

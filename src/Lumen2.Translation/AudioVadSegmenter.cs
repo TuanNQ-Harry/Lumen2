@@ -50,14 +50,9 @@ public sealed class AudioVadSegmenter : IAsyncDisposable
             try
             {
                 int threads = Math.Max(1, Math.Min(4, Environment.ProcessorCount / 2));
-                var ((vadFactory, vadProcessor), _, _) =
-                    WhisperRuntimeConfigurator.InitializeWithFallback(
-                        useVulkan,
-                        useGpu => BuildSileroVad(vadModelPath, useGpu, threads, _options),
-                        _log);
-
-                _vadFactory = vadFactory;
-                _vadProcessor = vadProcessor;
+                // Silero VAD must execute on CPU (useGpu: false); ggml-vulkan aborts on Silero ops.
+                WhisperRuntimeConfigurator.ConfigureRuntimeOrder(useVulkan);
+                (_vadFactory, _vadProcessor) = BuildSileroVad(vadModelPath, useGpu: false, threads, _options);
             }
             catch (Exception ex)
             {

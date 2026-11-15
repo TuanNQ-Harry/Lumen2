@@ -675,7 +675,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         }
     }
 
-    /// <summary>Loads folder watch progress ONLY for the active folder (zero full-library dump).</summary>
+    /// <summary>Loads folder watch progress and cached media metadata ONLY for the active folder (zero full-library dump).</summary>
     public async Task LoadFolderWatchProgressAsync(string folderPath, CancellationToken ct = default)
     {
         if (_libraryStore is null || string.IsNullOrWhiteSpace(folderPath))
@@ -686,15 +686,69 @@ public sealed class PlaylistViewModel : ViewModelBase
         try
         {
             var entries = await _libraryStore.GetByFolderAsync(folderPath, 5000, ct).ConfigureAwait(false);
-            foreach (var entry in entries)
+            if (ct.IsCancellationRequested || entries.Count == 0)
             {
-                if (entry.Duration is > 0 && entry.LastPosition > 0)
-                {
-                    _watchProgressByPath[entry.FilePath] = Math.Clamp(entry.LastPosition / entry.Duration.Value, 0d, 1d);
-                }
+                return;
             }
 
-            await UiDispatcher.InvokeAsync(null, ApplyWatchProgressToVisibleRows).ConfigureAwait(false);
+            await UiDispatcher.InvokeAsync(null, () =>
+            {
+                var entriesByPath = new Dictionary<string, MediaEntryRecord>(StringComparer.OrdinalIgnoreCase);
+                foreach (var entry in entries)
+                {
+                    entriesByPath[entry.FilePath] = entry;
+                    if (entry.Duration is > 0 && entry.LastPosition > 0)
+                    {
+                        _watchProgressByPath[entry.FilePath] = Math.Clamp(entry.LastPosition / entry.Duration.Value, 0d, 1d);
+                    }
+                }
+
+                var updatedPaths = new List<string>();
+                foreach (var item in _playlist.Items)
+                {
+                    if (!entriesByPath.TryGetValue(item.FilePath, out var entry))
+                    {
+                        continue;
+                    }
+
+                    if (entry.FileSize > 0 && item.FileSize > 0 && entry.FileSize != item.FileSize)
+                    {
+                        continue;
+                    }
+
+                    var itemUpdated = false;
+                    if (!item.IsImage && item.Duration is not > 0 && entry.Duration is > 0)
+                    {
+                        item.Duration = entry.Duration.Value;
+                        itemUpdated = true;
+                    }
+
+                    if ((item.PixelWidth is not > 0 || item.PixelHeight is not > 0) &&
+                        entry.PixelWidth is > 0 &&
+                        entry.PixelHeight is > 0)
+                    {
+                        item.PixelWidth = entry.PixelWidth;
+                        item.PixelHeight = entry.PixelHeight;
+                        itemUpdated = true;
+                    }
+
+                    if (itemUpdated)
+                    {
+                        updatedPaths.Add(item.FilePath);
+                    }
+                }
+
+                ApplyWatchProgressToVisibleRows();
+                if (updatedPaths.Count > 0)
+                {
+                    RefreshRowMetadata(updatedPaths);
+                    if (_sortMode is SortMode.DurationAsc or SortMode.DurationDesc or SortMode.ResolutionAsc or SortMode.ResolutionDesc)
+                    {
+                        _playlist.ReapplySort();
+                        RefreshPlaylistItems();
+                    }
+                }
+            }).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

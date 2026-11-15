@@ -1,6 +1,8 @@
 using System.Reflection;
 using FluentAssertions;
+using Lumen2.App;
 using Lumen2.App.ViewModels;
+using Microsoft.Win32;
 using Lumen2.Core.Models;
 using Lumen2.Services;
 using Lumen2.Translation;
@@ -212,5 +214,87 @@ public sealed class SettingsViewModelTests
         cancelVm.IsDownloading.Should().BeFalse();
         cancelVm.DownloadStatusText.Should().Be("Download cancelled.");
         cancellableManager.IsModelInstalled(TranslationModelOption.FallbackModelFileName).Should().BeFalse();
+    }
+
+    [Fact]
+    public void SetDefaultMediaAppCommand_UpdatesStatusSummaryFromRegistrationResult()
+    {
+        using var scope = new TempTestScope();
+        var config = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        var modelManager = new WhisperModelManager(scope.CreateSubDir("models"));
+        var registeredCalls = 0;
+
+        using var vm = new SettingsViewModel(
+            config,
+            modelManager,
+            getAssociationStatus: () => new AssociationStatusSummary(27, 19, 8),
+            registerDefaultApps: () =>
+            {
+                registeredCalls++;
+                return new AssociationStatusSummary(27, 27, 0);
+            });
+
+        vm.DefaultAppStatusText.Should().Contain("19/27").And.Contain("8 managed by Windows UserChoice");
+
+        vm.SetDefaultMediaAppCommand.Execute(null);
+
+        registeredCalls.Should().Be(1);
+        vm.DefaultAppStatusText.Should().Contain("all 27 supported media formats");
+    }
+
+    [Fact]
+    public void FileAssociationHelper_RegistersExtensionsApplicationTypesAndDetectsUserChoice()
+    {
+        var tempSubKey = $@"Software\Lumen2\TestTempAssoc_{Guid.NewGuid():N}";
+        try
+        {
+            using var root = Registry.CurrentUser.CreateSubKey(tempSubKey);
+            using var classesRoot = root.CreateSubKey(@"Software\Classes");
+            using var fileAssocs = root.CreateSubKey(@"Software\Lumen2\Capabilities\FileAssociations");
+
+            var fakeExe = @"C:\Program Files\Lumen2\Lumen2.App.exe";
+            FileAssociationHelper.RegisterApplicationEntryCore(fakeExe, classesRoot);
+
+            foreach (var ext in SupportedExtensions.All)
+            {
+                FileAssociationHelper.RegisterExtensionCore(
+                    ext,
+                    FileAssociationHelper.GetProgIdForExtension(ext),
+                    classesRoot,
+                    fileAssocs);
+            }
+
+            FileAssociationHelper.GetProgIdForExtension(".gif").Should().Be("Lumen2.MediaPlayer.Video");
+            FileAssociationHelper.GetProgIdForExtension(".mp3").Should().Be("Lumen2.MediaPlayer.Audio");
+            FileAssociationHelper.GetProgIdForExtension(".png").Should().Be("Lumen2.MediaPlayer.Image");
+
+            using (var appSupported = classesRoot.OpenSubKey(@"Applications\Lumen2.App.exe\SupportedTypes"))
+            {
+                appSupported.Should().NotBeNull();
+                appSupported!.GetValue(".mp4").Should().Be("");
+                appSupported.GetValue(".heic").Should().Be("");
+            }
+
+            using (var mp4Class = classesRoot.OpenSubKey(".mp4"))
+            {
+                mp4Class.Should().NotBeNull();
+                mp4Class!.GetValue(null).Should().Be("Lumen2.MediaPlayer.Video");
+            }
+
+            // Simulate a Windows Explorer UserChoice override on .mp4 only
+            using (var userChoice = root.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.mp4\UserChoice"))
+            {
+                userChoice.SetValue("ProgId", "OtherPlayer.mp4");
+            }
+
+            var status = FileAssociationHelper.GetAssociationStatusCore(root);
+            status.TotalCount.Should().Be(SupportedExtensions.All.Count);
+            status.OverriddenByUserChoiceCount.Should().Be(1);
+            status.DefaultCount.Should().Be(SupportedExtensions.All.Count - 1);
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(tempSubKey, throwOnMissingSubKey: false);
+        }
     }
 }

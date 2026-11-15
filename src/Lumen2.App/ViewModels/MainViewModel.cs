@@ -451,6 +451,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         {
             Playlist.LoadPlaylist(firstFile);
             ThumbnailGridRefreshRequested?.Invoke();
+            StartPlaylistMetadataPipeline(folderPath: null);
             if (autoplayFirst && Playlist.Model.Count > 0)
             {
                 Playlist.PlayAt(0);
@@ -500,6 +501,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         Playlist.SetItems(collected);
         ThumbnailGridRefreshRequested?.Invoke();
+        StartPlaylistMetadataPipeline(folderPath: null);
         if (autoplayFirst && Playlist.Model.Count > 0)
         {
             Playlist.PlayAt(0);
@@ -570,7 +572,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             ThumbnailGridRefreshRequested?.Invoke();
             StatusText = Playlist.ItemCountText;
 
-            _ = Playlist.LoadFolderWatchProgressAsync(folderPath, scanCt);
+            StartPlaylistMetadataPipeline(folderPath);
 
             if (!string.IsNullOrWhiteSpace(selectedFileToPlay))
             {
@@ -583,11 +585,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             else if (autoplayFirst && Playlist.Model.Count > 0)
             {
                 Playlist.PlayAt(0);
-            }
-
-            if (Playlist.SortMode is SortMode.DurationAsc or SortMode.DurationDesc or SortMode.ResolutionAsc or SortMode.ResolutionDesc)
-            {
-                StartOnDemandProbeForSort();
             }
         }
         catch (OperationCanceledException)
@@ -902,7 +899,15 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             StatusText = msg;
             ShowOsd(msg);
         };
-        Playlist.SortMetadataNeeded += _ => StartOnDemandProbeForSort();
+        Playlist.SortMetadataNeeded += _ => StartPlaylistMetadataPipeline(folderPath: null);
+
+        Playback.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(PlaybackViewModel.Duration))
+            {
+                SyncActiveDurationMetadata();
+            }
+        };
 
         Playback.PositionObserved += pos =>
         {
@@ -945,6 +950,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                 {
                     Playlist.AddItems([DisplayFormatHelper.CreatePlaylistItem(addedPath)]);
                     ThumbnailGridRefreshRequested?.Invoke();
+                    StartPlaylistMetadataPipeline(folderPath: null);
                 }
             }
 
@@ -952,12 +958,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         };
     }
 
-    private void StartOnDemandProbeForSort()
+    private void StartPlaylistMetadataPipeline(string? folderPath)
     {
-        var unprobed = Playlist.Model.Items
-            .Where(i => i.PixelWidth is not > 0 || i.PixelHeight is not > 0 || (!i.IsImage && i.Duration is not > 0))
-            .ToList();
-        if (unprobed.Count == 0)
+        if (_disposed != 0)
         {
             return;
         }
@@ -971,20 +974,57 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         {
             try
             {
-                await _probeService.ProbeBatchAsync(unprobed, ct).ConfigureAwait(false);
-                if (ct.IsCancellationRequested)
+                if (!string.IsNullOrWhiteSpace(folderPath))
+                {
+                    await Playlist.LoadFolderWatchProgressAsync(folderPath, ct).ConfigureAwait(false);
+                }
+
+                List<PlaylistItem> unprobed = [];
+                await UiDispatcher.InvokeAsync(_uiDispatch, () =>
+                {
+                    unprobed = Playlist.Model.Items
+                        .Where(NeedsMetadataForPlaylist)
+                        .ToList();
+                }).ConfigureAwait(false);
+
+                if (ct.IsCancellationRequested || unprobed.Count == 0)
                 {
                     return;
                 }
 
-                void RefreshSorted()
+                var anyUpdated = false;
+                foreach (var chunk in unprobed.Chunk(8))
                 {
-                    Playlist.Model.ReapplySort();
-                    Playlist.RefreshPlaylistItems();
-                    ThumbnailGridRefreshRequested?.Invoke();
+                    if (ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    await _probeService.ProbeBatchAsync(chunk, ct).ConfigureAwait(false);
+                    var batchPaths = chunk
+                        .Where(i => (!i.IsImage && i.Duration is > 0) || (i.PixelWidth is > 0 && i.PixelHeight is > 0))
+                        .Select(i => i.FilePath)
+                        .ToList();
+                    if (batchPaths.Count > 0)
+                    {
+                        anyUpdated = true;
+                        UiDispatcher.Post(_uiDispatch, () => Playlist.RefreshRowMetadata(batchPaths));
+                    }
                 }
 
-                UiDispatcher.Post(_uiDispatch, RefreshSorted);
+                if (anyUpdated && !ct.IsCancellationRequested)
+                {
+                    UiDispatcher.Post(_uiDispatch, () =>
+                    {
+                        if (Playlist.SortMode is SortMode.DurationAsc or SortMode.DurationDesc or SortMode.ResolutionAsc or SortMode.ResolutionDesc)
+                        {
+                            Playlist.Model.ReapplySort();
+                            Playlist.RefreshPlaylistItems();
+                        }
+
+                        ThumbnailGridRefreshRequested?.Invoke();
+                    });
+                }
             }
             catch (OperationCanceledException)
             {
@@ -993,6 +1033,64 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             {
             }
         }, ct);
+    }
+
+    private static bool NeedsMetadataForPlaylist(PlaylistItem item) =>
+        (!item.IsImage && item.Duration is not > 0) ||
+        ((item.IsImage || item.IsVideo) && (item.PixelWidth is not > 0 || item.PixelHeight is not > 0));
+
+    private void SyncActiveDurationMetadata()
+    {
+        var current = CurrentMediaItem;
+        var dur = Playback.Duration;
+        if (current is null || current.IsImage || !double.IsFinite(dur) || dur <= 0)
+        {
+            return;
+        }
+
+        if (current.Duration is > 0 && Math.Abs(current.Duration.Value - dur) <= 0.5)
+        {
+            return;
+        }
+
+        current.Duration = dur;
+        Playlist.RefreshRowMetadata([current.FilePath]);
+
+        var pos = Playback.Position;
+        if (pos > 0)
+        {
+            Playlist.UpdateWatchProgress(current.FilePath, pos, dur);
+        }
+
+        if (_disposed == 0 && File.Exists(current.FilePath))
+        {
+            var ticks = TryGetLastWriteUtcTicks(current.FilePath);
+            var entry = MediaEntryUpsert.FromPlaylistItem(current, ticks);
+            _ = PersistMetadataSafelyAsync(entry);
+        }
+    }
+
+    private async Task PersistMetadataSafelyAsync(MediaEntryUpsert entry)
+    {
+        try
+        {
+            await _libraryStore.UpsertMetadataAsync(entry).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private static long TryGetLastWriteUtcTicks(string filePath)
+    {
+        try
+        {
+            return File.GetLastWriteTimeUtc(filePath).Ticks;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
     }
 
     private void ExecuteOpenFolder()

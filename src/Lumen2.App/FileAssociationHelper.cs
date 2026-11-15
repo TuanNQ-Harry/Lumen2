@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using Lumen2.Core.Models;
 using Microsoft.Win32;
@@ -83,11 +85,166 @@ public static class FileAssociationHelper
         commandKey.SetValue(null, openCommand);
     }
 
-    private static void RegisterExtension(string ext, string progId, RegistryKey fileAssocs)
+    /// <summary>Registers SupportedTypes under HKCU\Software\Classes\Applications for the running executable.</summary>
+    public static void RegisterApplicationEntry(string? executablePath = null)
+    {
+        var exePath = string.IsNullOrWhiteSpace(executablePath) ? Environment.ProcessPath : executablePath;
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            return;
+        }
+
+        using var classesRoot = Registry.CurrentUser.CreateSubKey(@"Software\Classes");
+        RegisterApplicationEntryCore(exePath, classesRoot);
+    }
+
+    /// <summary>Registers all Lumen2 file associations and opens Windows Default Apps when Windows UserChoice overrides any extension.</summary>
+    public static AssociationStatusSummary RegisterAndOpenDefaultApps(bool openSettingsIfOverridden = true)
+    {
+        var registered = RegisterAll();
+        if (registered)
+        {
+            RegisterApplicationEntry();
+        }
+
+        var status = GetAssociationStatus();
+        if (openSettingsIfOverridden && status.OverriddenByUserChoiceCount > 0)
+        {
+            OpenDefaultAppsSettings();
+        }
+
+        return status;
+    }
+
+    /// <summary>Inspects HKCU Explorer UserChoice and Software\Classes defaults for all supported media extensions.</summary>
+    public static AssociationStatusSummary GetAssociationStatus() =>
+        GetAssociationStatusCore(Registry.CurrentUser);
+
+    /// <summary>Opens Windows Default Apps settings so the user can apply Lumen2 across UserChoice-protected extensions in one click.</summary>
+    public static bool OpenDefaultAppsSettings()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "ms-settings:defaultapps?registeredAppUser=Lumen2",
+                UseShellExecute = true
+            });
+            return true;
+        }
+        catch (Exception)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "ms-settings:defaultapps",
+                    UseShellExecute = true
+                });
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+    }
+
+    internal static AssociationStatusSummary GetAssociationStatusCore(RegistryKey hkcuRoot)
+    {
+        ArgumentNullException.ThrowIfNull(hkcuRoot);
+
+        var total = 0;
+        var defaultCount = 0;
+        var overriddenCount = 0;
+
+        foreach (var ext in SupportedExtensions.All)
+        {
+            total++;
+            var expectedProgId = GetProgIdForExtension(ext);
+            using var userChoiceKey = hkcuRoot.OpenSubKey(
+                $@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice");
+            var userChoiceProgId = (userChoiceKey?.GetValue("ProgId") ?? userChoiceKey?.GetValue("ProgID")) as string;
+
+            if (!string.IsNullOrWhiteSpace(userChoiceProgId))
+            {
+                if (string.Equals(userChoiceProgId, expectedProgId, StringComparison.OrdinalIgnoreCase))
+                {
+                    defaultCount++;
+                }
+                else
+                {
+                    overriddenCount++;
+                }
+
+                continue;
+            }
+
+            using var classKey = hkcuRoot.OpenSubKey($@"Software\Classes\{ext}");
+            var classProgId = classKey?.GetValue(null) as string;
+            if (string.Equals(classProgId, expectedProgId, StringComparison.OrdinalIgnoreCase))
+            {
+                defaultCount++;
+            }
+        }
+
+        return new AssociationStatusSummary(total, defaultCount, overriddenCount);
+    }
+
+    internal static string GetProgIdForExtension(string ext) => SupportedExtensions.GetMediaType(ext) switch
+    {
+        MediaType.Audio => AudioProgId,
+        MediaType.Image => ImageProgId,
+        _ => VideoProgId
+    };
+
+    internal static void RegisterApplicationEntryCore(string exePath, RegistryKey classesRoot)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(exePath);
+        ArgumentNullException.ThrowIfNull(classesRoot);
+
+        var exeName = Path.GetFileName(exePath);
+        if (string.IsNullOrWhiteSpace(exeName))
+        {
+            return;
+        }
+
+        using var appKey = classesRoot.CreateSubKey($@"Applications\{exeName}");
+        appKey.SetValue("FriendlyAppName", AppDisplayName);
+
+        using (var cmdKey = appKey.CreateSubKey(@"shell\open\command"))
+        {
+            cmdKey.SetValue(null, $"\"{exePath}\" \"%1\"");
+        }
+
+        using var supportedTypes = appKey.CreateSubKey("SupportedTypes");
+        foreach (var ext in SupportedExtensions.All)
+        {
+            supportedTypes.SetValue(ext, string.Empty);
+        }
+    }
+
+    internal static void RegisterExtensionCore(
+        string ext,
+        string progId,
+        RegistryKey classesRoot,
+        RegistryKey fileAssocs)
     {
         fileAssocs.SetValue(ext, progId);
 
-        using var extKey = Registry.CurrentUser.CreateSubKey($@"Software\Classes\{ext}\OpenWithProgids");
-        extKey.SetValue(progId, Array.Empty<byte>(), RegistryValueKind.None);
+        using var extRootKey = classesRoot.CreateSubKey(ext);
+        extRootKey.SetValue(null, progId);
+
+        using var openWithKey = extRootKey.CreateSubKey("OpenWithProgids");
+        openWithKey.SetValue(progId, Array.Empty<byte>(), RegistryValueKind.None);
+    }
+
+    private static void RegisterExtension(string ext, string progId, RegistryKey fileAssocs)
+    {
+        using var classesRoot = Registry.CurrentUser.CreateSubKey(@"Software\Classes");
+        RegisterExtensionCore(ext, progId, classesRoot, fileAssocs);
     }
 }
+
+/// <summary>Summary of Windows HKCU file association coverage for Lumen2 supported extensions.</summary>
+public sealed record AssociationStatusSummary(int TotalCount, int DefaultCount, int OverriddenByUserChoiceCount);

@@ -150,4 +150,58 @@ public sealed class PlaylistViewModelTests
         vm.Model.CurrentItem.Should().BeNull();
         events.Should().ContainInOrder("stop:begin", "stop:end", "status:Recycled sole_clip.mp4");
     }
+
+    [Fact]
+    public void PlaylistItemViewModel_FormatsSizeAndDuration_AndNotifiesOnRefreshMetadata()
+    {
+        var videoPath = @"C:\Media\episode_01.mp4";
+        var unprobedVideo = new PlaylistItem(videoPath, 2048);
+        var videoRow = new PlaylistItemViewModel(unprobedVideo, 0);
+
+        videoRow.DurationText.Should().BeEmpty();
+        videoRow.SizeText.Should().Be("2.0 KB");
+
+        var changedProps = new List<string?>();
+        videoRow.PropertyChanged += (_, e) => changedProps.Add(e.PropertyName);
+
+        unprobedVideo.Duration = 75.0;
+        videoRow.RefreshMetadata();
+
+        videoRow.DurationText.Should().Be("01:15");
+        videoRow.SizeText.Should().Be("2.0 KB");
+        changedProps.Should().Contain(nameof(PlaylistItemViewModel.DurationText));
+        changedProps.Should().Contain(nameof(PlaylistItemViewModel.SizeText));
+
+        var imageRow = new PlaylistItemViewModel(new PlaylistItem(@"C:\Media\still.png", 1_572_864), 1);
+        imageRow.DurationText.Should().BeEmpty();
+        imageRow.SizeText.Should().Be("1.5 MB");
+    }
+
+    [Fact]
+    public async Task LoadFolderWatchProgressAsync_HydratesCachedDurationAndResolutionAndWatchProgress()
+    {
+        using var scope = new TempTestScope();
+        var folder = scope.CreateSubDir("Season1");
+        var clipPath = scope.CreateDummyFile(Path.Combine("Season1", "ep01.mkv"), 256);
+
+        var config = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        await using var store = new MediaLibraryStore(Path.Combine(scope.RootDir, "library.db"));
+        var lastWriteTicks = File.GetLastWriteTimeUtc(clipPath).Ticks;
+        await store.UpsertMetadataAsync(clipPath, 256, lastWriteTicks, MediaType.Video, 185.0, 1920, 1080);
+        await store.SavePlaybackPositionAsync(clipPath, 46.25);
+
+        var vm = new PlaylistViewModel(config, new FileOperationService(), new PlaylistIoService(), store);
+        vm.SetItems([new PlaylistItem(clipPath, 256)]);
+
+        vm.Items.Should().ContainSingle();
+        vm.Items[0].DurationText.Should().BeEmpty();
+        vm.Items[0].SizeText.Should().Be("256 B");
+
+        await vm.LoadFolderWatchProgressAsync(folder);
+
+        vm.Items[0].DurationText.Should().Be("03:05");
+        vm.Items[0].ResolutionText.Should().Be("1920 x 1080");
+        vm.Items[0].SizeText.Should().Be("256 B");
+        vm.Items[0].WatchProgress.Should().BeApproximately(0.25, 0.01);
+    }
 }

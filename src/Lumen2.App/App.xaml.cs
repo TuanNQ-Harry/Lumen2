@@ -13,6 +13,7 @@ namespace Lumen2.App;
 public partial class App : Application
 {
     private const string BenchmarkExitFlag = "--benchmark-startup-exit";
+    private const string RegisterAssociationsFlag = "--register-associations";
 
     private ServiceProvider? _serviceProvider;
     private SingleInstanceCoordinator? _singleInstance;
@@ -22,9 +23,22 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        if (e.Args.Any(a => string.Equals(a, RegisterAssociationsFlag, StringComparison.OrdinalIgnoreCase)))
+        {
+            var registered = FileAssociationHelper.RegisterAll();
+            if (registered)
+            {
+                FileAssociationHelper.RegisterApplicationEntry();
+            }
+
+            Shutdown(registered ? 0 : 1);
+            return;
+        }
+
         var isBenchmarkExit = e.Args.Any(a => string.Equals(a, BenchmarkExitFlag, StringComparison.OrdinalIgnoreCase));
         var openArgs = e.Args
-            .Where(a => !string.Equals(a, BenchmarkExitFlag, StringComparison.OrdinalIgnoreCase))
+            .Where(a => !string.Equals(a, BenchmarkExitFlag, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(a, RegisterAssociationsFlag, StringComparison.OrdinalIgnoreCase))
             .ToArray();
 
         if (!isBenchmarkExit)
@@ -95,6 +109,17 @@ public partial class App : Application
         {
             Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
                 _ = mainVm.OpenPathsAsync(openArgs, autoplayFirst: true));
+        }
+
+        if (!isBenchmarkExit)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
+            {
+                if (FileAssociationHelper.RegisterAll())
+                {
+                    FileAssociationHelper.RegisterApplicationEntry();
+                }
+            });
         }
     }
 

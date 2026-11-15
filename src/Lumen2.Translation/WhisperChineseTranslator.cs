@@ -62,6 +62,8 @@ public sealed class WhisperChineseTranslator : IChineseSpeechTranslator
         ActiveRuntime = activeRuntime;
         FellBackToCpu = fellBack;
 
+        // Preserve Vulkan runtime ordering when Whisper uses Vulkan, while AudioVadSegmenter
+        // executes Silero VAD tensors on CPU (UseGpu = false) to avoid ggml-vulkan abort on Silero ops.
         bool vadUseVulkan = activeRuntime == WhisperActiveRuntime.Vulkan;
         _vadSegmenter = new AudioVadSegmenter(vadModelPath, vadUseVulkan, vadOptions, log);
     }

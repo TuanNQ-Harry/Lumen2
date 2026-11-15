@@ -326,4 +326,56 @@ public sealed class PlaybackAndMainViewModelTests
 
         act.Should().NotThrow();
     }
+
+    [Fact]
+    public async Task PlaybackDurationChanged_AndOpenFolderCache_UpdatePlaylistRowDurationAndSize()
+    {
+        using var scope = new TempTestScope();
+        var mediaDir = scope.CreateSubDir("Library");
+        var cachedClip = scope.CreateDummyFile(Path.Combine("Library", "01_cached.mp4"), 2048);
+        var uncachedClip = scope.CreateDummyFile(Path.Combine("Library", "02_live.mkv"), 4096);
+
+        var (mainVm, engine, _, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            var ticks = File.GetLastWriteTimeUtc(cachedClip).Ticks;
+            await store.UpsertMetadataAsync(cachedClip, 2048, ticks, MediaType.Video, 92.0, 1280, 720);
+
+            await mainVm.OpenFolderAsync(mediaDir);
+
+            // Allow background folder metadata hydration task to apply cached length
+            for (var attempt = 0; attempt < 30 && mainVm.Playlist.Items.FirstOrDefault(r => r.FilePath == cachedClip)?.DurationText != "01:32"; attempt++)
+            {
+                await Task.Delay(25);
+            }
+
+            var cachedRow = mainVm.Playlist.Items.Single(r => r.FilePath == cachedClip);
+            cachedRow.DurationText.Should().Be("01:32");
+            cachedRow.SizeText.Should().Be("2.0 KB");
+
+            var liveRow = mainVm.Playlist.Items.Single(r => r.FilePath == uncachedClip);
+            liveRow.SizeText.Should().Be("4.0 KB");
+
+            await mainVm.PlayItemAsync(liveRow.Item!);
+            engine.EmitDuration(215.0);
+
+            liveRow.DurationText.Should().Be("03:35");
+
+            for (var attempt = 0; attempt < 30; attempt++)
+            {
+                var entry = await store.GetEntryAsync(uncachedClip);
+                if (entry?.Duration is > 214.0)
+                {
+                    break;
+                }
+
+                await Task.Delay(25);
+            }
+
+            var persisted = await store.GetEntryAsync(uncachedClip);
+            persisted.Should().NotBeNull();
+            persisted!.Duration.Should().BeApproximately(215.0, 0.1);
+        }
+    }
 }

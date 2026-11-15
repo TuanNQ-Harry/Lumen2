@@ -21,8 +21,9 @@ public sealed class PlaylistItemViewModel : ViewModelBase
         Item = item;
         VisibleIndex = index;
         _watchProgress = Math.Clamp(watchProgress, 0d, 1d);
-        DurationText = DisplayFormatHelper.FormatDuration(item.Duration);
+        DurationText = FormatPlaylistDuration(item);
         ResolutionText = DisplayFormatHelper.FormatResolution(item.PixelWidth, item.PixelHeight);
+        SizeText = Lumen2.Core.FormatHelpers.FormatSize(item.FileSize);
     }
 
     /// <summary>Creates a folder group header row ViewModel.</summary>
@@ -78,6 +79,9 @@ public sealed class PlaylistItemViewModel : ViewModelBase
     /// <summary>Formatted resolution text when known.</summary>
     public string ResolutionText { get; private set; } = string.Empty;
 
+    /// <summary>Formatted file size when known.</summary>
+    public string SizeText { get; private set; } = string.Empty;
+
     /// <summary>True when this item is currently active in the player.</summary>
     public bool IsPlaying
     {
@@ -114,10 +118,18 @@ public sealed class PlaylistItemViewModel : ViewModelBase
             return;
         }
 
-        DurationText = DisplayFormatHelper.FormatDuration(Item.Duration);
+        DurationText = FormatPlaylistDuration(Item);
         OnPropertyChanged(nameof(DurationText));
 
         ResolutionText = DisplayFormatHelper.FormatResolution(Item.PixelWidth, Item.PixelHeight);
         OnPropertyChanged(nameof(ResolutionText));
+
+        SizeText = Lumen2.Core.FormatHelpers.FormatSize(Item.FileSize);
+        OnPropertyChanged(nameof(SizeText));
     }
+
+    private static string FormatPlaylistDuration(PlaylistItem item) =>
+        !item.IsImage && item.Duration is > 0
+            ? DisplayFormatHelper.FormatDuration(item.Duration)
+            : string.Empty;
 }
