@@ -378,4 +378,314 @@ public sealed class PlaybackAndMainViewModelTests
             persisted!.Duration.Should().BeApproximately(215.0, 0.1);
         }
     }
+
+    [Fact]
+    public async Task TranslationSessionError_PreservesErrorStatusAndTooltipAndStopsSession()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, engine, factory, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            var videoPath = scope.CreateDummyFile("err_video.mp4", 128);
+            var item = new PlaylistItem(videoPath, 128, duration: 90.0);
+            mainVm.Playlist.SetItems([item]);
+            await mainVm.PlayItemAsync(item);
+            await mainVm.ToggleLiveTranslationAsync();
+
+            var session = factory.CreatedSessions[0];
+            session.RaiseError(new InvalidOperationException("ffmpeg.exe not found"));
+
+            await Task.Delay(50);
+
+            mainVm.IsLiveTranslationEnabled.Should().BeFalse();
+            mainVm.LiveTranslationStatusText.Should().Be("Translation Error");
+            mainVm.LiveTranslationErrorTooltip.Should().Be("ffmpeg.exe not found");
+            session.StopCalls.Should().Be(1);
+            session.DisposeCalls.Should().Be(1);
+            engine.ClearedOverlayIds.Should().Contain(1);
+        }
+    }
+
+    [Fact]
+    public async Task MiniPlayerToggle_RestoresPriorSidebarAndPlaylistVisibility_AndForwardsSubtitleStyles()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, _, factory, config, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            mainVm.Playlist.GroupByFolder.Should().BeFalse();
+            mainVm.Playlist.Model.GroupByFolder.Should().BeFalse();
+
+            mainVm.IsSidebarVisible = false;
+            mainVm.IsPlaylistVisible = true;
+
+            mainVm.IsMiniPlayer = true;
+            mainVm.IsSidebarVisible.Should().BeFalse();
+            mainVm.IsPlaylistVisible.Should().BeFalse();
+
+            mainVm.IsMiniPlayer = false;
+            mainVm.IsSidebarVisible.Should().BeFalse();
+            mainVm.IsPlaylistVisible.Should().BeTrue();
+
+            var videoPath = scope.CreateDummyFile("styled.mp4", 128);
+            var item = new PlaylistItem(videoPath, 128, duration: 60.0);
+            mainVm.Playlist.SetItems([item]);
+            await mainVm.PlayItemAsync(item);
+            await mainVm.ToggleLiveTranslationAsync();
+
+            config.Update(cfg =>
+            {
+                cfg.SubFontSize = 46;
+                cfg.SubColor = "#FFFFFF00";
+                cfg.SubFontName = "Arial";
+            });
+
+            var updated = factory.CreatedSessions[0].LastUpdatedOptions;
+            updated.Should().NotBeNull();
+            updated!.FontSize.Should().Be(46);
+            updated.SubColor.Should().Be("#FFFFFF00");
+            updated.SubFontName.Should().Be("Arial");
+        }
+    }
+
+    [Fact]
+    public async Task ToggleLiveTranslation_CancelWhileLoadingModel_CleansUpSessionAndResetsOffState()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, engine, _, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            var loadingEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseLoad = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var createdSession = new FakeLiveTranslationSession();
+
+            var delayedFactory = new AsyncDelayTranslationFactory(async ct =>
+            {
+                loadingEntered.TrySetResult();
+                await releaseLoad.Task;
+                return (createdSession, null);
+            });
+
+            var playback = new Lumen2.App.ViewModels.PlaybackViewModel(engine, mainVm.ConfigService, uiDispatch: a => a());
+            await using var delayedVm = new Lumen2.App.ViewModels.MainViewModel(
+                mainVm.ConfigService,
+                playback,
+                new Lumen2.App.ViewModels.PlaylistViewModel(mainVm.ConfigService, new Lumen2.Services.FileOperationService(), new Lumen2.Services.PlaylistIoService(), store, uiDispatch: a => a()),
+                new Lumen2.App.ViewModels.FolderTreeViewModel(),
+                new Lumen2.Services.MediaScannerService(),
+                scope.Track(new Lumen2.Services.MediaProbeService(store)),
+                store,
+                scope.Track(new Lumen2.Services.FolderWatcherService()),
+                scope.Track(new Lumen2.Services.ThumbnailService(50, scope.CreateSubDir("tcache"))),
+                scope.Track(new Lumen2.App.Services.ImageCacheService(scope.Track(new Lumen2.Services.ThumbnailService(50, scope.CreateSubDir("tcache2"))))),
+                scope.Track(new Lumen2.Services.PerformanceLogService(Path.Combine(scope.RootDir, "p2.log"))),
+                delayedFactory,
+                overlayTargetOverride: engine,
+                uiDispatch: a => a());
+
+            var video = new PlaylistItem(scope.CreateDummyFile("slow_load.mp4", 64), 64, duration: 30);
+            delayedVm.Playlist.SetItems([video]);
+            await delayedVm.PlayItemAsync(video);
+
+            var toggleTask = delayedVm.ToggleLiveTranslationAsync();
+            await loadingEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            delayedVm.LiveTranslationStatusText.Should().Be("Loading model...");
+            delayedVm.IsLiveTranslationEnabled.Should().BeTrue();
+
+            // User cancels by toggling T off while model is still loading on background thread
+            await delayedVm.ToggleLiveTranslationAsync();
+            delayedVm.IsLiveTranslationEnabled.Should().BeFalse();
+            delayedVm.LiveTranslationStatusText.Should().Be("Off");
+
+            // Now model finishes loading cleanly -> must dispose stale session without activating subtitles
+            releaseLoad.TrySetResult();
+            await toggleTask;
+
+            delayedVm.IsLiveTranslationEnabled.Should().BeFalse();
+            delayedVm.LiveTranslationStatusText.Should().Be("Off");
+            createdSession.DisposeCalls.Should().Be(1);
+        }
+    }
+
+    [Fact]
+    public async Task KeepTranslationAcrossVideos_RestartsSessionOnVideoSwitch_SyncsAudioTrackChange_AndUpdatesTelemetry()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, engine, factory, config, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            config.Update(cfg => cfg.TranslationKeepEnabledAcrossVideos = true);
+
+            var ep1 = new PlaylistItem(scope.CreateDummyFile("ep1.mkv", 128), 128, duration: 90);
+            var ep2 = new PlaylistItem(scope.CreateDummyFile("ep2.mkv", 128), 128, duration: 90);
+            var still = new PlaylistItem(scope.CreateDummyFile("still.jpg", 64), 64);
+            mainVm.Playlist.SetItems([ep1, ep2, still]);
+
+            engine.SimulatedAudioStreamIndex = 1;
+            await mainVm.PlayItemAsync(ep1);
+            await mainVm.ToggleLiveTranslationAsync();
+
+            mainVm.IsLiveTranslationEnabled.Should().BeTrue();
+            factory.CreatedSessions.Should().HaveCount(1);
+            factory.CreateRequests[0].Should().Be((1, 1.0));
+
+            // Advancing to episode 2 keeps live translation enabled automatically.
+            await mainVm.PlayItemAsync(ep2);
+            mainVm.IsLiveTranslationEnabled.Should().BeTrue();
+            factory.CreatedSessions.Should().HaveCount(2);
+            factory.CreatedSessions[1].StartedMediaPath.Should().Be(ep2.FilePath);
+            factory.CreatedSessions[0].DisposeCalls.Should().Be(1);
+
+            // Cycling audio track updates stream index and restarts live translation for the new track.
+            engine.SimulatedAudioStreamIndex = 2;
+            engine.EmitAudioTrackChanged(2);
+            for (var attempt = 0; attempt < 30 && factory.CreatedSessions.Count < 3; attempt++)
+            {
+                await Task.Delay(20);
+            }
+
+            factory.CreatedSessions.Should().HaveCount(3);
+            factory.CreateRequests[2].AudioStreamIndex.Should().Be(2);
+
+            var activeSession = factory.CreatedSessions[2];
+            activeSession.RaiseMetrics(new LiveTranslationMetrics(
+                TimeSpan.FromSeconds(10),
+                TimeSpan.FromSeconds(30),
+                LastChunkElapsedMs: 620,
+                CachedSegmentCount: 1,
+                CacheHitOnLastSeek: false));
+            mainVm.LiveTranslationBadgeTooltip.Should().Contain("00:10-00:30").And.Contain("620 ms");
+
+            config.Update(cfg =>
+            {
+                cfg.SubPositionTop = true;
+                cfg.SubBackgroundBox = true;
+            });
+            mainVm.Playback.SetSpeed(1.5);
+
+            activeSession.LastUpdatedOptions.Should().NotBeNull();
+            activeSession.LastUpdatedOptions!.SubPositionTop.Should().BeTrue();
+            activeSession.LastUpdatedOptions.SubBackgroundBox.Should().BeTrue();
+            activeSession.LastUpdatedOptions.PlaybackSpeed.Should().BeApproximately(1.5, 0.01);
+            activeSession.LastUpdatedOptions.OverlayResX.Should().Be(1280);
+            activeSession.LastUpdatedOptions.OverlayResY.Should().Be(720);
+            activeSession.LastUpdatedOptions.MaxCharsPerLine.Should().Be(42);
+
+            // Portrait 9:16 video dimensions (e.g. 1080x1880) switch ASS canvas to 720x1280 and MaxCharsPerLine to 30.
+            engine.EmitVideoSizeChanged(1080, 1880);
+            activeSession.LastUpdatedOptions.OverlayResX.Should().Be(720);
+            activeSession.LastUpdatedOptions.OverlayResY.Should().Be(1280);
+            activeSession.LastUpdatedOptions.MaxCharsPerLine.Should().Be(30);
+            activeSession.LastUpdatedOptions.FontSize.Should().Be(38);
+
+            // Ultra-tall 270:583 phone video dimensions (e.g. 1080x2332) further tighten MaxCharsPerLine to 28.
+            engine.EmitVideoSizeChanged(1080, 2332);
+            activeSession.LastUpdatedOptions.OverlayResX.Should().Be(720);
+            activeSession.LastUpdatedOptions.OverlayResY.Should().Be(1280);
+            activeSession.LastUpdatedOptions.MaxCharsPerLine.Should().Be(28);
+
+            // Switching to a still photo disables translation cleanly.
+            await mainVm.PlayItemAsync(still);
+            mainVm.IsLiveTranslationEnabled.Should().BeFalse();
+            activeSession.DisposeCalls.Should().Be(1);
+        }
+    }
+
+    [Fact]
+    public async Task PlaybackNearEnd_ResetsSavedResumePositionToZero()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, engine, _, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            var videoPath = scope.CreateDummyFile("finished_episode.mp4", 128);
+            var item = new PlaylistItem(videoPath, 128, duration: 120.0);
+            mainVm.Playlist.SetItems([item]);
+
+            await mainVm.PlayItemAsync(item);
+            engine.EmitDuration(120.0);
+            engine.EmitPosition(118.0); // Within 5 seconds of EOF
+
+            await mainVm.StopPlaybackAsync();
+
+            var saved = await store.GetEntryAsync(videoPath);
+            saved.Should().NotBeNull();
+            saved!.LastPosition.Should().Be(0d);
+        }
+    }
+
+    [Fact]
+    public async Task PlaybackTransformsTranscriptDrawerRecentAndSavePlaylist_WorkEndToEnd()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, engine, factory, config, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            var clip1 = scope.CreateDummyFile("clip1.mp4", 128);
+            var item1 = new PlaylistItem(clip1, 128, duration: 90.0);
+            mainVm.Playlist.SetItems([item1]);
+            await mainVm.PlayItemAsync(item1);
+
+            mainVm.Playback.RotateVideoCommand.Execute(null);
+            engine.LastRotateDegrees.Should().Be(90);
+            mainVm.Playback.RotateVideoCommand.Execute(null);
+            engine.LastRotateDegrees.Should().Be(180);
+
+            mainVm.Playback.ToggleCropFillCommand.Execute(null);
+            engine.LastPanscan.Should().Be(1.0);
+            mainVm.Playback.ToggleDialogueNormalizeCommand.Execute(null);
+            engine.LastDialogueNormalize.Should().BeTrue();
+            config.GetSnapshot().DialogueNormalize.Should().BeTrue();
+
+            mainVm.Playback.ResetDelaysCommand.Execute(null);
+            engine.ResetDelaysCalls.Should().Be(1);
+
+            await mainVm.ToggleLiveTranslationAsync();
+            var session = factory.CreatedSessions[0];
+            session.RaiseCuesUpdated([
+                new TranslatedCue(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(7), "First translated cue"),
+                new TranslatedCue(TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(15), "Second translated cue")
+            ]);
+
+            mainVm.LiveTranscriptCues.Should().HaveCount(2);
+            mainVm.BuildTranscriptPlainText().Should().Contain("[00:04] First translated cue");
+            mainVm.SeekToTranscriptCue(TimeSpan.FromSeconds(12));
+            engine.SimulatedTimePos.Should().BeApproximately(12.0, 0.01);
+
+            mainVm.AdjustLiveTranslationTimingOffset(200);
+            config.GetSnapshot().TranslationTimingOffsetMs.Should().Be(200);
+            mainVm.AdjustSubtitleVerticalMargin(40);
+            config.GetSnapshot().SubMarginVertical.Should().Be(40);
+
+            var m3uPath = Path.Combine(scope.RootDir, "saved.m3u8");
+            mainVm.SavePlaylist(m3uPath);
+            File.ReadAllText(m3uPath).Should().Contain("clip1.mp4");
+
+            engine.EmitPosition(25.0);
+            await mainVm.StopPlaybackAsync();
+            var recent = await mainVm.GetRecentlyPlayedAsync(10);
+            recent.Should().Contain(r => string.Equals(r.FilePath, clip1, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    private sealed class AsyncDelayTranslationFactory(
+        Func<CancellationToken, Task<(Lumen2.App.Services.ILiveTranslationSession? Session, string? UnavailableReason)>> creator)
+        : Lumen2.App.Services.ILiveTranslationSessionFactory
+    {
+        public (Lumen2.App.Services.ILiveTranslationSession? Session, string? UnavailableReason) Create(
+            AppConfig config,
+            ISubtitleOverlayTarget overlayTarget) =>
+            throw new NotSupportedException("Should call CreateAsync.");
+
+        public Task<(Lumen2.App.Services.ILiveTranslationSession? Session, string? UnavailableReason)> CreateAsync(
+            AppConfig config,
+            ISubtitleOverlayTarget overlayTarget,
+            CancellationToken ct = default) => creator(ct);
+    }
 }

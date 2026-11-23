@@ -19,7 +19,10 @@ public sealed class MediaInfoViewModel : ViewModelBase
     private bool _isProbing;
 
     /// <summary>Creates a metadata ViewModel for <paramref name="item"/>.</summary>
-    public MediaInfoViewModel(PlaylistItem item, MediaProbeService? probeService = null)
+    public MediaInfoViewModel(
+        PlaylistItem item,
+        MediaProbeService? probeService = null,
+        IReadOnlyDictionary<string, string>? livePlaybackStats = null)
     {
         ArgumentNullException.ThrowIfNull(item);
         _item = item;
@@ -28,7 +31,37 @@ public sealed class MediaInfoViewModel : ViewModelBase
         _resolutionText = DisplayFormatHelper.FormatResolution(item.PixelWidth, item.PixelHeight, "Unknown");
         _fileSizeText = FormatSizeOrFallback(item.FileSize);
         _modifiedText = FormatModifiedTimestamp(item.FilePath);
+
+        if (livePlaybackStats is { Count: > 0 })
+        {
+            HasLiveStats = true;
+            string dec = livePlaybackStats.GetValueOrDefault("Decoder", "N/A");
+            string hw = livePlaybackStats.GetValueOrDefault("HW Decode", "Unknown");
+            LiveDecoderText = $"{dec} (HW: {hw})";
+            LiveVideoStreamText = livePlaybackStats.GetValueOrDefault("Video", "N/A");
+            string fps = livePlaybackStats.GetValueOrDefault("FPS", "0.0");
+            string drops = livePlaybackStats.GetValueOrDefault("Dropped Frames", "0");
+            LiveFpsDropsText = $"{fps} FPS (Dropped: {drops})";
+            string audio = livePlaybackStats.GetValueOrDefault("Audio", "N/A");
+            string api = livePlaybackStats.GetValueOrDefault("Render API", "D3D11");
+            LiveAudioRenderText = $"{audio} • {api}";
+        }
     }
+
+    /// <summary>True when live playback telemetry from <see cref="Playback.StatsCollector"/> is available.</summary>
+    public bool HasLiveStats { get; }
+
+    /// <summary>Active video decoder and hardware decode mode.</summary>
+    public string LiveDecoderText { get; } = string.Empty;
+
+    /// <summary>Active video frame dimensions and pixel format.</summary>
+    public string LiveVideoStreamText { get; } = string.Empty;
+
+    /// <summary>Active display/container frame rate and dropped frame count.</summary>
+    public string LiveFpsDropsText { get; } = string.Empty;
+
+    /// <summary>Active audio stream parameters and render API.</summary>
+    public string LiveAudioRenderText { get; } = string.Empty;
 
     /// <summary>File name without directory.</summary>
     public string FileName => _item.FileName;

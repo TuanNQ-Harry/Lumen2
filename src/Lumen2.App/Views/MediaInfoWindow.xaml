@@ -63,6 +63,46 @@
             </Grid>
         </Border>
 
+        <Border Background="{StaticResource BgPrimaryBrush}"
+                BorderBrush="{StaticResource BorderSubtleBrush}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="14"
+                Margin="0,12,0,0"
+                Visibility="{Binding HasLiveStats, Converter={StaticResource BoolToVisibilityConverter}}">
+            <StackPanel>
+                <TextBlock Text="Active Playback Engine"
+                           FontSize="12"
+                           FontWeight="SemiBold"
+                           Foreground="{StaticResource AccentBrush}"
+                           Margin="0,0,0,6" />
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="120" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Decoder / HW" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,3" />
+                    <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding LiveDecoderText}" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
+
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="Video Stream" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,3" />
+                    <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding LiveVideoStreamText}" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
+
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="FPS / Drops" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,3" />
+                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding LiveFpsDropsText}" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
+
+                    <TextBlock Grid.Row="3" Grid.Column="0" Text="Audio / Render" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,3" />
+                    <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding LiveAudioRenderText}" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
+                </Grid>
+            </StackPanel>
+        </Border>
+
         <DockPanel Margin="0,14,0,0">
             <TextBlock DockPanel.Dock="Left"
                        Text="Probing stream metadata..."

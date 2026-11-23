@@ -45,10 +45,9 @@ public sealed class KeyboardInputHandler
             return HandleControlShortcut(key);
         }
 
-        if (modifiers == ModifierKeys.Alt && key == Key.Enter)
+        if (modifiers == ModifierKeys.Alt)
         {
-            _vm.ToggleFullscreenCommand.Execute(null);
-            return true;
+            return HandleAltShortcut(key);
         }
 
         if (modifiers is not (ModifierKeys.None or ModifierKeys.Shift))
@@ -65,6 +64,30 @@ public sealed class KeyboardInputHandler
         return HandleUnmodifiedKey(key, modifiers);
     }
 
+    private bool HandleAltShortcut(Key key)
+    {
+        switch (key)
+        {
+            case Key.Enter:
+                _vm.ToggleFullscreenCommand.Execute(null);
+                return true;
+            case Key.Left:
+                _vm.AdjustLiveTranslationTimingOffset(-200);
+                return true;
+            case Key.Right:
+                _vm.AdjustLiveTranslationTimingOffset(200);
+                return true;
+            case Key.Up:
+                _vm.AdjustSubtitleVerticalMargin(20);
+                return true;
+            case Key.Down:
+                _vm.AdjustSubtitleVerticalMargin(-20);
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private bool HandleControlShortcut(Key key)
     {
         switch (key)
@@ -77,6 +100,16 @@ public sealed class KeyboardInputHandler
                 return true;
             case Key.U:
                 _vm.OpenUrlCommand.Execute(null);
+                return true;
+            case Key.S:
+                _vm.SavePlaylistCommand.Execute(null);
+                return true;
+            case Key.L:
+                _vm.ToggleTranscriptDrawerCommand.Execute(null);
+                return true;
+            case Key.R:
+                _vm.Playback.RotateVideoCommand.Execute(null);
+                _vm.ShowOsd($"Rotation: {_vm.Playback.VideoRotateDegrees}\u00B0");
                 return true;
             case Key.OemComma:
                 _vm.OpenSettingsCommand.Execute(null);
@@ -100,7 +133,17 @@ public sealed class KeyboardInputHandler
         switch (key)
         {
             case Key.T:
-                _vm.ToggleLiveTranslationCommand.Execute(null);
+                if (modifiers == ModifierKeys.Shift)
+                {
+                    bool nextTop = !cfg.SubPositionTop;
+                    _vm.ConfigService.Update(c => c.SubPositionTop = nextTop);
+                    _vm.ShowOsd(nextTop ? "Live Subtitles: Top" : "Live Subtitles: Bottom");
+                }
+                else
+                {
+                    _vm.ToggleLiveTranslationCommand.Execute(null);
+                }
+
                 return true;
             case Key.Space:
             case Key.K:
@@ -198,11 +241,17 @@ public sealed class KeyboardInputHandler
             case Key.A:
                 _vm.Playback.CycleAudioCommand.Execute(null);
                 return true;
+            case Key.OemOpenBrackets:
+                _vm.Playback.StepSpeedDown();
+                _vm.ShowOsd($"Speed: {_vm.Playback.SpeedText}");
+                return true;
             case Key.OemCloseBrackets:
                 _vm.Playback.CycleSpeedCommand.Execute(null);
+                _vm.ShowOsd($"Speed: {_vm.Playback.SpeedText}");
                 return true;
             case Key.Back:
                 _vm.Playback.ResetSpeedCommand.Execute(null);
+                _vm.ShowOsd($"Speed: {_vm.Playback.SpeedText}");
                 return true;
             case Key.OemPeriod:
                 _vm.Playback.StepForwardCommand.Execute(null);
@@ -229,6 +278,12 @@ public sealed class KeyboardInputHandler
                 return false;
             case Key.I:
                 _vm.ShowMediaInfoCommand.Execute(null);
+                return true;
+            case Key.F1:
+                _vm.ShowShortcutsCommand.Execute(null);
+                return true;
+            case Key.OemQuestion when modifiers == ModifierKeys.Shift:
+                _vm.ShowShortcutsCommand.Execute(null);
                 return true;
             case Key.Delete:
                 RecycleTargetSelection();

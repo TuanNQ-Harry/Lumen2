@@ -9,9 +9,21 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="RapidOcrNet" Version="4.2.0" GeneratePathProperty="true" />
     <PackageReference Include="Whisper.net" Version="1.9.1" />
     <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
     <PackageReference Include="Whisper.net.Runtime.Vulkan" Version="1.9.1" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(PkgRapidOcrNet)' != ''">
+    <ContentWithTargetPath Include="$(PkgRapidOcrNet)\models\v5\ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <TargetPath>models\v5\ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx</TargetPath>
+    </ContentWithTargetPath>
+    <ContentWithTargetPath Include="$(PkgRapidOcrNet)\models\v5\ch_PP-OCRv5_mobile_det.onnx">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <TargetPath>models\v5\ch_PP-OCRv5_mobile_det.onnx</TargetPath>
+    </ContentWithTargetPath>
   </ItemGroup>
 
   <ItemGroup>

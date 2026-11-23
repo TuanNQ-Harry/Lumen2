@@ -702,6 +702,49 @@ public sealed class MpvPlayerTests
         }
     }
 
+    [Fact]
+    public void VideoTransformTrackEnumerationAndAudioFilter_WorkInHeadlessMpv()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"lumen2_tracks_{Guid.NewGuid():N}.wav");
+        WriteSilentWavFile(path, sampleRate: 16_000, durationSeconds: 2);
+        try
+        {
+            using var player = new MpvPlayer();
+            player.Initialize(windowHandle: 0, headless: true);
+
+            player.SetVideoRotate(450); // wraps cleanly to 90
+            player.GetPropertyLong("video-rotate").Should().Be(90);
+
+            player.SetVideoPanscan(0.75);
+            player.GetPropertyDouble("panscan").Should().BeApproximately(0.75, 0.01);
+
+            player.SetDialogueNormalize(true);
+            player.SetDialogueNormalize(false);
+
+            player.AdjustSubtitleDelay(0.4);
+            player.AdjustAudioDelay(-0.3);
+            player.ResetDelays();
+            player.GetSubtitleDelay().Should().BeApproximately(0.0, 0.01);
+            player.GetAudioDelay().Should().BeApproximately(0.0, 0.01);
+
+            player.LoadFile(path);
+            SpinWait.SpinUntil(() => player.GetMediaTracks().Any(t => string.Equals(t.Type, "audio", StringComparison.OrdinalIgnoreCase) && t.IsSelected), TimeSpan.FromSeconds(5)).Should().BeTrue();
+            var tracks = player.GetMediaTracks();
+            tracks.Should().Contain(t => string.Equals(t.Type, "audio", StringComparison.OrdinalIgnoreCase) && t.IsSelected);
+
+            player.SelectAudioTrack(0);
+            player.SelectSubtitleTrack(0);
+            player.Stop();
+        }
+        finally
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+    }
+
     private static void WriteSilentWavFile(string path, int sampleRate, int durationSeconds)
     {
         int dataSize = sampleRate * durationSeconds * 2; // 16-bit mono PCM

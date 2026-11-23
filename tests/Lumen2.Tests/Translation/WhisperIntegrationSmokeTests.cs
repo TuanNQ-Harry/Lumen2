@@ -137,6 +137,52 @@ public sealed class WhisperIntegrationSmokeTests(ITestOutputHelper output)
         await afterDispose.Should().ThrowAsync<ObjectDisposedException>();
     }
 
+    [Fact]
+    public async Task LocalBaseModel_InitializesJapaneseKoreanAndAutoDetectCleanly()
+    {
+        var modelManager = new WhisperModelManager();
+        string baseModelPath = modelManager.GetModelPath(TranslationModelOption.FallbackModelFileName);
+        if (!File.Exists(baseModelPath))
+        {
+            output.WriteLine($"Skipping Whisper multi-language smoke test; model not found at {baseModelPath}.");
+            return;
+        }
+
+        string? vadPath = modelManager.IsVadModelInstalled() ? modelManager.GetVadModelPath() : null;
+        float[] tonePcm = BuildSpeechAmplitudeTone(16_000, 1.5);
+
+        await using var jaTranslator = new WhisperChineseTranslator(
+            baseModelPath,
+            vadPath,
+            useVulkan: true,
+            glossaryPrompt: "ユミ",
+            sourceLanguage: "ja",
+            translateToEnglish: false);
+        jaTranslator.SourceLanguage.Should().Be("ja");
+        jaTranslator.TranslatesToEnglish.Should().BeFalse();
+        _ = await jaTranslator.TranslateChunkAsync(tonePcm, TimeSpan.Zero);
+
+        await using var koTranslator = new WhisperChineseTranslator(
+            baseModelPath,
+            vadPath,
+            useVulkan: true,
+            glossaryPrompt: "민수",
+            sourceLanguage: "ko",
+            translateToEnglish: true);
+        koTranslator.SourceLanguage.Should().Be("ko");
+        koTranslator.TranslatesToEnglish.Should().BeTrue();
+        _ = await koTranslator.TranslateChunkAsync(tonePcm, TimeSpan.Zero);
+
+        await using var autoTranslator = new WhisperChineseTranslator(
+            baseModelPath,
+            vadPath,
+            useVulkan: true,
+            sourceLanguage: "auto",
+            translateToEnglish: true);
+        autoTranslator.SourceLanguage.Should().Be("auto");
+        _ = await autoTranslator.TranslateChunkAsync(tonePcm, TimeSpan.Zero);
+    }
+
     private static float[] BuildSpeechAmplitudeTone(int sampleRate, double durationSeconds)
     {
         int count = (int)(sampleRate * durationSeconds);

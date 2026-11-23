@@ -34,6 +34,9 @@ public sealed class AppConfig
     public int SubFontSize { get; set; } = 0; // 0 = mpv default
     public string SubFontName { get; set; } = string.Empty;
     public string SubColor { get; set; } = string.Empty; // e.g. "#FFFFFF00" (ARGB)
+    public bool SubPositionTop { get; set; } = false;
+    public bool SubBackgroundBox { get; set; } = false;
+    public int SubMarginVertical { get; set; } = 0;
 
     // Window layout
     public double WindowLeft { get; set; } = double.NaN;
@@ -43,10 +46,31 @@ public sealed class AppConfig
     public double FolderTreeWidth { get; set; } = 200;
     public double PlaylistWidth { get; set; } = 300;
 
-    // Live ZH -> EN translation
+    // Playlist state persistence
+    public bool PlaylistShuffle { get; set; } = false;
+    public int PlaylistRepeatMode { get; set; } = 1; // 0 = None, 1 = All, 2 = One
+    public bool PlaylistGroupByFolder { get; set; } = false;
+
+    // Live audio processing
+    public bool DialogueNormalize { get; set; } = false;
+
+    // Live translation (multi-language + ZH/JA/KO -> EN/VI/... + Speech/OCR)
+    public TranslationInputMode TranslationInputMode { get; set; } = TranslationInputMode.SpeechWhisper;
+    public string TranslationSourceLanguage { get; set; } = TranslationLanguages.DefaultSourceCode;
+    public string TranslationTargetLanguage { get; set; } = TranslationLanguages.DefaultTargetCode;
+    public SecondaryTranslationBackend TranslationSecondaryBackend { get; set; } = SecondaryTranslationBackend.Auto;
+    public TranslationPivotMode TranslationPivotMode { get; set; } = TranslationPivotMode.SmartNativeFirst;
+    public string TranslationLlmEndpoint { get; set; } = string.Empty;
+    public string TranslationLlmModel { get; set; } = string.Empty;
+    public string TranslationLlmKey { get; set; } = string.Empty;
     public string TranslationModel { get; set; } = TranslationModelOption.DefaultModelFileName;
     public bool TranslationUseVulkan { get; set; } = true;
     public int TranslationLookaheadSeconds { get; set; } = 20;
+    public bool TranslationKeepEnabledAcrossVideos { get; set; } = false;
+    public bool TranslationSpeechFilter { get; set; } = true;
+    public bool TranslationEnhancedAudio { get; set; } = false;
+    public int TranslationTimingOffsetMs { get; set; } = 0;
+    public string TranslationGlossaryPrompt { get; set; } = string.Empty;
 
     /// <summary>
     /// Returns a deep copy of this configuration with normalized favorite slots.

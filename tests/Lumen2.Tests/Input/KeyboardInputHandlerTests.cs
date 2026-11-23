@@ -165,8 +165,96 @@ public sealed class KeyboardInputHandlerTests
                     .ToList();
 
                 headers.Should().Contain(h => h.Contains("Live", StringComparison.OrdinalIgnoreCase));
+                headers.Should().Contain(h => h.Contains("Playback Speed", StringComparison.OrdinalIgnoreCase));
                 headers.Should().NotContain(h => h.Contains("Duplicate", StringComparison.OrdinalIgnoreCase));
                 headers.Should().NotContain(h => h.Contains("Online", StringComparison.OrdinalIgnoreCase));
+
+                var liveSubmenu = videoMenu.Items.OfType<MenuItem>()
+                    .First(m => (m.Header?.ToString() ?? string.Empty).Contains("Options", StringComparison.OrdinalIgnoreCase));
+                liveSubmenu.Items.OfType<MenuItem>()
+                    .Select(i => i.Header?.ToString() ?? string.Empty)
+                    .Should().Contain(h => h.Contains("Top", StringComparison.OrdinalIgnoreCase));
+            }
+        });
+    }
+
+    [Fact]
+    public void HandleKey_ShiftTAndBrackets_ToggleSubPositionTopAndStepSpeedDown()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, _, _, config, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        using (mainVm)
+        using (store)
+        {
+            var handler = new KeyboardInputHandler(mainVm);
+
+            config.GetSnapshot().SubPositionTop.Should().BeFalse();
+            handler.HandleKey(Key.T, ModifierKeys.Shift).Should().BeTrue();
+            config.GetSnapshot().SubPositionTop.Should().BeTrue();
+            mainVm.OsdText.Should().Be("Live Subtitles: Top");
+
+            handler.HandleKey(Key.T, ModifierKeys.Shift).Should().BeTrue();
+            config.GetSnapshot().SubPositionTop.Should().BeFalse();
+            mainVm.OsdText.Should().Be("Live Subtitles: Bottom");
+
+            mainVm.Playback.SetSpeed(1.5);
+            handler.HandleKey(Key.OemOpenBrackets, ModifierKeys.None).Should().BeTrue();
+            mainVm.Playback.Speed.Should().BeApproximately(1.25, 0.01);
+            mainVm.OsdText.Should().Be("Speed: 1.25x");
+        }
+    }
+
+    [Fact]
+    public void HandleKey_ShortcutsHelpRotateSaveTranscriptAndLiveSyncAdjustments_WorkCorrectly()
+    {
+        TestFixtureFactory.RunOnSta(() =>
+        {
+            using var scope = new TempTestScope();
+            var (mainVm, engine, _, config, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+            using (mainVm)
+            using (store)
+            {
+                engine.Initialize();
+                var shortcutsCount = 0;
+                var savePlaylistCount = 0;
+                mainVm.ShortcutsRequested += () => shortcutsCount++;
+                mainVm.SavePlaylistRequested += () => savePlaylistCount++;
+
+                var handler = new KeyboardInputHandler(mainVm);
+
+                handler.HandleKey(Key.F1, ModifierKeys.None).Should().BeTrue();
+                handler.HandleKey(Key.OemQuestion, ModifierKeys.Shift).Should().BeTrue();
+                shortcutsCount.Should().Be(2);
+
+                handler.HandleKey(Key.S, ModifierKeys.Control).Should().BeTrue();
+                savePlaylistCount.Should().Be(1);
+
+                handler.HandleKey(Key.R, ModifierKeys.Control).Should().BeTrue();
+                engine.LastRotateDegrees.Should().Be(90);
+
+                handler.HandleKey(Key.L, ModifierKeys.Control).Should().BeTrue();
+                mainVm.IsTranscriptDrawerOpen.Should().BeTrue();
+
+                handler.HandleKey(Key.Right, ModifierKeys.Alt).Should().BeTrue();
+                config.GetSnapshot().TranslationTimingOffsetMs.Should().Be(200);
+                handler.HandleKey(Key.Left, ModifierKeys.Alt).Should().BeTrue();
+                config.GetSnapshot().TranslationTimingOffsetMs.Should().Be(0);
+
+                handler.HandleKey(Key.Up, ModifierKeys.Alt).Should().BeTrue();
+                config.GetSnapshot().SubMarginVertical.Should().Be(20);
+                handler.HandleKey(Key.Down, ModifierKeys.Alt).Should().BeTrue();
+                config.GetSnapshot().SubMarginVertical.Should().Be(0);
+
+                // Also verify new context menu entries exist cleanly
+                engine.SimulatedTracks.Add(new Lumen2.Core.Models.MediaTrackInfo(1, "audio", "zh", "Mandarin", true));
+                var menuBuilder = new ContextMenuHandler(mainVm);
+                var videoMenu = menuBuilder.BuildVideoContextMenu();
+                var playlistMenu = menuBuilder.BuildPlaylistContextMenu([scope.CreateDummyFile("clip.mp4", 16)]);
+
+                videoMenu.Items.OfType<MenuItem>().Select(m => m.Header?.ToString() ?? string.Empty)
+                    .Should().Contain(["Subtitles", "Audio", "Video Transform", "Keyboard Shortcuts..."]);
+                playlistMenu.Items.OfType<MenuItem>().Select(m => m.Header?.ToString() ?? string.Empty)
+                    .Should().Contain("Save Playlist (.m3u8)...");
             }
         });
     }

@@ -19,6 +19,7 @@ public sealed class MpvPlayer : IDisposable
     private const ulong ObserveIdSpeed = 5;
     private const ulong ObserveIdVideoWidth = 6;
     private const ulong ObserveIdVideoHeight = 7;
+    private const ulong ObserveIdAid = 8;
 
     private const int EventThreadJoinTimeoutMs = 3000;
     private const double WaitEventTimeoutSeconds = 0.5;
@@ -69,6 +70,9 @@ public sealed class MpvPlayer : IDisposable
 
     /// <summary>Raised when observed <c>video-params/h</c> (<c>MPV_FORMAT_INT64</c>) updates.</summary>
     public event Action<long>? VideoHeightChanged;
+
+    /// <summary>Raised when observed <c>aid</c> (<c>MPV_FORMAT_INT64</c>) active audio track ID changes.</summary>
+    public event Action<long>? AudioTrackChanged;
 
     /// <summary>Whether the underlying libmpv handle has been initialized and not disposed.</summary>
     public bool IsInitialized =>
@@ -283,6 +287,51 @@ public sealed class MpvPlayer : IDisposable
     /// <summary>Cycles through available audio tracks.</summary>
     public void CycleAudio() => Command("cycle audio");
 
+    /// <summary>
+    /// Returns the 0-based FFmpeg stream index (<c>ff-index</c>) of the currently selected audio track,
+    /// or <see langword="null"/> when unavailable or no audio track is active.
+    /// </summary>
+    public int? GetActiveAudioFfStreamIndex()
+    {
+        if (!IsInitialized)
+        {
+            return null;
+        }
+
+        long? direct = GetPropertyLong("current-tracks/audio/ff-index");
+        if (direct is >= 0 and <= int.MaxValue)
+        {
+            return (int)direct.Value;
+        }
+
+        long? trackCount = GetPropertyLong("track-list/count");
+        if (trackCount is <= 0 or null)
+        {
+            return null;
+        }
+
+        long count = Math.Min(trackCount.Value, 64);
+        for (long i = 0; i < count; i++)
+        {
+            string? type = GetPropertyString($"track-list/{i}/type");
+            if (!string.Equals(type, "audio", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (GetPropertyBool($"track-list/{i}/selected") == true)
+            {
+                long? ffIndex = GetPropertyLong($"track-list/{i}/ff-index");
+                if (ffIndex is >= 0 and <= int.MaxValue)
+                {
+                    return (int)ffIndex.Value;
+                }
+            }
+        }
+
+        return null;
+    }
+
     /// <summary>Adjusts subtitle delay by <paramref name="delta"/> seconds.</summary>
     public void AdjustSubtitleDelay(double delta) => AdjustNumericDelay("sub-delay", delta);
 
@@ -357,6 +406,79 @@ public sealed class MpvPlayer : IDisposable
 
     /// <summary>Enables or disables infinite looping of the current file (e.g., for GIF playback).</summary>
     public void SetLoopFile(bool loop) => SetPropertyWithLease("loop-file", loop ? "inf" : "no");
+
+    /// <summary>Sets video rotation angle in degrees (normalized into <c>0..359</c>).</summary>
+    public void SetVideoRotate(int degrees)
+    {
+        int normalized = ((degrees % 360) + 360) % 360;
+        SetPropertyWithLease("video-rotate", normalized.ToString(CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>Sets pan-and-scan crop factor (<c>0.0</c> uncropped to <c>1.0</c> zoomed to fill).</summary>
+    public void SetVideoPanscan(double panscan)
+    {
+        ValidateFinite(panscan, nameof(panscan));
+        SetPropertyDouble("panscan", Math.Clamp(panscan, 0.0, 1.0));
+    }
+
+    /// <summary>Toggles FFmpeg dynamic audio normalization (<c>dynaudnorm</c>) for quiet dialogue clarity.</summary>
+    public void SetDialogueNormalize(bool enabled) =>
+        SetPropertyWithLease("af", enabled ? "lavfi=[dynaudnorm=f=150:g=15]" : string.Empty);
+
+    /// <summary>Resets both subtitle and audio timing delays to zero seconds.</summary>
+    public void ResetDelays()
+    {
+        SetPropertyDouble("sub-delay", 0.0);
+        SetPropertyDouble("audio-delay", 0.0);
+    }
+
+    /// <summary>Returns the current subtitle timing delay in seconds.</summary>
+    public double GetSubtitleDelay() => GetPropertyDouble("sub-delay") ?? 0.0;
+
+    /// <summary>Returns the current audio timing delay in seconds.</summary>
+    public double GetAudioDelay() => GetPropertyDouble("audio-delay") ?? 0.0;
+
+    /// <summary>Selects a specific audio track by 1-based libmpv <c>aid</c>, or disables audio when <paramref name="trackId"/> &lt;= 0.</summary>
+    public void SelectAudioTrack(long trackId) =>
+        SetPropertyWithLease("aid", trackId <= 0 ? "no" : trackId.ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>Selects a specific subtitle track by 1-based libmpv <c>sid</c>, or disables subtitles when <paramref name="trackId"/> &lt;= 0.</summary>
+    public void SelectSubtitleTrack(long trackId) =>
+        SetPropertyWithLease("sid", trackId <= 0 ? "no" : trackId.ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>Enumerates all tracks reported by libmpv <c>track-list</c>.</summary>
+    public IReadOnlyList<Lumen2.Core.Models.MediaTrackInfo> GetMediaTracks()
+    {
+        if (!IsInitialized)
+        {
+            return [];
+        }
+
+        long? trackCount = GetPropertyLong("track-list/count");
+        if (trackCount is <= 0 or null)
+        {
+            return [];
+        }
+
+        long count = Math.Min(trackCount.Value, 64);
+        var tracks = new List<Lumen2.Core.Models.MediaTrackInfo>((int)count);
+        for (long i = 0; i < count; i++)
+        {
+            long? id = GetPropertyLong($"track-list/{i}/id");
+            if (id is null)
+            {
+                continue;
+            }
+
+            string type = GetPropertyString($"track-list/{i}/type") ?? string.Empty;
+            string lang = GetPropertyString($"track-list/{i}/lang") ?? string.Empty;
+            string title = GetPropertyString($"track-list/{i}/title") ?? string.Empty;
+            bool selected = GetPropertyBool($"track-list/{i}/selected") == true;
+            tracks.Add(new Lumen2.Core.Models.MediaTrackInfo(id.Value, type, lang, title, selected));
+        }
+
+        return tracks;
+    }
 
     /// <summary>
     /// Renders ASS event lines on a native libmpv <c>osd-overlay</c> slot using positional command arguments,
@@ -990,6 +1112,7 @@ public sealed class MpvPlayer : IDisposable
         MpvNative.mpv_observe_property(handle, ObserveIdSpeed, "speed", MpvNative.MPV_FORMAT_DOUBLE);
         MpvNative.mpv_observe_property(handle, ObserveIdVideoWidth, "video-params/w", MpvNative.MPV_FORMAT_INT64);
         MpvNative.mpv_observe_property(handle, ObserveIdVideoHeight, "video-params/h", MpvNative.MPV_FORMAT_INT64);
+        MpvNative.mpv_observe_property(handle, ObserveIdAid, "aid", MpvNative.MPV_FORMAT_INT64);
     }
 
     private static void SetOptionCore(IntPtr handle, string name, string value) =>
@@ -1143,6 +1266,14 @@ public sealed class MpvPlayer : IDisposable
                 if (prop.Format == MpvNative.MPV_FORMAT_INT64 && TryReadInt64(prop.Data, out long height))
                 {
                     InvokeSafely(VideoHeightChanged, height);
+                }
+
+                break;
+
+            case ObserveIdAid:
+                if (prop.Format == MpvNative.MPV_FORMAT_INT64 && TryReadInt64(prop.Data, out long aid))
+                {
+                    InvokeSafely(AudioTrackChanged, aid);
                 }
 
                 break;

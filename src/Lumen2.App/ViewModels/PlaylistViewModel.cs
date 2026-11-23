@@ -22,6 +22,22 @@ public enum RepeatMode
     One = 2
 }
 
+/// <summary>Visible playlist item filter criteria.</summary>
+public enum PlaylistMediaFilter
+{
+    /// <summary>Show all media items.</summary>
+    All = 0,
+
+    /// <summary>Show only video files and streams.</summary>
+    Videos = 1,
+
+    /// <summary>Show only image / GIF files.</summary>
+    Images = 2,
+
+    /// <summary>Show only items not yet watched past 90%.</summary>
+    Unwatched = 3
+}
+
 /// <summary>Manages playlist items, sorting, folder grouping, 9-slot quick-move, and undo history.</summary>
 public sealed class PlaylistViewModel : ViewModelBase
 {
@@ -31,6 +47,7 @@ public sealed class PlaylistViewModel : ViewModelBase
     private readonly MediaLibraryStore? _libraryStore;
     private readonly PerformanceLogService? _perfLog;
     private readonly Func<string, bool>? _confirmMove;
+    private readonly Action<Action>? _uiDispatch;
 
     private readonly PlaylistModel _playlist = new();
     private readonly HashSet<string> _collapsedGroups = new(StringComparer.OrdinalIgnoreCase);
@@ -43,6 +60,7 @@ public sealed class PlaylistViewModel : ViewModelBase
     private RepeatMode _repeatMode = RepeatMode.All;
     private bool _isShuffled;
     private bool _groupByFolder;
+    private PlaylistMediaFilter _mediaFilter = PlaylistMediaFilter.All;
 
     private sealed record UndoMoveRecord(
         FileMoveResult MoveResult,
@@ -65,7 +83,8 @@ public sealed class PlaylistViewModel : ViewModelBase
         IPlaylistIoService playlistIo,
         MediaLibraryStore? libraryStore = null,
         PerformanceLogService? perfLog = null,
-        Func<string, bool>? confirmMove = null)
+        Func<string, bool>? confirmMove = null,
+        Action<Action>? uiDispatch = null)
     {
         ArgumentNullException.ThrowIfNull(configService);
         ArgumentNullException.ThrowIfNull(fileOperations);
@@ -77,9 +96,16 @@ public sealed class PlaylistViewModel : ViewModelBase
         _libraryStore = libraryStore;
         _perfLog = perfLog;
         _confirmMove = confirmMove;
+        _uiDispatch = uiDispatch;
 
         var snapshot = _configService.GetSnapshot();
         _sortMode = snapshot.LastSortMode;
+        _isShuffled = snapshot.PlaylistShuffle;
+        _repeatMode = Enum.IsDefined(typeof(RepeatMode), snapshot.PlaylistRepeatMode)
+            ? (RepeatMode)snapshot.PlaylistRepeatMode
+            : RepeatMode.All;
+        _groupByFolder = snapshot.PlaylistGroupByFolder;
+        _playlist.GroupByFolder = _groupByFolder;
         _playlist.SetSortMode(_sortMode);
 
         ToggleShuffleCommand = new RelayCommand(() => IsShuffled = !IsShuffled);
@@ -88,6 +114,17 @@ public sealed class PlaylistViewModel : ViewModelBase
         ClearPlaylistCommand = new RelayCommand(ClearAll);
         UndoMoveCommand = new RelayCommand(() => ExecuteUndo(), () => CanUndo);
         RemoveSelectedCommand = new RelayCommand(RemoveSelected);
+        SetMediaFilterCommand = new RelayCommand(param =>
+        {
+            if (param is PlaylistMediaFilter filter)
+            {
+                MediaFilter = filter;
+            }
+            else if (param is string str && Enum.TryParse<PlaylistMediaFilter>(str, ignoreCase: true, out var parsed))
+            {
+                MediaFilter = parsed;
+            }
+        });
     }
 
     /// <summary>Raised when an item should begin playback.</summary>
@@ -161,6 +198,7 @@ public sealed class PlaylistViewModel : ViewModelBase
             if (SetField(ref _repeatMode, value))
             {
                 OnPropertyChanged(nameof(RepeatModeLabel));
+                _configService.Update(c => c.PlaylistRepeatMode = (int)value);
             }
         }
     }
@@ -177,7 +215,13 @@ public sealed class PlaylistViewModel : ViewModelBase
     public bool IsShuffled
     {
         get => _isShuffled;
-        set => SetField(ref _isShuffled, value);
+        set
+        {
+            if (SetField(ref _isShuffled, value))
+            {
+                _configService.Update(c => c.PlaylistShuffle = value);
+            }
+        }
     }
 
     /// <summary>True when items are visually grouped by parent folder.</summary>
@@ -189,10 +233,44 @@ public sealed class PlaylistViewModel : ViewModelBase
             if (SetField(ref _groupByFolder, value))
             {
                 _playlist.GroupByFolder = value;
+                _configService.Update(c => c.PlaylistGroupByFolder = value);
                 RefreshPlaylistItems();
             }
         }
     }
+
+    /// <summary>Active media category filter (All / Videos / Images / Unwatched).</summary>
+    public PlaylistMediaFilter MediaFilter
+    {
+        get => _mediaFilter;
+        set
+        {
+            if (SetField(ref _mediaFilter, value))
+            {
+                OnPropertyChanged(nameof(IsFilterAll));
+                OnPropertyChanged(nameof(IsFilterVideos));
+                OnPropertyChanged(nameof(IsFilterImages));
+                OnPropertyChanged(nameof(IsFilterUnwatched));
+                OnPropertyChanged(nameof(ItemCountText));
+                RefreshPlaylistItems();
+            }
+        }
+    }
+
+    /// <summary>True when showing all playlist items.</summary>
+    public bool IsFilterAll => _mediaFilter == PlaylistMediaFilter.All;
+
+    /// <summary>True when filtering to videos only.</summary>
+    public bool IsFilterVideos => _mediaFilter == PlaylistMediaFilter.Videos;
+
+    /// <summary>True when filtering to images/GIFs only.</summary>
+    public bool IsFilterImages => _mediaFilter == PlaylistMediaFilter.Images;
+
+    /// <summary>True when filtering to unwatched/in-progress items (&lt;90%).</summary>
+    public bool IsFilterUnwatched => _mediaFilter == PlaylistMediaFilter.Unwatched;
+
+    /// <summary>Switches the active media category filter.</summary>
+    public ICommand SetMediaFilterCommand { get; }
 
     /// <summary>True when at least one quick-move operation can be undone.</summary>
     public bool CanUndo => _undoStack.Count > 0;
@@ -691,7 +769,7 @@ public sealed class PlaylistViewModel : ViewModelBase
                 return;
             }
 
-            await UiDispatcher.InvokeAsync(null, () =>
+            await UiDispatcher.InvokeAsync(_uiDispatch, () =>
             {
                 var entriesByPath = new Dictionary<string, MediaEntryRecord>(StringComparer.OrdinalIgnoreCase);
                 foreach (var entry in entries)
@@ -810,7 +888,7 @@ public sealed class PlaylistViewModel : ViewModelBase
             return;
         }
 
-        await UiDispatcher.InvokeAsync(null, () => ApplyDescriptors(descriptors)).ConfigureAwait(false);
+        await UiDispatcher.InvokeAsync(_uiDispatch, () => ApplyDescriptors(descriptors)).ConfigureAwait(false);
     }
 
     /// <summary>Saves the active playlist to an M3U8 file.</summary>
@@ -824,6 +902,10 @@ public sealed class PlaylistViewModel : ViewModelBase
         SetItems(loadedPaths.Select(DisplayFormatHelper.CreatePlaylistItem));
     }
 
+    /// <summary>Reads media file entries referenced by an M3U/M3U8 playlist without replacing the current playlist.</summary>
+    public IReadOnlyList<string> ReadPlaylistEntries(string m3uPath) =>
+        _playlistIo.LoadM3u(m3uPath);
+
     private List<DisplayRowDescriptor> BuildDescriptors(CancellationToken ct = default)
     {
         var source = _playlist.Items;
@@ -834,6 +916,11 @@ public sealed class PlaylistViewModel : ViewModelBase
         {
             ct.ThrowIfCancellationRequested();
             var item = source[i];
+            if (!MatchesMediaFilter(item))
+            {
+                continue;
+            }
+
             if (!hasFilter ||
                 item.FileName.Contains(_searchText, StringComparison.OrdinalIgnoreCase) ||
                 item.FilePath.Contains(_searchText, StringComparison.OrdinalIgnoreCase))
@@ -978,6 +1065,14 @@ public sealed class PlaylistViewModel : ViewModelBase
 
         return [];
     }
+
+    private bool MatchesMediaFilter(PlaylistItem item) => _mediaFilter switch
+    {
+        PlaylistMediaFilter.Videos => item.Type == MediaType.Video,
+        PlaylistMediaFilter.Images => item.Type == MediaType.Image,
+        PlaylistMediaFilter.Unwatched => !_watchProgressByPath.TryGetValue(item.FilePath, out double progress) || progress < 0.90,
+        _ => true
+    };
 
     private static PlaylistItem CloneWithPath(PlaylistItem source, string newPath) =>
         new(newPath, source.FileSize, source.Duration, source.PixelWidth, source.PixelHeight);

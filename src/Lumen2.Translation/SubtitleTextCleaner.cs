@@ -12,9 +12,9 @@ namespace Lumen2.Translation;
 public static partial class SubtitleTextCleaner
 {
     /// <summary>
-    /// Default bottom-center ASS style override tag (<c>{\an2\fs42\bord2\shad1\1c&amp;H00FFFFFF&amp;\3c&amp;H80000000&amp;}</c>).
+    /// Default bottom-center ASS style override tag (<c>{\an2\fs42\bord2\shad1\1c&amp;H00FFFFFF&amp;\3c&amp;H000000&amp;}</c>).
     /// </summary>
-    public const string DefaultAssStyleOverride = @"{\an2\fs42\bord2\shad1\1c&H00FFFFFF&\3c&H80000000&}";
+    public const string DefaultAssStyleOverride = @"{\an2\fs42\bord2\shad1\1c&H00FFFFFF&\3c&H000000&}";
 
     private const int DefaultFontSize = 42;
     private const int DefaultMaxCharsPerLine = 42;
@@ -32,8 +32,29 @@ public static partial class SubtitleTextCleaner
         "优优独播剧场",
         "感谢观看",
         "谢谢收看",
+        "ご視聴ありがとうござ",
+        "チャンネル登録よろしく",
+        "チャンネル登録お願い",
+        "字幕制作",
+        "구독과 좋아요",
+        "시청해주셔서 감사",
+        "시청해 주셔서 감사",
+        "한글자막",
+        "자막 제공",
         "amara.org",
-        "subtitles by"
+        "ming pao",
+        "中文字幕",
+        "字幕提供",
+        "我们需要使用简体中文",
+        "以下是普通话的句子",
+        "subtitles by",
+        "thanks for watching",
+        "thank you for watching",
+        "please subscribe",
+        "like and subscribe",
+        "subscribe to my channel",
+        "captioned by",
+        "translated by"
     ];
 
     [GeneratedRegex(@"<\|[^|>]+\|>", RegexOptions.Compiled)]
@@ -46,7 +67,20 @@ public static partial class SubtitleTextCleaner
     /// Cleans a raw Whisper output segment and returns <see langword="null"/> if it is a hallucination,
     /// non-speech SFX marker, repeat loop, or malformed token.
     /// </summary>
-    public static string? CleanSegmentText(string? rawText, string? previousText = null)
+    public static string? CleanSegmentText(string? rawText, string? previousText = null) =>
+        CleanSegmentText(rawText, previousText, allowNativeSourceScript: false, sourceLanguage: "zh", targetLanguage: "en");
+
+    /// <summary>
+    /// Cleans a raw Whisper/MT segment with language-aware script rules.
+    /// When <paramref name="allowNativeSourceScript"/> is true (native Stage-1 ASR before Stage-2 translation),
+    /// Han/Kana/Hangul script is retained while SFX brackets, repeats, and spam are still removed.
+    /// </summary>
+    public static string? CleanSegmentText(
+        string? rawText,
+        string? previousText,
+        bool allowNativeSourceScript,
+        string? sourceLanguage = "zh",
+        string? targetLanguage = "en")
     {
         if (string.IsNullOrWhiteSpace(rawText))
         {
@@ -54,8 +88,26 @@ public static partial class SubtitleTextCleaner
         }
 
         string stripped = WhisperSpecialTokenRegex().Replace(rawText, " ");
-        string normalized = NormalizeWhitespace(stripped);
-        if (IsHallucinationOrNoise(normalized, previousText))
+        string prepared = StripDoubledQuotesAndUnwrapSpeechBrackets(NormalizeWhitespace(stripped));
+        if (prepared.Length == 0)
+        {
+            return null;
+        }
+
+        bool isZhToEn = !allowNativeSourceScript &&
+                        string.Equals(sourceLanguage, "zh", StringComparison.OrdinalIgnoreCase) &&
+                        TranslationLanguages.IsEnglishTarget(targetLanguage);
+
+        string normalized = isZhToEn
+            ? NormalizeCommonMistranslations(prepared)
+            : prepared;
+
+        if (!allowNativeSourceScript && TranslationLanguages.IsLatinScriptTarget(targetLanguage))
+        {
+            normalized = StripResidualInlineCjkWhenPredominantlyEnglish(normalized);
+        }
+
+        if (IsHallucinationOrNoiseCore(normalized, previousText, allowNativeSourceScript, targetLanguage))
         {
             return null;
         }
@@ -64,10 +116,244 @@ public static partial class SubtitleTextCleaner
     }
 
     /// <summary>
-    /// Returns true if <paramref name="text"/> is empty, bracketed SFX, known ZH spam,
+    /// Returns true if <paramref name="text"/> contains musical-note markers commonly emitted over BGM.
+    /// </summary>
+    public static bool ContainsMusicSymbol(string? text) =>
+        !string.IsNullOrEmpty(text) && (text.Contains('♪') || text.Contains('♫'));
+
+    private static readonly string[] BracketedSfxKeywords =
+    [
+        "music",
+        "applause",
+        "laugh",
+        "sigh",
+        "breath",
+        "pant",
+        "groan",
+        "moan",
+        "gasp",
+        "cry",
+        "sob",
+        "cough",
+        "silence",
+        "inaudible",
+        "the end",
+        "sfx",
+        "sound",
+        "audio",
+        "noise",
+        "cheer",
+        "footstep",
+        "door",
+        "phone",
+        "ring",
+        "字幕",
+        "音乐",
+        "掌声",
+        "笑",
+        "呼吸",
+        "喘息",
+        "呻吟",
+        "音效",
+        "音楽",
+        "効果音",
+        "笑い",
+        "拍手",
+        "ため息",
+        "음악",
+        "박수",
+        "웃음",
+        "한숨",
+        "효과음"
+    ];
+
+    private static string StripDoubledQuotesAndUnwrapSpeechBrackets(string text)
+    {
+        if (text.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        string current = text;
+        if (current.Length >= 4 &&
+            current.StartsWith("\"\"", StringComparison.Ordinal) &&
+            current.EndsWith("\"\"", StringComparison.Ordinal))
+        {
+            current = current[2..^2].Trim();
+        }
+
+        // Preserve rejection for CJK square-corner SFX brackets 【...】 and subtitle credits,
+        // while unwrapping real multi-word dialogue wrapped in (...) / （...） / [...] by Whisper.
+        if (current.Length >= 2)
+        {
+            char open = current[0];
+            char close = current[^1];
+            bool matchingBracket =
+                (open == '(' && close == ')') ||
+                (open == '[' && close == ']') ||
+                (open == '（' && close == '）');
+
+            if (matchingBracket)
+            {
+                string inner = current[1..^1].Trim();
+                if (!IsBracketedSfxOrCredit(inner))
+                {
+                    return inner;
+                }
+            }
+        }
+
+        return current;
+    }
+
+    private static bool IsBracketedSfxOrCredit(string inner)
+    {
+        if (inner.Length == 0)
+        {
+            return true;
+        }
+
+        foreach (string kw in BracketedSfxKeywords)
+        {
+            if (inner.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        foreach (string kw in HallucinationKeywords)
+        {
+            if (inner.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // Short 1-3 word parenthesized/bracketed cues are overwhelmingly stage directions such as (The end), [Music], (sighs).
+        int wordCount = inner.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        return wordCount <= 3;
+    }
+
+    private static readonly string[] NonLexicalVocalizations =
+    [
+        "ah",
+        "aah",
+        "aaah",
+        "oh",
+        "ooh",
+        "ugh",
+        "hmm",
+        "hm",
+        "mmm",
+        "mm",
+        "uh",
+        "uhh",
+        "eh",
+        "ha",
+        "haa"
+    ];
+
+    private static string NormalizeCommonMistranslations(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return text;
+        }
+
+        // Fix high-frequency Mandarin homophone mistranslations in Whisper single-pass zh->en translate mode:
+        // 1. 阳气 (yángqì, yang/vital energy) -> 氧气 (yǎngqì, "oxygen in your body")
+        string result = Regex.Replace(
+            text,
+            @"\boxygen\s+(in|inside)\s+(your|my|his|her|the)\s+body\b",
+            "yang energy $1 $2 body",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        // 2. 失去贞洁 (shīqù zhēnjié, lose chastity) -> 失去针/真 ("lose the needle" / "lose the truth" before "die")
+        result = Regex.Replace(
+            result,
+            @"\blose\s+the\s+(needle|truth)\b(?=,?\s*(you|they|she|we)\s+(will|must|shall)\s+die\b)",
+            "lose your chastity",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        // 3. 精液洗礼 (jīngyè, essence) -> 金叶 ("golden leaves of" / "gold leaf of")
+        result = Regex.Replace(
+            result,
+            @"\b(golden\s+leaves|gold\s+leaf)\s+of\b",
+            "yang essence of",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        // 4. Inline untranslated CJK colloquialisms leaked inside an English sentence (e.g., "little当妇" / "little荡妇")
+        result = Regex.Replace(
+            result,
+            @"little\s*[当荡]妇",
+            "little vixen",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        return StripResidualInlineCjkWhenPredominantlyEnglish(result);
+    }
+
+    private static string StripResidualInlineCjkWhenPredominantlyEnglish(string text)
+    {
+        int sourceScriptCount = 0;
+        int latinCount = 0;
+
+        foreach (char ch in text)
+        {
+            if (IsEastAsianSourceScript(ch))
+            {
+                sourceScriptCount++;
+            }
+            else if (IsLatinLetter(ch))
+            {
+                latinCount++;
+            }
+        }
+
+        // If the sentence is overwhelmingly Latin-script (latinCount >= 8 and >= sourceScriptCount * 2) with 1-6 stray leaked
+        // Han/Kana/Hangul chars (e.g. a stray ending token like "ありがとう"), strip the stray glyphs cleanly.
+        if (sourceScriptCount is >= 1 and <= 6 && latinCount >= 8 && latinCount >= sourceScriptCount * 2)
+        {
+            var sb = new StringBuilder(text.Length);
+            foreach (char ch in text)
+            {
+                sb.Append(IsEastAsianSourceScript(ch) ? ' ' : ch);
+            }
+
+            return NormalizeWhitespace(sb.ToString());
+        }
+
+        return text;
+    }
+
+    private static bool IsEastAsianSourceScript(char ch) =>
+        ch is (>= '\u4E00' and <= '\u9FFF') // CJK Unified Ideographs
+            or (>= '\u3400' and <= '\u4DBF') // CJK Extension A
+            or (>= '\u3040' and <= '\u309F') // Japanese Hiragana
+            or (>= '\u30A0' and <= '\u30FF') // Japanese Katakana
+            or (>= '\uAC00' and <= '\uD7AF') // Korean Hangul Syllables
+            or (>= '\u1100' and <= '\u11FF') // Korean Hangul Jamo
+            or (>= '\u3130' and <= '\u318F'); // Korean Hangul Compatibility Jamo
+
+    private static bool IsLatinLetter(char ch) =>
+        ch is (>= 'a' and <= 'z')
+            or (>= 'A' and <= 'Z')
+            or (>= '\u00C0' and <= '\u00D6')
+            or (>= '\u00D8' and <= '\u00F6')
+            or (>= '\u00F8' and <= '\u024F')
+            or (>= '\u1E00' and <= '\u1EFF');
+
+    /// <summary>
+    /// Returns true if <paramref name="text"/> is empty, bracketed SFX, known spam,
     /// an unbroken overlong token, a character/phrase loop, or an immediate duplicate of <paramref name="previousText"/>.
     /// </summary>
-    public static bool IsHallucinationOrNoise(string? text, string? previousText = null)
+    public static bool IsHallucinationOrNoise(string? text, string? previousText = null) =>
+        IsHallucinationOrNoiseCore(text, previousText, allowNativeSourceScript: false, targetLanguage: "en");
+
+    private static bool IsHallucinationOrNoiseCore(
+        string? text,
+        string? previousText,
+        bool allowNativeSourceScript,
+        string? targetLanguage)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
@@ -90,6 +376,8 @@ public static partial class SubtitleTextCleaner
         }
 
         if ((trimmed.StartsWith('*') && trimmed.EndsWith('*') && trimmed.Length >= 2) ||
+            (trimmed.StartsWith('=') && trimmed.EndsWith('=') && trimmed.Length >= 3) ||
+            ((trimmed.StartsWith('♪') || trimmed.StartsWith('♫')) && trimmed.Length >= 2) ||
             trimmed.All(static c => char.IsPunctuation(c) || char.IsSymbol(c) || char.IsWhiteSpace(c)))
         {
             return true;
@@ -114,9 +402,16 @@ public static partial class SubtitleTextCleaner
         }
 
         string[] tokens = trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string[] vocalTokens = trimmed.Split([' ', '~', '-', '♪', '♫'], StringSplitOptions.RemoveEmptyEntries);
+        if (vocalTokens.Length == 0 || IsAllNonLexicalVocalizations(vocalTokens))
+        {
+            return true;
+        }
+
         foreach (string token in tokens)
         {
-            if (token.Length > MaxUnbrokenTokenLength)
+            // Unspaced Japanese/Chinese strings can legitimately exceed 30 characters without whitespace; only enforce token cap on space-delimited Latin tokens.
+            if (token.Length > MaxUnbrokenTokenLength && !ContainsEastAsianChars(token))
             {
                 return true;
             }
@@ -127,13 +422,99 @@ public static partial class SubtitleTextCleaner
             return true;
         }
 
+        if (!allowNativeSourceScript &&
+            TranslationLanguages.IsLatinScriptTarget(targetLanguage) &&
+            IsPredominantlyUntranslatedCjk(trimmed))
+        {
+            return true;
+        }
+
         return false;
+    }
+
+    private static bool ContainsEastAsianChars(string text)
+    {
+        foreach (char ch in text)
+        {
+            if (IsEastAsianSourceScript(ch))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsAllNonLexicalVocalizations(string[] tokens)
+    {
+        if (tokens.Length == 0)
+        {
+            return true;
+        }
+
+        foreach (string rawToken in tokens)
+        {
+            string normalized = NormalizeComparisonKey(rawToken);
+            if (normalized.Length == 0)
+            {
+                continue;
+            }
+
+            bool matched = false;
+            foreach (string groan in NonLexicalVocalizations)
+            {
+                if (string.Equals(normalized, groan, StringComparison.OrdinalIgnoreCase))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (!matched)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsPredominantlyUntranslatedCjk(string text)
+    {
+        int sourceScriptCount = 0;
+        int latinCount = 0;
+
+        foreach (char ch in text)
+        {
+            if (IsEastAsianSourceScript(ch))
+            {
+                sourceScriptCount++;
+            }
+            else if (IsLatinLetter(ch))
+            {
+                latinCount++;
+            }
+        }
+
+        // Filter untranslated CJK/Japanese/Korean transcription leaks when targeting Latin scripts (English/Vietnamese/...).
+        return (sourceScriptCount >= 2 && latinCount == 0) || (sourceScriptCount >= 4 && sourceScriptCount > latinCount);
     }
 
     /// <summary>
     /// Removes consecutive duplicate cues and applies anti-flicker timing optimization.
     /// </summary>
-    public static IReadOnlyList<TranslatedCue> FilterAndNormalizeCues(IReadOnlyList<TranslatedCue> cues)
+    public static IReadOnlyList<TranslatedCue> FilterAndNormalizeCues(IReadOnlyList<TranslatedCue> cues) =>
+        FilterAndNormalizeCues(cues, sourceLanguage: "zh", targetLanguage: "en", allowNativeSourceScript: false);
+
+    /// <summary>
+    /// Removes consecutive duplicate cues, cleans using source/target language rules, capitalizes sentence starts,
+    /// and applies anti-flicker timing optimization.
+    /// </summary>
+    public static IReadOnlyList<TranslatedCue> FilterAndNormalizeCues(
+        IReadOnlyList<TranslatedCue> cues,
+        string? sourceLanguage,
+        string? targetLanguage,
+        bool allowNativeSourceScript = false)
     {
         if (cues.Count == 0)
         {
@@ -145,10 +526,20 @@ public static partial class SubtitleTextCleaner
 
         foreach (TranslatedCue cue in cues)
         {
-            string? cleaned = CleanSegmentText(cue.EnglishText, previousKept);
+            string? cleaned = CleanSegmentText(
+                cue.EnglishText,
+                previousKept,
+                allowNativeSourceScript,
+                sourceLanguage,
+                targetLanguage);
             if (cleaned is null)
             {
                 continue;
+            }
+
+            if (!allowNativeSourceScript)
+            {
+                cleaned = CapitalizeIfSentenceStart(cleaned, previousKept);
             }
 
             filtered.Add(cue with { EnglishText = cleaned });
@@ -156,6 +547,23 @@ public static partial class SubtitleTextCleaner
         }
 
         return OptimizeTiming(filtered);
+    }
+
+    private static string CapitalizeIfSentenceStart(string text, string? previousKept)
+    {
+        if (text.Length == 0 || !char.IsLower(text[0]))
+        {
+            return text;
+        }
+
+        bool isNewSentence = string.IsNullOrWhiteSpace(previousKept) ||
+                             previousKept[^1] is '.' or '?' or '!' or '"' or '”' or '。' or '？' or '！';
+        if (!isNewSentence)
+        {
+            return text;
+        }
+
+        return string.Concat(char.ToUpperInvariant(text[0]).ToString(), text.AsSpan(1));
     }
 
     /// <summary>
@@ -176,7 +584,7 @@ public static partial class SubtitleTextCleaner
         TimeSpan minimum = minDuration ?? TimeSpan.FromMilliseconds(600);
         TimeSpan minPositive = TimeSpan.FromMilliseconds(1);
 
-        var sorted = cues
+        var sorted = SplitOverlongMultiSentenceCues(cues)
             .Where(static c => !string.IsNullOrWhiteSpace(c.EnglishText))
             .OrderBy(static c => c.Start)
             .ThenBy(static c => c.End)
@@ -255,6 +663,86 @@ public static partial class SubtitleTextCleaner
     }
 
     /// <summary>
+    /// Splits overlong multi-sentence cues (<c>&gt; 68</c> chars and <c>&gt;= 2.2s</c>) at sentence boundaries
+    /// (<c>. </c>, <c>? </c>, <c>! </c>) with durations proportional to character count.
+    /// </summary>
+    public static IReadOnlyList<TranslatedCue> SplitOverlongMultiSentenceCues(
+        IReadOnlyList<TranslatedCue> cues,
+        int maxSingleCueChars = 68)
+    {
+        if (cues.Count == 0)
+        {
+            return [];
+        }
+
+        var result = new List<TranslatedCue>(cues.Count + 4);
+        foreach (TranslatedCue cue in cues)
+        {
+            string text = cue.EnglishText?.Trim() ?? string.Empty;
+            TimeSpan totalDuration = cue.Duration;
+            if (text.Length <= maxSingleCueChars || totalDuration < TimeSpan.FromSeconds(2.2))
+            {
+                result.Add(cue);
+                continue;
+            }
+
+            int splitPos = FindBestSentenceBoundarySplit(text);
+            if (splitPos < 0)
+            {
+                result.Add(cue);
+                continue;
+            }
+
+            string firstText = text[..splitPos].Trim();
+            string secondText = text[splitPos..].Trim();
+            if (firstText.Length < 10 || secondText.Length < 10)
+            {
+                result.Add(cue);
+                continue;
+            }
+
+            double ratio = Math.Clamp((double)firstText.Length / (firstText.Length + secondText.Length), 0.25, 0.75);
+            TimeSpan splitTime = cue.Start + TimeSpan.FromTicks((long)(totalDuration.Ticks * ratio));
+
+            result.Add(cue with { End = splitTime, EnglishText = firstText });
+            result.Add(cue with { Start = splitTime, EnglishText = secondText });
+        }
+
+        return result;
+    }
+
+    private static int FindBestSentenceBoundarySplit(string text)
+    {
+        int mid = text.Length / 2;
+        int bestSplit = -1;
+        int bestDist = int.MaxValue;
+
+        for (int i = 10; i < text.Length - 10; i++)
+        {
+            if (text[i] is '.' or '?' or '!' &&
+                i + 1 < text.Length &&
+                char.IsWhiteSpace(text[i + 1]))
+            {
+                // Avoid splitting after an ellipsis "..."
+                if (text[i] == '.' && ((i > 0 && text[i - 1] == '.') || (i + 1 < text.Length && text[i + 1] == '.')))
+                {
+                    continue;
+                }
+
+                int candidateStart = i + 1;
+                int dist = Math.Abs(candidateStart - mid);
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestSplit = candidateStart;
+                }
+            }
+        }
+
+        return bestSplit;
+    }
+
+    /// <summary>
     /// Wraps English subtitle text into at most two visually balanced lines joined with <c>\N</c>
     /// near <paramref name="maxCharsPerLine"/>, escaping ASS override delimiters.
     /// </summary>
@@ -268,6 +756,11 @@ public static partial class SubtitleTextCleaner
             return string.Empty;
         }
 
+        if (TrySplitDualSpeakerTurn(normalized, maxCharsPerLine, out string dualTurnWrapped))
+        {
+            return dualTurnWrapped;
+        }
+
         if (normalized.Length <= maxCharsPerLine)
         {
             return EscapeAssText(normalized);
@@ -276,6 +769,11 @@ public static partial class SubtitleTextCleaner
         string[] words = normalized.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (words.Length <= 1)
         {
+            if (ContainsUnspacedScript(normalized))
+            {
+                return WrapUnspacedBalanced(normalized);
+            }
+
             return EscapeAssText(normalized);
         }
 
@@ -316,6 +814,79 @@ public static partial class SubtitleTextCleaner
         return $"{line1}\\N{line2}";
     }
 
+    private static bool TrySplitDualSpeakerTurn(string normalized, int maxCharsPerLine, out string formatted)
+    {
+        if (normalized.StartsWith('-'))
+        {
+            int secondTurn = normalized.IndexOf(" -", 1, StringComparison.Ordinal);
+            if (secondTurn > 2 && secondTurn + 2 < normalized.Length)
+            {
+                string firstRaw = normalized[..secondTurn].Trim();
+                string secondRaw = normalized[(secondTurn + 1)..].Trim();
+                if (firstRaw.Length <= maxCharsPerLine + 8 && secondRaw.Length <= maxCharsPerLine + 8)
+                {
+                    string first = EscapeAssText(firstRaw.StartsWith("- ", StringComparison.Ordinal) ? firstRaw : $"- {firstRaw[1..].TrimStart()}");
+                    string second = EscapeAssText(secondRaw.StartsWith("- ", StringComparison.Ordinal) ? secondRaw : $"- {secondRaw[1..].TrimStart()}");
+                    formatted = $"{first}\\N{second}";
+                    return true;
+                }
+            }
+        }
+
+        formatted = string.Empty;
+        return false;
+    }
+
+    private static bool ContainsUnspacedScript(string text)
+    {
+        foreach (char ch in text)
+        {
+            if (IsEastAsianSourceScript(ch) || ch is >= '\u0E00' and <= '\u0E7F') // CJK/Kana/Hangul or Thai
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string WrapUnspacedBalanced(string normalized)
+    {
+        int mid = normalized.Length / 2;
+        int split = mid;
+        int bestDist = int.MaxValue;
+
+        for (int i = Math.Max(4, mid - 8); i < Math.Min(normalized.Length - 3, mid + 8); i++)
+        {
+            char prev = normalized[i - 1];
+            char next = normalized[i];
+            if (next is '。' or '、' or '？' or '！' or ',' or '.' or '?' or '!' or '”' or '」')
+            {
+                continue;
+            }
+
+            int dist = Math.Abs(i - mid) - (prev is '。' or '、' or '，' or '？' or '！' or ',' ? 6 : 0);
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                split = i;
+            }
+        }
+
+        if (split <= 0 || split >= normalized.Length)
+        {
+            return EscapeAssText(normalized);
+        }
+
+        // Guard UTF-16 surrogate pairs from splitting in half.
+        if (char.IsLowSurrogate(normalized[split]))
+        {
+            split = Math.Min(normalized.Length - 1, split + 1);
+        }
+
+        return $"{EscapeAssText(normalized[..split])}\\N{EscapeAssText(normalized[split..])}";
+    }
+
     /// <summary>
     /// Escapes ASS special characters (<c>\</c>, <c>{</c>, <c>}</c>) and normalizes embedded newlines.
     /// </summary>
@@ -351,21 +922,75 @@ public static partial class SubtitleTextCleaner
     }
 
     /// <summary>
-    /// Builds an ASS inline override block matching <see cref="DefaultAssStyleOverride"/> with optional font size and color.
+    /// Builds an ASS inline override block matching <see cref="DefaultAssStyleOverride"/> with optional font size, color, font name, top placement, and high-contrast backing.
     /// </summary>
-    public static string BuildAssStyleOverride(int fontSize = DefaultFontSize, string? subColor = null)
+    public static string BuildAssStyleOverride(
+        int fontSize = DefaultFontSize,
+        string? subColor = null,
+        string? subFontName = null,
+        bool topPosition = false,
+        bool highContrastBacking = false,
+        int subMarginVertical = 0,
+        int playResX = 1280,
+        int playResY = 720)
     {
         int effectiveSize = fontSize > 0 ? fontSize : DefaultFontSize;
         string assColor = ToAssColorTag(subColor);
+        string safeFont = SanitizeAssFontName(subFontName);
+        int clampedMargin = Math.Max(0, subMarginVertical);
 
-        if (effectiveSize == DefaultFontSize && string.Equals(assColor, "&H00FFFFFF&", StringComparison.Ordinal))
+        if (effectiveSize == DefaultFontSize &&
+            string.Equals(assColor, "&H00FFFFFF&", StringComparison.Ordinal) &&
+            safeFont.Length == 0 &&
+            !topPosition &&
+            !highContrastBacking &&
+            clampedMargin == 0)
         {
             return DefaultAssStyleOverride;
         }
 
+        string alignTag = topPosition ? "\\an8" : "\\an2";
+        string fontTag = safeFont.Length > 0 ? $"\\fn{safeFont}" : string.Empty;
+        string borderShadowTag = highContrastBacking
+            ? $"\\bord4\\shad2\\1c{assColor}\\3c&H000000&\\3a&H20&\\4c&H000000&\\4a&H50&"
+            : $"\\bord2\\shad1\\1c{assColor}\\3c&H000000&";
+
+        string posTag = string.Empty;
+        if (clampedMargin > 0)
+        {
+            int safeResX = Math.Max(320, playResX);
+            int safeResY = Math.Max(240, playResY);
+            int maxOffset = Math.Max(0, safeResY - 60);
+            int boundedOffset = Math.Min(clampedMargin, maxOffset);
+            int centerX = safeResX / 2;
+            int posY = topPosition ? (24 + boundedOffset) : (safeResY - 24 - boundedOffset);
+            posTag = string.Create(CultureInfo.InvariantCulture, $"\\pos({centerX},{posY})");
+        }
+
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{{\\an2\\fs{effectiveSize}\\bord2\\shad1\\1c{assColor}\\3c&H80000000&}}");
+            $"{{{alignTag}{posTag}{fontTag}\\fs{effectiveSize}{borderShadowTag}}}");
+    }
+
+    private static string SanitizeAssFontName(string? fontName)
+    {
+        if (string.IsNullOrWhiteSpace(fontName))
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(fontName.Length);
+        foreach (char ch in fontName.Trim())
+        {
+            if (ch is '\\' or '{' or '}' or '\r' or '\n')
+            {
+                continue;
+            }
+
+            sb.Append(ch);
+        }
+
+        return sb.ToString().Trim();
     }
 
     /// <summary>
@@ -375,7 +1000,13 @@ public static partial class SubtitleTextCleaner
         string englishText,
         int fontSize = DefaultFontSize,
         string? subColor = null,
-        int maxCharsPerLine = DefaultMaxCharsPerLine)
+        int maxCharsPerLine = DefaultMaxCharsPerLine,
+        string? subFontName = null,
+        bool topPosition = false,
+        bool highContrastBacking = false,
+        int subMarginVertical = 0,
+        int playResX = 1280,
+        int playResY = 720)
     {
         string wrapped = WrapEnglishBalanced(englishText, maxCharsPerLine);
         if (wrapped.Length == 0)
@@ -383,8 +1014,16 @@ public static partial class SubtitleTextCleaner
             return string.Empty;
         }
 
-        string style = BuildAssStyleOverride(fontSize, subColor);
-        return $"Dialogue: 0,0:00:00.00,9:59:59.00,Default,,0,0,0,,{style}{wrapped}";
+        string style = BuildAssStyleOverride(
+            fontSize,
+            subColor,
+            subFontName,
+            topPosition,
+            highContrastBacking,
+            subMarginVertical,
+            playResX,
+            playResY);
+        return $"{style}{wrapped}";
     }
 
     /// <summary>
@@ -394,10 +1033,26 @@ public static partial class SubtitleTextCleaner
         TranslatedCue cue,
         int fontSize = DefaultFontSize,
         string? subColor = null,
-        int maxCharsPerLine = DefaultMaxCharsPerLine)
+        int maxCharsPerLine = DefaultMaxCharsPerLine,
+        string? subFontName = null,
+        bool topPosition = false,
+        bool highContrastBacking = false,
+        int subMarginVertical = 0,
+        int playResX = 1280,
+        int playResY = 720)
     {
         ArgumentNullException.ThrowIfNull(cue);
-        return FormatAssDialogueEvent(cue.EnglishText, fontSize, subColor, maxCharsPerLine);
+        return FormatAssDialogueEvent(
+            cue.EnglishText,
+            fontSize,
+            subColor,
+            maxCharsPerLine,
+            subFontName,
+            topPosition,
+            highContrastBacking,
+            subMarginVertical,
+            playResX,
+            playResY);
     }
 
     internal static bool AreEquivalentLines(string first, string second) =>
@@ -501,15 +1156,16 @@ public static partial class SubtitleTextCleaner
             return false;
         }
 
-        // Check consecutive n-gram repeats of length 1..4 occurring >= 4 times in a row.
+        // Check consecutive n-gram repeats: 1..2 word loops require >= 4 repeats; 3..4 word loops require >= 3 repeats.
         for (int gramLen = 1; gramLen <= 4; gramLen++)
         {
-            if (validCount < gramLen * 4)
+            int requiredRepeats = gramLen >= 3 ? 3 : 4;
+            if (validCount < gramLen * requiredRepeats)
             {
                 continue;
             }
 
-            for (int start = 0; start <= validCount - gramLen * 4; start++)
+            for (int start = 0; start <= validCount - gramLen * requiredRepeats; start++)
             {
                 int consecutive = 1;
                 int cursor = start + gramLen;
@@ -520,7 +1176,7 @@ public static partial class SubtitleTextCleaner
                     cursor += gramLen;
                 }
 
-                if (consecutive >= 4)
+                if (consecutive >= requiredRepeats)
                 {
                     return true;
                 }
@@ -583,14 +1239,13 @@ public static partial class SubtitleTextCleaner
             }
 
             if (hex.Length == 8 &&
-                byte.TryParse(hex[..2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte a8) &&
+                byte.TryParse(hex[..2], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _) &&
                 byte.TryParse(hex.Slice(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte r8) &&
                 byte.TryParse(hex.Slice(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte g8) &&
                 byte.TryParse(hex.Slice(6, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte b8))
             {
-                // ASS alpha is inverted relative to ARGB (00 = opaque, FF = transparent).
-                byte assAlpha = (byte)(255 - a8);
-                return $"&H{assAlpha:X2}{b8:X2}{g8:X2}{r8:X2}&";
+                // Keep high byte 00 in \1c color tags so 32-bit signed strtol on Windows never overflows to 0x7FFFFFFF.
+                return $"&H00{b8:X2}{g8:X2}{r8:X2}&";
             }
         }
 

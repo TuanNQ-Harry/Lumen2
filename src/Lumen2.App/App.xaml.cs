@@ -113,6 +113,19 @@ public partial class App : Application
 
         if (!isBenchmarkExit)
         {
+            var thumbnailService = _serviceProvider.GetRequiredService<Lumen2.Services.ThumbnailService>();
+            _ = System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    thumbnailService.CleanupCache();
+                }
+                catch
+                {
+                    // Cache pruning failure is non-fatal.
+                }
+            });
+
             Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () =>
             {
                 if (FileAssociationHelper.RegisterAll())
@@ -164,11 +177,14 @@ public partial class App : Application
 
         services.AddSingleton(_ => new WhisperModelManager());
         services.AddSingleton<IAudioExtractor>(_ => new FfmpegAudioExtractor());
+        services.AddSingleton(_ => new OcrModelManager());
+        services.AddSingleton<IVideoSubtitleFrameExtractor>(_ => new FfmpegSubtitleFrameExtractor());
 
         services.AddSingleton<MpvPlayer>();
         services.AddSingleton<IMediaPlaybackEngine, MpvPlaybackEngine>();
         services.AddSingleton<ISubtitleOverlayTarget, MpvSubtitleOverlayTarget>();
-        services.AddSingleton<ILiveTranslationSessionFactory, WhisperLiveTranslationSessionFactory>();
+        services.AddSingleton<WhisperLiveTranslationSessionFactory>();
+        services.AddSingleton<ILiveTranslationSessionFactory>(sp => sp.GetRequiredService<WhisperLiveTranslationSessionFactory>());
 
         services.AddSingleton<FolderTreeViewModel>();
         services.AddSingleton<PlaylistViewModel>();

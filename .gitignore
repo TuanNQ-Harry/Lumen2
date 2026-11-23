@@ -23,3 +23,13 @@ packages/
 # Local Whisper models if accidentally placed in repo
 *.bin
 !libs/*.dll
+
+# Local test media files
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.wav
+*.mp3
+*.flac

@@ -98,11 +98,14 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
 {
     private readonly ConfigService _configService;
     private readonly WhisperModelManager _modelManager;
+    private readonly OcrModelManager _ocrModelManager;
     private readonly Func<string?, string?> _folderPicker;
     private readonly Action<Action>? _uiDispatch;
     private readonly Func<AssociationStatusSummary> _getAssociationStatus;
     private readonly Func<AssociationStatusSummary> _registerDefaultApps;
+    private readonly Func<string, string, string?, string, CancellationToken, Task<string>> _testLlmFunc;
     private CancellationTokenSource? _downloadCts;
+    private CancellationTokenSource? _llmTestCts;
     private bool _isUpdatingFromConfig;
     private bool _disposed;
 
@@ -115,17 +118,42 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private string _selectedTranslationModel = "ggml-medium-q5_0.bin";
     private bool _translationUseVulkan = true;
     private int _subFontSize;
+    private string _subFontName = string.Empty;
+    private string _subColor = string.Empty;
+    private bool _subPositionTop;
+    private bool _subBackgroundBox;
+    private int _subMarginVertical;
     private int _translationLookaheadSeconds = 20;
+    private bool _translationKeepEnabledAcrossVideos;
+    private bool _translationSpeechFilter = true;
+    private bool _translationEnhancedAudio;
+    private int _translationTimingOffsetMs;
+    private string _translationGlossaryPrompt = string.Empty;
+    private TranslationInputMode _translationInputMode = TranslationInputMode.SpeechWhisper;
+    private string _translationSourceLanguage = TranslationLanguages.DefaultSourceCode;
+    private string _translationTargetLanguage = TranslationLanguages.DefaultTargetCode;
+    private SecondaryTranslationBackend _translationSecondaryBackend = SecondaryTranslationBackend.Auto;
+    private TranslationPivotMode _translationPivotMode = TranslationPivotMode.SmartNativeFirst;
+    private string _translationLlmEndpoint = string.Empty;
+    private string _translationLlmModel = string.Empty;
+    private string _translationLlmKey = string.Empty;
+    private bool _dialogueNormalize;
     private bool _isDownloading;
     private double _downloadProgress;
     private string _downloadStatusText = string.Empty;
+    private bool _isTestingLlm;
+    private string _llmTestStatusText = string.Empty;
     private bool _isVadInstalled;
+    private bool _isOcrInstalled;
     private string _defaultAppStatusText = string.Empty;
 
     /// <summary>Tracks the most recent asynchronous model download operation for deterministic UI testing.</summary>
     internal Task? ActiveDownloadTask { get; private set; }
 
-    /// <summary>Creates a settings ViewModel wired to shared configuration and Whisper model management.</summary>
+    /// <summary>Tracks the most recent asynchronous LLM probe for deterministic UI testing.</summary>
+    internal Task? ActiveLlmTestTask { get; private set; }
+
+    /// <summary>Creates a settings ViewModel wired to shared configuration and Whisper/OCR model management.</summary>
     public SettingsViewModel(
         ConfigService configService,
         WhisperModelManager modelManager,
@@ -133,17 +161,21 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         Func<string?, string?>? folderPicker = null,
         Action<Action>? uiDispatch = null,
         Func<AssociationStatusSummary>? getAssociationStatus = null,
-        Func<AssociationStatusSummary>? registerDefaultApps = null)
+        Func<AssociationStatusSummary>? registerDefaultApps = null,
+        OcrModelManager? ocrModelManager = null,
+        Func<string, string, string?, string, CancellationToken, Task<string>>? testLlmFunc = null)
     {
         ArgumentNullException.ThrowIfNull(configService);
         ArgumentNullException.ThrowIfNull(modelManager);
 
         _configService = configService;
         _modelManager = modelManager;
+        _ocrModelManager = ocrModelManager ?? new OcrModelManager();
         _folderPicker = folderPicker ?? DefaultPickFolder;
         _uiDispatch = uiDispatch;
         _getAssociationStatus = getAssociationStatus ?? FileAssociationHelper.GetAssociationStatus;
         _registerDefaultApps = registerDefaultApps ?? (() => FileAssociationHelper.RegisterAndOpenDefaultApps());
+        _testLlmFunc = testLlmFunc ?? DefaultTestLlmAsync;
 
         GpuAdapters.Add("Auto");
         if (gpuService is not null)
@@ -170,7 +202,9 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         BrowseFavoriteFolderCommand = new RelayCommand(ExecuteBrowseFavoriteFolder);
         ClearFavoriteFolderCommand = new RelayCommand(ExecuteClearFavoriteFolder);
         DownloadModelCommand = new RelayCommand(ExecuteDownloadModel, () => !IsDownloading);
+        DownloadOcrModelCommand = new RelayCommand(ExecuteDownloadOcrModel, () => !IsDownloading);
         CancelDownloadCommand = new RelayCommand(ExecuteCancelDownload, () => IsDownloading);
+        TestLlmCommand = new RelayCommand(ExecuteTestLlm, () => !IsTestingLlm);
         SetDefaultMediaAppCommand = new RelayCommand(ExecuteSetDefaultMediaApp);
         SaveCommand = new RelayCommand(() =>
         {
@@ -196,6 +230,14 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     /// <summary>Available performance profiles.</summary>
     public IReadOnlyList<PerformanceProfile> PerformanceProfiles { get; } = Enum.GetValues<PerformanceProfile>();
 
+    /// <summary>Suggested subtitle font families (user can also enter any installed font name).</summary>
+    public IReadOnlyList<string> SubtitleFontSuggestions { get; } =
+        [string.Empty, "Segoe UI", "Arial", "Microsoft YaHei UI", "Noto Sans"];
+
+    /// <summary>Common subtitle color hex presets (#AARRGGBB).</summary>
+    public IReadOnlyList<string> SubtitleColorPresets { get; } =
+        [string.Empty, "#FFFFFFFF", "#FFFFFF00", "#FF00FFFF", "#FF7CFC00"];
+
     /// <summary>Whisper translation model catalog with installed status.</summary>
     public ObservableCollection<TranslationModelItemViewModel> TranslationModels { get; } = [];
 
@@ -208,8 +250,14 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     /// <summary>Downloads the selected Whisper model and Silero VAD weights if absent.</summary>
     public ICommand DownloadModelCommand { get; }
 
+    /// <summary>Downloads PP-OCR ONNX models required for Burned-In Subtitle OCR mode.</summary>
+    public ICommand DownloadOcrModelCommand { get; }
+
     /// <summary>Cancels an in-flight model download.</summary>
     public ICommand CancelDownloadCommand { get; }
+
+    /// <summary>Sends a lightweight test translation request to the configured LLM endpoint.</summary>
+    public ICommand TestLlmCommand { get; }
 
     /// <summary>Registers Lumen2 file associations and opens Windows Default Apps settings when needed.</summary>
     public ICommand SetDefaultMediaAppCommand { get; }
@@ -370,6 +418,60 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         }
     }
 
+    /// <summary>Subtitle / live-translation font family (empty uses player default).</summary>
+    public string SubFontName
+    {
+        get => _subFontName;
+        set
+        {
+            var normalized = value?.Trim() ?? string.Empty;
+            if (SetField(ref _subFontName, normalized) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.SubFontName = normalized);
+            }
+        }
+    }
+
+    /// <summary>Subtitle / live-translation primary text color (#RRGGBB, #AARRGGBB, or empty for white).</summary>
+    public string SubColor
+    {
+        get => _subColor;
+        set
+        {
+            var normalized = value?.Trim() ?? string.Empty;
+            if (SetField(ref _subColor, normalized) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.SubColor = normalized);
+            }
+        }
+    }
+
+    /// <summary>Places live-translated subtitles at top-center (<c>\an8</c>) instead of bottom-center.</summary>
+    public bool SubPositionTop
+    {
+        get => _subPositionTop;
+        set
+        {
+            if (SetField(ref _subPositionTop, value) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.SubPositionTop = value);
+            }
+        }
+    }
+
+    /// <summary>Uses heavier outline and shadow backing on live subtitles for busy scenes.</summary>
+    public bool SubBackgroundBox
+    {
+        get => _subBackgroundBox;
+        set
+        {
+            if (SetField(ref _subBackgroundBox, value) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.SubBackgroundBox = value);
+            }
+        }
+    }
+
     /// <summary>Lookahead audio buffer horizon (seconds) for live translation.</summary>
     public int TranslationLookaheadSeconds
     {
@@ -384,6 +486,247 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         }
     }
 
+    /// <summary>Automatically continues live translation when advancing to the next playlist video.</summary>
+    public bool TranslationKeepEnabledAcrossVideos
+    {
+        get => _translationKeepEnabledAcrossVideos;
+        set
+        {
+            if (SetField(ref _translationKeepEnabledAcrossVideos, value) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationKeepEnabledAcrossVideos = value);
+            }
+        }
+    }
+
+    /// <summary>Applies speech-band filtering (80 Hz–7.6 kHz) cleanly without gain distortion during extraction.</summary>
+    public bool TranslationSpeechFilter
+    {
+        get => _translationSpeechFilter;
+        set
+        {
+            if (SetField(ref _translationSpeechFilter, value) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationSpeechFilter = value);
+            }
+        }
+    }
+
+    /// <summary>Enables extra voice denoising and level normalization (<c>afftdn</c> + <c>dynaudnorm</c>) during audio extraction.</summary>
+    public bool TranslationEnhancedAudio
+    {
+        get => _translationEnhancedAudio;
+        set
+        {
+            if (SetField(ref _translationEnhancedAudio, value) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationEnhancedAudio = value);
+            }
+        }
+    }
+
+    /// <summary>Vertical margin offset in pixels pushed toward screen center (<c>0..300</c>).</summary>
+    public int SubMarginVertical
+    {
+        get => _subMarginVertical;
+        set
+        {
+            var clamped = Math.Clamp(value, 0, 300);
+            if (SetField(ref _subMarginVertical, clamped) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.SubMarginVertical = clamped);
+            }
+        }
+    }
+
+    /// <summary>Live subtitle timing offset in milliseconds (<c>-5000..5000</c>).</summary>
+    public int TranslationTimingOffsetMs
+    {
+        get => _translationTimingOffsetMs;
+        set
+        {
+            var clamped = Math.Clamp(value, -5000, 5000);
+            if (SetField(ref _translationTimingOffsetMs, clamped) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationTimingOffsetMs = clamped);
+            }
+        }
+    }
+
+    /// <summary>Optional UTF-8 character names or domain vocabulary hints for live translation.</summary>
+    public string TranslationGlossaryPrompt
+    {
+        get => _translationGlossaryPrompt;
+        set
+        {
+            var normalized = Translation.WhisperChineseTranslator.SanitizeUtf8GlossaryPrompt(value);
+            if (SetField(ref _translationGlossaryPrompt, normalized) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationGlossaryPrompt = normalized);
+            }
+        }
+    }
+
+    /// <summary>Available Stage-1 subtitle recognition modes (Speech Whisper vs Burned-In OCR).</summary>
+    public IReadOnlyList<TranslationInputMode> InputModes { get; } = Enum.GetValues<TranslationInputMode>();
+
+    /// <summary>Selected Stage-1 recognition source.</summary>
+    public TranslationInputMode TranslationInputMode
+    {
+        get => _translationInputMode;
+        set
+        {
+            if (SetField(ref _translationInputMode, value) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationInputMode = value);
+            }
+        }
+    }
+
+    /// <summary>Selectable Whisper input audio language options (Chinese, Japanese, Korean, Auto, etc.).</summary>
+    public IReadOnlyList<LanguageOption> SourceLanguages => TranslationLanguages.SourceCatalog;
+
+    /// <summary>Selectable subtitle output language options (English, Vietnamese, Chinese, Japanese, Korean, etc.).</summary>
+    public IReadOnlyList<LanguageOption> TargetLanguages => TranslationLanguages.TargetCatalog;
+
+    /// <summary>Available Stage-2 target translation backends for non-English output.</summary>
+    public IReadOnlyList<SecondaryTranslationBackend> SecondaryBackends { get; } = Enum.GetValues<SecondaryTranslationBackend>();
+
+    /// <summary>Available Stage-1/Stage-2 pivot strategies for non-English output.</summary>
+    public IReadOnlyList<TranslationPivotMode> PivotModes { get; } = Enum.GetValues<TranslationPivotMode>();
+
+    /// <summary>Selected spoken audio ISO language code (<c>zh</c>, <c>ja</c>, <c>ko</c>, <c>auto</c>, etc.).</summary>
+    public string TranslationSourceLanguage
+    {
+        get => _translationSourceLanguage;
+        set
+        {
+            var normalized = TranslationLanguages.NormalizeSourceLanguage(value);
+            if (SetField(ref _translationSourceLanguage, normalized))
+            {
+                RefreshOcrStatus();
+                if (!_isUpdatingFromConfig)
+                {
+                    _configService.Update(cfg => cfg.TranslationSourceLanguage = normalized);
+                }
+            }
+        }
+    }
+
+    /// <summary>Selected target subtitle ISO language code (<c>en</c>, <c>vi</c>, etc.).</summary>
+    public string TranslationTargetLanguage
+    {
+        get => _translationTargetLanguage;
+        set
+        {
+            var normalized = TranslationLanguages.NormalizeTargetLanguage(value);
+            if (SetField(ref _translationTargetLanguage, normalized) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationTargetLanguage = normalized);
+            }
+        }
+    }
+
+    /// <summary>Selected Stage-2 text translation backend mode.</summary>
+    public SecondaryTranslationBackend TranslationSecondaryBackend
+    {
+        get => _translationSecondaryBackend;
+        set
+        {
+            if (SetField(ref _translationSecondaryBackend, value) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationSecondaryBackend = value);
+            }
+        }
+    }
+
+    /// <summary>Selected pivot strategy for non-English subtitle output.</summary>
+    public TranslationPivotMode TranslationPivotMode
+    {
+        get => _translationPivotMode;
+        set
+        {
+            if (SetField(ref _translationPivotMode, value) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationPivotMode = value);
+            }
+        }
+    }
+
+    /// <summary>Optional OpenAI-compatible, Gemini, Ollama, or LM Studio endpoint URL for Stage-2 dialogue translation.</summary>
+    public string TranslationLlmEndpoint
+    {
+        get => _translationLlmEndpoint;
+        set
+        {
+            var trimmed = value?.Trim() ?? string.Empty;
+            if (SetField(ref _translationLlmEndpoint, trimmed) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationLlmEndpoint = trimmed);
+            }
+        }
+    }
+
+    /// <summary>Model name for optional LLM Stage-2 translation (e.g., <c>qwen2.5:3b</c>, <c>gemini-2.5-flash</c>, <c>gpt-4o-mini</c>).</summary>
+    public string TranslationLlmModel
+    {
+        get => _translationLlmModel;
+        set
+        {
+            var trimmed = value?.Trim() ?? string.Empty;
+            if (SetField(ref _translationLlmModel, trimmed) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.TranslationLlmModel = trimmed);
+            }
+        }
+    }
+
+    /// <summary>Optional API key pool for Stage-2 cloud LLM endpoints (comma- or newline-separated; auto-rotates on 429).</summary>
+    public string TranslationLlmKey
+    {
+        get => _translationLlmKey;
+        set
+        {
+            var trimmed = value?.Trim() ?? string.Empty;
+            if (SetField(ref _translationLlmKey, trimmed))
+            {
+                OnPropertyChanged(nameof(LlmKeyPoolSummary));
+                if (!_isUpdatingFromConfig)
+                {
+                    _configService.Update(cfg => cfg.TranslationLlmKey = trimmed);
+                }
+            }
+        }
+    }
+
+    /// <summary>Safe summary showing how many spare LLM API keys are configured (never reveals key text).</summary>
+    public string LlmKeyPoolSummary
+    {
+        get
+        {
+            int count = LlmDialogueTextTranslator.ParseApiKeys(TranslationLlmKey).Count;
+            return count switch
+            {
+                0 => "0 keys entered (uses LUMEN2_TRANSLATE_API_KEY env var if set, or keyless local LLM)",
+                1 => "1 key active (add another line or comma-separated key to auto-rotate on HTTP 429)",
+                _ => string.Create(CultureInfo.InvariantCulture, $"{count} keys configured — auto-rotates automatically on HTTP 429 rate limits")
+            };
+        }
+    }
+
+    /// <summary>Enables dynamic dialogue audio normalization (<c>dynaudnorm</c>) in playback.</summary>
+    public bool DialogueNormalize
+    {
+        get => _dialogueNormalize;
+        set
+        {
+            if (SetField(ref _dialogueNormalize, value) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.DialogueNormalize = value);
+            }
+        }
+    }
+
     /// <summary>True while downloading a Whisper or Silero VAD model.</summary>
     public bool IsDownloading
     {
@@ -393,6 +736,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             if (SetField(ref _isDownloading, value))
             {
                 (DownloadModelCommand as RelayCommand)?.RaiseCanExecuteChanged();
+                (DownloadOcrModelCommand as RelayCommand)?.RaiseCanExecuteChanged();
                 (CancelDownloadCommand as RelayCommand)?.RaiseCanExecuteChanged();
             }
         }
@@ -412,6 +756,26 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         private set => SetField(ref _downloadStatusText, value);
     }
 
+    /// <summary>True while testing connectivity to the configured LLM endpoint.</summary>
+    public bool IsTestingLlm
+    {
+        get => _isTestingLlm;
+        private set
+        {
+            if (SetField(ref _isTestingLlm, value))
+            {
+                (TestLlmCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    /// <summary>Human-readable result of the latest LLM connectivity test.</summary>
+    public string LlmTestStatusText
+    {
+        get => _llmTestStatusText;
+        private set => SetField(ref _llmTestStatusText, value);
+    }
+
     /// <summary>True when Silero VAD weights are present in the model directory.</summary>
     public bool IsVadInstalled
     {
@@ -428,7 +792,32 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     /// <summary>Silero VAD availability label.</summary>
     public string VadStatusText => IsVadInstalled ? "Silero VAD: Installed" : "Silero VAD: Missing (auto-downloaded)";
 
-    /// <summary>Refreshes installed/missing badges from <see cref="WhisperModelManager"/>.</summary>
+    /// <summary>True when PP-OCR ONNX models are installed for the selected source language.</summary>
+    public bool IsOcrInstalled
+    {
+        get => _isOcrInstalled;
+        private set
+        {
+            if (SetField(ref _isOcrInstalled, value))
+            {
+                OnPropertyChanged(nameof(OcrStatusText));
+            }
+        }
+    }
+
+    /// <summary>Human-readable OCR model pack status.</summary>
+    public string OcrStatusText
+    {
+        get
+        {
+            var pack = OcrModelManager.SelectPackForLanguage(TranslationSourceLanguage);
+            return IsOcrInstalled
+                ? $"OCR: Ready ({pack.DisplayName})"
+                : $"OCR: Not downloaded (~{pack.ApproximateSizeBytes / 1_048_576.0:0} MB)";
+        }
+    }
+
+    /// <summary>Refreshes installed/missing badges from <see cref="WhisperModelManager"/> and <see cref="OcrModelManager"/>.</summary>
     public void RefreshModelStatuses()
     {
         var statuses = _modelManager.GetModelStatuses();
@@ -439,7 +828,14 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         }
 
         IsVadInstalled = _modelManager.IsVadModelInstalled();
+        RefreshOcrStatus();
         OnPropertyChanged(nameof(SelectedModelOption));
+    }
+
+    private void RefreshOcrStatus()
+    {
+        IsOcrInstalled = _ocrModelManager.IsModelPackInstalled(TranslationSourceLanguage);
+        OnPropertyChanged(nameof(OcrStatusText));
     }
 
     internal static int ParseSlotNumber(object? parameter)
@@ -503,6 +899,117 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     }
 
     private void ExecuteDownloadModel() => ActiveDownloadTask = DownloadSelectedModelAsync();
+
+    private void ExecuteDownloadOcrModel() => ActiveDownloadTask = DownloadOcrModelsAsync();
+
+    private void ExecuteTestLlm() => ActiveLlmTestTask = TestLlmEndpointAsync();
+
+    internal async Task TestLlmEndpointAsync()
+    {
+        if (IsTestingLlm)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(TranslationLlmEndpoint))
+        {
+            LlmTestStatusText = "Enter an LLM Endpoint first (e.g. Ollama, Gemini, or OpenAI).";
+            return;
+        }
+
+        _llmTestCts?.Cancel();
+        _llmTestCts?.Dispose();
+        _llmTestCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        CancellationToken ct = _llmTestCts.Token;
+
+        IsTestingLlm = true;
+        LlmTestStatusText = "Testing LLM endpoint...";
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        try
+        {
+            string result = await _testLlmFunc(
+                TranslationLlmEndpoint,
+                TranslationLlmModel,
+                TranslationLlmKey,
+                TranslationTargetLanguage,
+                ct).ConfigureAwait(true);
+
+            sw.Stop();
+            LlmTestStatusText = $"OK ({sw.ElapsedMilliseconds} ms): {result}";
+        }
+        catch (OperationCanceledException)
+        {
+            LlmTestStatusText = "LLM test timed out or was cancelled.";
+        }
+        catch (Exception ex)
+        {
+            LlmTestStatusText = $"Failed: {ex.Message}";
+        }
+        finally
+        {
+            IsTestingLlm = false;
+        }
+    }
+
+    private static async Task<string> DefaultTestLlmAsync(
+        string endpoint,
+        string model,
+        string? apiKey,
+        string targetLanguage,
+        CancellationToken ct)
+    {
+        await using var translator = new LlmDialogueTextTranslator(endpoint, model, apiKey);
+        string target = TranslationLanguages.NormalizeTargetLanguage(targetLanguage);
+        IReadOnlyList<string> translated = await translator
+            .TranslateBatchAsync(["我靠要是现在出声"], "zh", target, ct: ct)
+            .ConfigureAwait(false);
+        string line = translated.Count > 0 ? translated[0] : string.Empty;
+        string keySlot = translator.KeyCount > 1
+            ? string.Create(CultureInfo.InvariantCulture, $", key {translator.ActiveKeyIndex + 1}/{translator.KeyCount}")
+            : string.Empty;
+        return $"{translator.BackendName}{keySlot} -> \"{line}\"";
+    }
+
+    internal async Task DownloadOcrModelsAsync()
+    {
+        if (IsDownloading)
+        {
+            return;
+        }
+
+        var pack = OcrModelManager.SelectPackForLanguage(TranslationSourceLanguage);
+        _downloadCts?.Dispose();
+        _downloadCts = new CancellationTokenSource();
+        var ct = _downloadCts.Token;
+
+        IsDownloading = true;
+        DownloadProgress = 0;
+        DownloadStatusText = $"Downloading OCR: {pack.DisplayName}...";
+
+        try
+        {
+            var progress = new InlineProgress(pct =>
+                UiDispatcher.Post(_uiDispatch, () => DownloadProgress = Math.Clamp(pct * 100.0, 0, 100)));
+            await _ocrModelManager.DownloadModelPackAsync(TranslationSourceLanguage, progress, ct).ConfigureAwait(true);
+
+            DownloadProgress = 100;
+            DownloadStatusText = $"Ready: {pack.DisplayName}";
+            RefreshOcrStatus();
+        }
+        catch (OperationCanceledException)
+        {
+            DownloadStatusText = "Download cancelled.";
+        }
+        catch (Exception ex)
+        {
+            DownloadStatusText = $"OCR download failed: {ex.Message}";
+        }
+        finally
+        {
+            IsDownloading = false;
+        }
+    }
 
     internal async Task DownloadSelectedModelAsync()
     {
@@ -612,7 +1119,26 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             cfg.TranslationModel = SelectedTranslationModel;
             cfg.TranslationUseVulkan = TranslationUseVulkan;
             cfg.SubFontSize = SubFontSize;
+            cfg.SubFontName = SubFontName;
+            cfg.SubColor = SubColor;
+            cfg.SubPositionTop = SubPositionTop;
+            cfg.SubBackgroundBox = SubBackgroundBox;
+            cfg.SubMarginVertical = SubMarginVertical;
             cfg.TranslationLookaheadSeconds = TranslationLookaheadSeconds;
+            cfg.TranslationKeepEnabledAcrossVideos = TranslationKeepEnabledAcrossVideos;
+            cfg.TranslationSpeechFilter = TranslationSpeechFilter;
+            cfg.TranslationEnhancedAudio = TranslationEnhancedAudio;
+            cfg.TranslationTimingOffsetMs = TranslationTimingOffsetMs;
+            cfg.TranslationGlossaryPrompt = TranslationGlossaryPrompt;
+            cfg.TranslationInputMode = TranslationInputMode;
+            cfg.TranslationSourceLanguage = TranslationSourceLanguage;
+            cfg.TranslationTargetLanguage = TranslationTargetLanguage;
+            cfg.TranslationSecondaryBackend = TranslationSecondaryBackend;
+            cfg.TranslationPivotMode = TranslationPivotMode;
+            cfg.TranslationLlmEndpoint = TranslationLlmEndpoint;
+            cfg.TranslationLlmModel = TranslationLlmModel;
+            cfg.TranslationLlmKey = TranslationLlmKey;
+            cfg.DialogueNormalize = DialogueNormalize;
             cfg.FavoriteFolders ??= new string?[AppConfig.FavoriteSlotCount];
             for (var i = 0; i < AppConfig.FavoriteSlotCount && i < FavoriteSlots.Count; i++)
             {
@@ -640,7 +1166,26 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
                 : snapshot.TranslationModel;
             TranslationUseVulkan = snapshot.TranslationUseVulkan;
             SubFontSize = snapshot.SubFontSize;
+            SubFontName = snapshot.SubFontName ?? string.Empty;
+            SubColor = snapshot.SubColor ?? string.Empty;
+            SubPositionTop = snapshot.SubPositionTop;
+            SubBackgroundBox = snapshot.SubBackgroundBox;
+            SubMarginVertical = snapshot.SubMarginVertical;
             TranslationLookaheadSeconds = snapshot.TranslationLookaheadSeconds;
+            TranslationKeepEnabledAcrossVideos = snapshot.TranslationKeepEnabledAcrossVideos;
+            TranslationSpeechFilter = snapshot.TranslationSpeechFilter;
+            TranslationEnhancedAudio = snapshot.TranslationEnhancedAudio;
+            TranslationTimingOffsetMs = snapshot.TranslationTimingOffsetMs;
+            TranslationGlossaryPrompt = snapshot.TranslationGlossaryPrompt ?? string.Empty;
+            TranslationInputMode = snapshot.TranslationInputMode;
+            TranslationSourceLanguage = snapshot.TranslationSourceLanguage;
+            TranslationTargetLanguage = snapshot.TranslationTargetLanguage;
+            TranslationSecondaryBackend = snapshot.TranslationSecondaryBackend;
+            TranslationPivotMode = snapshot.TranslationPivotMode;
+            TranslationLlmEndpoint = snapshot.TranslationLlmEndpoint ?? string.Empty;
+            TranslationLlmModel = snapshot.TranslationLlmModel ?? string.Empty;
+            TranslationLlmKey = snapshot.TranslationLlmKey ?? string.Empty;
+            DialogueNormalize = snapshot.DialogueNormalize;
 
             for (var i = 0; i < AppConfig.FavoriteSlotCount && i < FavoriteSlots.Count; i++)
             {
@@ -684,5 +1229,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         _configService.ConfigChanged -= OnExternalConfigChanged;
         _downloadCts?.Cancel();
         _downloadCts?.Dispose();
+        _llmTestCts?.Cancel();
+        _llmTestCts?.Dispose();
     }
 }

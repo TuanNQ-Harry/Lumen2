@@ -5,6 +5,8 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using Lumen2.App.ViewModels;
+using Lumen2.Core.Models;
+using Lumen2.Translation;
 using Microsoft.Win32;
 
 namespace Lumen2.App.Input;
@@ -32,11 +34,15 @@ public sealed class ContextMenuHandler
         menu.Items.Add(CreateItem("Next", "N", () => _vm.NextCommand.Execute(null)));
         menu.Items.Add(new Separator());
 
-        var translateLabel = _vm.IsLiveTranslationEnabled ? "Disable Live ZH\u2192EN Translation" : "Enable Live ZH\u2192EN Translation";
+        var cfg = _vm.ConfigService.GetSnapshot();
+        var pairBadge = $"{TranslationLanguages.GetShortBadge(cfg.TranslationSourceLanguage)}\u2192{TranslationLanguages.GetShortBadge(cfg.TranslationTargetLanguage)}";
+        var translateLabel = _vm.IsLiveTranslationEnabled ? $"Disable Live {pairBadge} Translation" : $"Enable Live {pairBadge} Translation";
         menu.Items.Add(CreateItem(translateLabel, "T", () => _vm.ToggleLiveTranslationCommand.Execute(null)));
-        menu.Items.Add(CreateItem("Load External Subtitle...", null, PromptExternalSubtitle));
-        menu.Items.Add(CreateItem("Cycle Subtitles", "V", () => _vm.Playback.CycleSubtitlesCommand.Execute(null)));
-        menu.Items.Add(CreateItem("Cycle Audio Track", "A", () => _vm.Playback.CycleAudioCommand.Execute(null)));
+        menu.Items.Add(BuildLiveTranslationSubmenu(cfg));
+        menu.Items.Add(BuildSubtitleTrackSubmenu());
+        menu.Items.Add(BuildAudioTrackSubmenu());
+        menu.Items.Add(BuildVideoTransformSubmenu());
+        menu.Items.Add(BuildPlaybackSpeedSubmenu());
         menu.Items.Add(new Separator());
 
         menu.Items.Add(CreateItem("Toggle A-B Loop", null, () => _vm.Playback.ToggleAbLoopCommand.Execute(null)));
@@ -46,6 +52,7 @@ public sealed class ContextMenuHandler
 
         menu.Items.Add(CreateItem("Open Folder...", "Ctrl+O", () => _vm.OpenFolderCommand.Execute(null)));
         menu.Items.Add(CreateItem("Open Stream URL...", "Ctrl+U", () => _vm.OpenUrlCommand.Execute(null)));
+        menu.Items.Add(CreateItem("Keyboard Shortcuts...", "F1", () => _vm.ShowShortcutsCommand.Execute(null)));
         menu.Items.Add(CreateItem("Settings...", "Ctrl+,", () => _vm.OpenSettingsCommand.Execute(null)));
         menu.Items.Add(CreateItem("Set Lumen2 as Default Media App", null, RegisterFileAssociations));
 
@@ -115,6 +122,14 @@ public sealed class ContextMenuHandler
         menu.Items.Add(CreateItem("Sort by Duration", null, () => _vm.Playlist.SortMode = Core.Models.SortMode.DurationDesc));
         menu.Items.Add(CreateItem("Sort by Resolution", null, () => _vm.Playlist.SortMode = Core.Models.SortMode.ResolutionDesc));
         menu.Items.Add(CreateItem("Toggle Group by Folder", null, () => _vm.Playlist.GroupByFolder = !_vm.Playlist.GroupByFolder));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(CreateItem("Save Playlist (.m3u8)...", "Ctrl+S", () => _vm.SavePlaylistCommand.Execute(null)));
+
+        var openFavMenu = BuildOpenFavoriteFolderSubmenu();
+        if (openFavMenu is not null)
+        {
+            menu.Items.Add(openFavMenu);
+        }
 
         if (_vm.Playlist.CanUndo)
         {
@@ -222,12 +237,362 @@ public sealed class ContextMenuHandler
     [DllImport("shell32.dll")]
     private static extern void ILFree(IntPtr pidl);
 
+    private MenuItem BuildLiveTranslationSubmenu(AppConfig cfg)
+    {
+        var liveMenu = new MenuItem { Header = "Live Translation Options" };
+
+        var modeLabel = cfg.TranslationInputMode == TranslationInputMode.BurnedSubtitleOcr ? "OCR" : "Audio";
+        var modeMenu = new MenuItem { Header = $"Recognition Source ({modeLabel})" };
+        modeMenu.Items.Add(CreateCheckableItem(
+            "Speech Audio (Whisper)",
+            null,
+            cfg.TranslationInputMode == TranslationInputMode.SpeechWhisper,
+            () =>
+            {
+                _vm.ConfigService.Update(c => c.TranslationInputMode = TranslationInputMode.SpeechWhisper);
+                _vm.ShowOsd("Recognition Source: Speech Audio (Whisper)");
+            }));
+        modeMenu.Items.Add(CreateCheckableItem(
+            "Burned-In Subtitles (OCR)",
+            null,
+            cfg.TranslationInputMode == TranslationInputMode.BurnedSubtitleOcr,
+            () =>
+            {
+                _vm.ConfigService.Update(c => c.TranslationInputMode = TranslationInputMode.BurnedSubtitleOcr);
+                _vm.ShowOsd("Recognition Source: Burned-In Subtitles (OCR)");
+            }));
+        liveMenu.Items.Add(modeMenu);
+
+        var sourceMenu = new MenuItem { Header = $"Input Language ({TranslationLanguages.GetShortBadge(cfg.TranslationSourceLanguage)})" };
+        foreach (var opt in TranslationLanguages.SourceCatalog)
+        {
+            var isSelected = string.Equals(cfg.TranslationSourceLanguage, opt.Code, StringComparison.OrdinalIgnoreCase);
+            sourceMenu.Items.Add(CreateCheckableItem(opt.DisplayName, null, isSelected, () =>
+            {
+                _vm.ConfigService.Update(c => c.TranslationSourceLanguage = opt.Code);
+                _vm.ShowOsd($"Input Language: {opt.DisplayName}");
+            }));
+        }
+
+        liveMenu.Items.Add(sourceMenu);
+
+        var targetMenu = new MenuItem { Header = $"Output Language ({TranslationLanguages.GetShortBadge(cfg.TranslationTargetLanguage)})" };
+        foreach (var opt in TranslationLanguages.TargetCatalog)
+        {
+            var isSelected = string.Equals(cfg.TranslationTargetLanguage, opt.Code, StringComparison.OrdinalIgnoreCase);
+            targetMenu.Items.Add(CreateCheckableItem(opt.DisplayName, null, isSelected, () =>
+            {
+                _vm.ConfigService.Update(c => c.TranslationTargetLanguage = opt.Code);
+                _vm.ShowOsd($"Output Language: {opt.DisplayName}");
+            }));
+        }
+
+        liveMenu.Items.Add(targetMenu);
+        liveMenu.Items.Add(new Separator());
+
+        liveMenu.Items.Add(CreateCheckableItem(
+            "Show Live Transcript Drawer",
+            "Ctrl+L",
+            _vm.IsTranscriptDrawerOpen,
+            () => _vm.ToggleTranscriptDrawerCommand.Execute(null)));
+        liveMenu.Items.Add(new Separator());
+        liveMenu.Items.Add(CreateCheckableItem(
+            "Place Subtitles at Top",
+            "Shift+T",
+            cfg.SubPositionTop,
+            () =>
+            {
+                bool next = !_vm.ConfigService.GetSnapshot().SubPositionTop;
+                _vm.ConfigService.Update(c => c.SubPositionTop = next);
+                _vm.ShowOsd(next ? "Live Subtitles: Top" : "Live Subtitles: Bottom");
+            }));
+        liveMenu.Items.Add(CreateCheckableItem(
+            "High-Contrast Outline Backing",
+            null,
+            cfg.SubBackgroundBox,
+            () =>
+            {
+                bool next = !_vm.ConfigService.GetSnapshot().SubBackgroundBox;
+                _vm.ConfigService.Update(c => c.SubBackgroundBox = next);
+                _vm.ShowOsd(next ? "Subtitle Backing: High Contrast" : "Subtitle Backing: Standard");
+            }));
+        liveMenu.Items.Add(CreateCheckableItem(
+            "Isolate Speech Frequencies (80 Hz - 7.6 kHz)",
+            null,
+            cfg.TranslationSpeechFilter,
+            () =>
+            {
+                bool next = !_vm.ConfigService.GetSnapshot().TranslationSpeechFilter;
+                _vm.ConfigService.Update(c => c.TranslationSpeechFilter = next);
+                _vm.ShowOsd(next ? "Speech Filter: On" : "Speech Filter: Off");
+            }));
+        liveMenu.Items.Add(CreateCheckableItem(
+            "Enhanced Voice Clarity Filter (Denoiser)",
+            null,
+            cfg.TranslationEnhancedAudio,
+            () =>
+            {
+                bool next = !_vm.ConfigService.GetSnapshot().TranslationEnhancedAudio;
+                _vm.ConfigService.Update(c => c.TranslationEnhancedAudio = next);
+                _vm.ShowOsd(next ? "Enhanced Voice Clarity: On" : "Enhanced Voice Clarity: Off");
+            }));
+        liveMenu.Items.Add(CreateCheckableItem(
+            "Keep Active Across Playlist Videos",
+            null,
+            cfg.TranslationKeepEnabledAcrossVideos,
+            () =>
+            {
+                bool next = !_vm.ConfigService.GetSnapshot().TranslationKeepEnabledAcrossVideos;
+                _vm.ConfigService.Update(c => c.TranslationKeepEnabledAcrossVideos = next);
+                _vm.ShowOsd(next ? "Keep Live Translation Across Videos: On" : "Keep Live Translation Across Videos: Off");
+            }));
+
+        liveMenu.Items.Add(new Separator());
+
+        var positionMenu = new MenuItem { Header = "Vertical Margin" };
+        positionMenu.Items.Add(CreateItem("Move Higher (+20 px)", "Alt+Up", () => _vm.AdjustSubtitleVerticalMargin(20)));
+        positionMenu.Items.Add(CreateItem("Move Lower (-20 px)", "Alt+Down", () => _vm.AdjustSubtitleVerticalMargin(-20)));
+        positionMenu.Items.Add(CreateItem("Reset Default Edge (0 px)", null, () =>
+        {
+            _vm.ConfigService.Update(c => c.SubMarginVertical = 0);
+            _vm.ShowOsd("Subtitle Vertical Offset: 0 px");
+        }));
+        liveMenu.Items.Add(positionMenu);
+
+        var syncMenu = new MenuItem { Header = "Live Timing Sync" };
+        syncMenu.Items.Add(CreateItem("Earlier (-0.2s)", "Alt+Left", () => _vm.AdjustLiveTranslationTimingOffset(-200)));
+        syncMenu.Items.Add(CreateItem("Later (+0.2s)", "Alt+Right", () => _vm.AdjustLiveTranslationTimingOffset(200)));
+        syncMenu.Items.Add(CreateItem("Reset Sync (0.0s)", null, () =>
+        {
+            _vm.ConfigService.Update(c => c.TranslationTimingOffsetMs = 0);
+            _vm.ShowOsd("Live Subtitle Sync: 0.0s");
+        }));
+        liveMenu.Items.Add(syncMenu);
+
+        var sizeMenu = new MenuItem { Header = "Subtitle Size" };
+        sizeMenu.Items.Add(CreateItem("Smaller (-4 px)", null, () => AdjustLiveFontSize(-4)));
+        sizeMenu.Items.Add(CreateItem("Larger (+4 px)", null, () => AdjustLiveFontSize(4)));
+        sizeMenu.Items.Add(CreateItem("Auto Default", null, () =>
+        {
+            _vm.ConfigService.Update(c => c.SubFontSize = 0);
+            _vm.ShowOsd("Subtitle Size: Auto");
+        }));
+        liveMenu.Items.Add(sizeMenu);
+
+        var modelMenu = new MenuItem { Header = "Whisper Model" };
+        string modelDir = WhisperModelManager.GetDefaultModelsDirectory();
+        foreach (var option in TranslationModelOption.Catalog)
+        {
+            var isInstalled = File.Exists(Path.Combine(modelDir, option.FileName));
+            var isSelected = string.Equals(cfg.TranslationModel, option.FileName, StringComparison.OrdinalIgnoreCase);
+            var label = isInstalled ? option.DisplayName : $"{option.DisplayName} (Not installed...)";
+            modelMenu.Items.Add(CreateCheckableItem(
+                label,
+                null,
+                isSelected,
+                () =>
+                {
+                    if (!isInstalled)
+                    {
+                        _vm.OpenSettingsCommand.Execute(null);
+                        return;
+                    }
+
+                    _vm.ConfigService.Update(c => c.TranslationModel = option.FileName);
+                    _vm.ShowOsd($"Whisper Model: {option.DisplayName}");
+                }));
+        }
+
+        liveMenu.Items.Add(modelMenu);
+        return liveMenu;
+    }
+
+    private MenuItem BuildSubtitleTrackSubmenu()
+    {
+        var subMenu = new MenuItem { Header = "Subtitles" };
+        subMenu.Items.Add(CreateItem("Load External Subtitle...", null, PromptExternalSubtitle));
+        subMenu.Items.Add(CreateItem("Cycle Subtitles", "V", () => _vm.Playback.CycleSubtitlesCommand.Execute(null)));
+
+        var tracks = _vm.Playback.GetSubtitleTracks();
+        if (tracks.Count > 0)
+        {
+            subMenu.Items.Add(new Separator());
+            subMenu.Items.Add(CreateCheckableItem("Disable Embedded Subtitles", null, !tracks.Any(static t => t.IsSelected), () =>
+            {
+                _vm.Playback.SelectSubtitleTrack(0);
+                _vm.ShowOsd("Subtitles: Off");
+            }));
+            foreach (var track in tracks)
+            {
+                subMenu.Items.Add(CreateCheckableItem(track.DisplayLabel, null, track.IsSelected, () =>
+                {
+                    _vm.Playback.SelectSubtitleTrack(track.Id);
+                    _vm.ShowOsd($"Subtitle: {track.DisplayLabel}");
+                }));
+            }
+        }
+
+        subMenu.Items.Add(new Separator());
+        subMenu.Items.Add(CreateItem("Delay +0.1s", null, () =>
+        {
+            _vm.Playback.IncreaseSubDelayCommand.Execute(null);
+            _vm.ShowOsd(string.Create(CultureInfo.InvariantCulture, $"Sub Delay: {_vm.Playback.SubtitleDelay:+0.0;-0.0;0.0}s"));
+        }));
+        subMenu.Items.Add(CreateItem("Delay -0.1s", null, () =>
+        {
+            _vm.Playback.DecreaseSubDelayCommand.Execute(null);
+            _vm.ShowOsd(string.Create(CultureInfo.InvariantCulture, $"Sub Delay: {_vm.Playback.SubtitleDelay:+0.0;-0.0;0.0}s"));
+        }));
+        subMenu.Items.Add(CreateItem("Reset Audio & Sub Delays", null, () =>
+        {
+            _vm.Playback.ResetDelaysCommand.Execute(null);
+            _vm.ShowOsd("Delays: Reset (0.0s)");
+        }));
+        return subMenu;
+    }
+
+    private MenuItem BuildAudioTrackSubmenu()
+    {
+        var audioMenu = new MenuItem { Header = "Audio" };
+        audioMenu.Items.Add(CreateItem("Cycle Audio Track", "A", () => _vm.Playback.CycleAudioCommand.Execute(null)));
+        audioMenu.Items.Add(CreateCheckableItem(
+            "Normalize Quiet Dialogue (dynaudnorm)",
+            null,
+            _vm.Playback.IsDialogueNormalized,
+            () =>
+            {
+                _vm.Playback.ToggleDialogueNormalizeCommand.Execute(null);
+                _vm.ShowOsd(_vm.Playback.IsDialogueNormalized ? "Dialogue Normalize: On" : "Dialogue Normalize: Off");
+            }));
+
+        var tracks = _vm.Playback.GetAudioTracks();
+        if (tracks.Count > 0)
+        {
+            audioMenu.Items.Add(new Separator());
+            foreach (var track in tracks)
+            {
+                audioMenu.Items.Add(CreateCheckableItem(track.DisplayLabel, null, track.IsSelected, () =>
+                {
+                    _vm.Playback.SelectAudioTrack(track.Id);
+                    _vm.ShowOsd($"Audio: {track.DisplayLabel}");
+                }));
+            }
+        }
+
+        audioMenu.Items.Add(new Separator());
+        audioMenu.Items.Add(CreateItem("Audio Delay +0.1s", null, () =>
+        {
+            _vm.Playback.IncreaseAudioDelayCommand.Execute(null);
+            _vm.ShowOsd(string.Create(CultureInfo.InvariantCulture, $"Audio Delay: {_vm.Playback.AudioDelay:+0.0;-0.0;0.0}s"));
+        }));
+        audioMenu.Items.Add(CreateItem("Audio Delay -0.1s", null, () =>
+        {
+            _vm.Playback.DecreaseAudioDelayCommand.Execute(null);
+            _vm.ShowOsd(string.Create(CultureInfo.InvariantCulture, $"Audio Delay: {_vm.Playback.AudioDelay:+0.0;-0.0;0.0}s"));
+        }));
+        return audioMenu;
+    }
+
+    private MenuItem BuildVideoTransformSubmenu()
+    {
+        var videoMenu = new MenuItem { Header = "Video Transform" };
+        videoMenu.Items.Add(CreateItem(
+            string.Create(CultureInfo.InvariantCulture, $"Rotate 90\u00B0 Clockwise ({_vm.Playback.VideoRotateDegrees}\u00B0)"),
+            "Ctrl+R",
+            () =>
+            {
+                _vm.Playback.RotateVideoCommand.Execute(null);
+                _vm.ShowOsd($"Rotation: {_vm.Playback.VideoRotateDegrees}\u00B0");
+            }));
+        videoMenu.Items.Add(CreateCheckableItem(
+            "Crop to Fill (Pan & Scan)",
+            null,
+            _vm.Playback.IsCroppedFill,
+            () =>
+            {
+                _vm.Playback.ToggleCropFillCommand.Execute(null);
+                _vm.ShowOsd(_vm.Playback.IsCroppedFill ? "Video Crop: Fill" : "Video Crop: Fit");
+            }));
+        return videoMenu;
+    }
+
+    private MenuItem? BuildOpenFavoriteFolderSubmenu()
+    {
+        var favorites = _vm.ConfigService.GetSnapshot().FavoriteFolders;
+        if (favorites is null)
+        {
+            return null;
+        }
+
+        var openMenu = new MenuItem { Header = "Open Favorite Folder" };
+        var added = 0;
+        for (var i = 0; i < favorites.Length; i++)
+        {
+            var folder = favorites[i];
+            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+            {
+                continue;
+            }
+
+            var slot = i + 1;
+            var name = Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar));
+            var label = string.Create(CultureInfo.InvariantCulture, $"[{slot}] {(string.IsNullOrWhiteSpace(name) ? folder : name)}");
+            openMenu.Items.Add(CreateItem(label, null, () => _ = _vm.OpenFolderAsync(folder)));
+            added++;
+        }
+
+        return added > 0 ? openMenu : null;
+    }
+
+    private MenuItem BuildPlaybackSpeedSubmenu()
+    {
+        var speedMenu = new MenuItem { Header = "Playback Speed" };
+        double currentSpeed = _vm.Playback.Speed;
+        foreach (double rate in new[] { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0 })
+        {
+            var label = string.Create(CultureInfo.InvariantCulture, $"{rate:0.##}x");
+            speedMenu.Items.Add(CreateCheckableItem(
+                label,
+                Math.Abs(rate - 1.0) < 0.01 ? "Backspace" : null,
+                Math.Abs(currentSpeed - rate) < 0.02,
+                () =>
+                {
+                    _vm.Playback.SetSpeed(rate);
+                    _vm.ShowOsd($"Speed: {label}");
+                }));
+        }
+
+        return speedMenu;
+    }
+
+    private void AdjustLiveFontSize(int delta)
+    {
+        var cfg = _vm.ConfigService.GetSnapshot();
+        int baseSize = cfg.SubFontSize > 0 ? cfg.SubFontSize : 40;
+        int next = Math.Clamp(baseSize + delta, 18, 96);
+        _vm.ConfigService.Update(c => c.SubFontSize = next);
+        _vm.ShowOsd(string.Create(CultureInfo.InvariantCulture, $"Subtitle Size: {next} px"));
+    }
+
     private static MenuItem CreateItem(string header, string? shortcutText, Action onClick)
     {
         var item = new MenuItem
         {
             Header = header,
             InputGestureText = shortcutText ?? string.Empty
+        };
+        item.Click += (_, _) => onClick();
+        return item;
+    }
+
+    private static MenuItem CreateCheckableItem(string header, string? shortcutText, bool isChecked, Action onClick)
+    {
+        var item = new MenuItem
+        {
+            Header = header,
+            InputGestureText = shortcutText ?? string.Empty,
+            IsCheckable = true,
+            IsChecked = isChecked
         };
         item.Click += (_, _) => onClick();
         return item;

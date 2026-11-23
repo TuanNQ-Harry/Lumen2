@@ -112,7 +112,7 @@ public sealed class FolderTreeItem : ViewModelBase
     }
 
     /// <summary>Safely counts supported media files under this directory with permission-safe enumeration.</summary>
-    public async Task ComputeStatsAsync(CancellationToken externalCt = default)
+    public async Task ComputeStatsAsync(CancellationToken externalCt = default, Action<Action>? uiDispatch = null)
     {
         if (string.IsNullOrWhiteSpace(FullPath) || !Directory.Exists(FullPath))
         {
@@ -137,7 +137,7 @@ public sealed class FolderTreeItem : ViewModelBase
                 ? string.Empty
                 : string.Create(CultureInfo.InvariantCulture, $"({count})");
 
-            await UiDispatcher.InvokeAsync(null, () => StatsText = label).ConfigureAwait(false);
+            await UiDispatcher.InvokeAsync(uiDispatch, () => StatsText = label).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

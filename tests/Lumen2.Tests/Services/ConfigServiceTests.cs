@@ -61,6 +61,8 @@ public sealed class ConfigServiceTests : IDisposable
             SubFontSize = 36,
             SubFontName = specialFont,
             SubColor = "#FFFFFF00",
+            SubPositionTop = true,
+            SubBackgroundBox = true,
             WindowLeft = double.NaN,
             WindowTop = 120.5,
             WindowWidth = 1600,
@@ -69,7 +71,9 @@ public sealed class ConfigServiceTests : IDisposable
             PlaylistWidth = 340,
             TranslationModel = TranslationModelOption.FallbackModelFileName,
             TranslationUseVulkan = false,
-            TranslationLookaheadSeconds = 25
+            TranslationLookaheadSeconds = 25,
+            TranslationKeepEnabledAcrossVideos = true,
+            TranslationSpeechFilter = false
         };
         toSave.FavoriteFolders[0] = @"D:\Keep";
         toSave.FavoriteFolders[8] = @"D:\Archive";
@@ -91,6 +95,8 @@ public sealed class ConfigServiceTests : IDisposable
         loaded.SubFontSize.Should().Be(36);
         loaded.SubFontName.Should().Be(specialFont);
         loaded.SubColor.Should().Be("#FFFFFF00");
+        loaded.SubPositionTop.Should().BeTrue();
+        loaded.SubBackgroundBox.Should().BeTrue();
         double.IsNaN(loaded.WindowLeft).Should().BeTrue();
         loaded.WindowTop.Should().Be(120.5);
         loaded.WindowWidth.Should().Be(1600);
@@ -100,6 +106,8 @@ public sealed class ConfigServiceTests : IDisposable
         loaded.TranslationModel.Should().Be(TranslationModelOption.FallbackModelFileName);
         loaded.TranslationUseVulkan.Should().BeFalse();
         loaded.TranslationLookaheadSeconds.Should().Be(25);
+        loaded.TranslationKeepEnabledAcrossVideos.Should().BeTrue();
+        loaded.TranslationSpeechFilter.Should().BeFalse();
         loaded.FavoriteFolders.Should().HaveCount(9);
         loaded.FavoriteFolders[0].Should().Be(@"D:\Keep");
         loaded.FavoriteFolders[1].Should().BeNull();

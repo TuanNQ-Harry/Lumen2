@@ -267,7 +267,7 @@ public sealed class WhisperModelManager
         }
     }
 
-    private static bool IsSafeFileName(string fileName)
+    internal static bool IsSafeFileName(string fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName))
         {

@@ -1,10 +1,11 @@
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using Lumen2.App.ViewModels;
 
 namespace Lumen2.App.Input;
 
-/// <summary>Hooks Win32 WM_APPCOMMAND media keys and routes them cleanly through <see cref="MainViewModel"/>.</summary>
+/// <summary>Hooks Win32 WM_APPCOMMAND media keys and UIPI-allowed WM_DROPFILES drops cleanly.</summary>
 public sealed class WindowInteropHandler : IDisposable
 {
     private const int WmAppCommand = 0x0319;
@@ -16,18 +17,21 @@ public sealed class WindowInteropHandler : IDisposable
     internal const int AppCommandMediaPause = 47;
 
     private readonly MainViewModel _vm;
+    private readonly Action<string[]>? _onFilesDropped;
     private HwndSource? _hwndSource;
     private Window? _attachedWindow;
+    private DateTime _lastNativeDropUtc = DateTime.MinValue;
     private bool _disposed;
 
     /// <summary>Creates a Win32 message handler bound to <paramref name="viewModel"/>.</summary>
-    public WindowInteropHandler(MainViewModel viewModel)
+    public WindowInteropHandler(MainViewModel viewModel, Action<string[]>? onFilesDropped = null)
     {
         ArgumentNullException.ThrowIfNull(viewModel);
         _vm = viewModel;
+        _onFilesDropped = onFilesDropped;
     }
 
-    /// <summary>Attaches the Win32 WndProc hook to <paramref name="window"/> once its HWND exists.</summary>
+    /// <summary>Attaches the Win32 WndProc hook and UIPI drop filters to <paramref name="window"/> once its HWND exists.</summary>
     public void Attach(Window window)
     {
         ArgumentNullException.ThrowIfNull(window);
@@ -38,8 +42,7 @@ public sealed class WindowInteropHandler : IDisposable
 
         if (PresentationSource.FromVisual(window) is HwndSource source)
         {
-            _hwndSource = source;
-            _hwndSource.AddHook(WndProc);
+            InstallHook(source);
             return;
         }
 
@@ -54,6 +57,85 @@ public sealed class WindowInteropHandler : IDisposable
             window.SourceInitialized += OnSourceInitialized;
         }
     }
+
+    /// <summary>Records that a native child-HWND drop just ran so overlapping WPF Drop events deduplicate cleanly.</summary>
+    public void NotifyNativeDropHandled() => _lastNativeDropUtc = DateTime.UtcNow;
+
+    /// <summary>Returns true if a Win32 WM_DROPFILES or child-HWND drop was just handled within the deduplication window.</summary>
+    public bool IsRecentNativeDrop(TimeSpan? window = null)
+    {
+        var limit = window ?? TimeSpan.FromMilliseconds(500);
+        return (DateTime.UtcNow - _lastNativeDropUtc) < limit;
+    }
+
+    /// <summary>Returns the DPI-independent WPF work area of the monitor hosting <paramref name="window"/>.</summary>
+    public static Rect GetMonitorWorkArea(Window window)
+    {
+        ArgumentNullException.ThrowIfNull(window);
+        var fallback = SystemParameters.WorkArea;
+        if (PresentationSource.FromVisual(window) is not HwndSource source || source.Handle == IntPtr.Zero)
+        {
+            return fallback;
+        }
+
+        var hMonitor = MonitorFromWindow(source.Handle, MonitorDefaultToNearest);
+        if (hMonitor == IntPtr.Zero)
+        {
+            return fallback;
+        }
+
+        var info = new MonitorInfoEx { CbSize = Marshal.SizeOf<MonitorInfoEx>() };
+        if (!GetMonitorInfoW(hMonitor, ref info))
+        {
+            return fallback;
+        }
+
+        var work = info.RcWork;
+        var widthPx = Math.Max(0, work.Right - work.Left);
+        var heightPx = Math.Max(0, work.Bottom - work.Top);
+        if (widthPx == 0 || heightPx == 0)
+        {
+            return fallback;
+        }
+
+        if (source.CompositionTarget is { } target)
+        {
+            var topLeft = target.TransformFromDevice.Transform(new Point(work.Left, work.Top));
+            var bottomRight = target.TransformFromDevice.Transform(new Point(work.Right, work.Bottom));
+            return new Rect(topLeft, bottomRight);
+        }
+
+        return new Rect(work.Left, work.Top, widthPx, heightPx);
+    }
+
+    private const uint MonitorDefaultToNearest = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect32
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfoEx
+    {
+        public int CbSize;
+        public Rect32 RcMonitor;
+        public Rect32 RcWork;
+        public uint DwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MonitorInfoEx lpmi);
 
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
@@ -70,9 +152,15 @@ public sealed class WindowInteropHandler : IDisposable
 
         if (!_disposed && PresentationSource.FromVisual(window) is HwndSource source && _hwndSource is null)
         {
-            _hwndSource = source;
-            _hwndSource.AddHook(WndProc);
+            InstallHook(source);
         }
+    }
+
+    private void InstallHook(HwndSource source)
+    {
+        _hwndSource = source;
+        _hwndSource.AddHook(WndProc);
+        Win32DropInterop.EnableCrossProcessDrops(source.Handle);
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -84,6 +172,17 @@ public sealed class WindowInteropHandler : IDisposable
             {
                 handled = true;
                 return (IntPtr)1;
+            }
+        }
+        else if (msg == Win32DropInterop.WmDropFiles && _onFilesDropped is not null)
+        {
+            var files = Win32DropInterop.ExtractHDropFiles(wParam);
+            if (files.Length > 0)
+            {
+                _lastNativeDropUtc = DateTime.UtcNow;
+                _onFilesDropped(files);
+                handled = true;
+                return IntPtr.Zero;
             }
         }
 

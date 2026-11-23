@@ -1,0 +1,1007 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Lumen2.Core.Models;
+
+namespace Lumen2.Translation;
+
+/// <summary>
+/// Free, zero-configuration fast multilingual translator using batched HTTPS requests cleanly cancellable on seek.
+/// </summary>
+public sealed partial class WebNeuralTextTranslator : ITextTranslator
+{
+    private const int MaxBatchSize = 12;
+    private readonly HttpClient _httpClient;
+    private readonly bool _ownsHttpClient;
+    private int _disposed;
+
+    public WebNeuralTextTranslator(HttpClient? httpClient = null)
+    {
+        if (httpClient is not null)
+        {
+            _httpClient = httpClient;
+            _ownsHttpClient = false;
+        }
+        else
+        {
+            _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+            _ownsHttpClient = true;
+        }
+    }
+
+    /// <inheritdoc />
+    public string BackendName => "Web Neural MT";
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<string>> TranslateBatchAsync(
+        IReadOnlyList<string> lines,
+        string sourceLanguage,
+        string targetLanguage,
+        IReadOnlyList<string>? contextLines = null,
+        string? glossaryPrompt = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (lines.Count == 0)
+        {
+            return [];
+        }
+
+        string sl = TranslationLanguages.ToWebTranslateLanguageCode(sourceLanguage);
+        string tl = TranslationLanguages.ToWebTranslateLanguageCode(targetLanguage);
+        if (string.Equals(sl, tl, StringComparison.OrdinalIgnoreCase))
+        {
+            return lines.ToArray();
+        }
+
+        var output = new string[lines.Count];
+        for (int offset = 0; offset < lines.Count; offset += MaxBatchSize)
+        {
+            int count = Math.Min(MaxBatchSize, lines.Count - offset);
+            string[] slice = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                slice[i] = lines[offset + i].Replace('\r', ' ').Replace('\n', ' ').Trim();
+            }
+
+            string[] translated = await TranslateBatchSliceAsync(slice, sl, tl, ct).ConfigureAwait(false);
+            Array.Copy(translated, 0, output, offset, count);
+        }
+
+        return output;
+    }
+
+    private const long GtxCooldownMs = 10 * 60 * 1000L;
+    private long _gtxBlockedUntilTickCount64;
+
+    private async Task<string[]> TranslateBatchSliceAsync(
+        string[] slice,
+        string sourceCode,
+        string targetCode,
+        CancellationToken ct)
+    {
+        if (slice.Length == 1)
+        {
+            return [await TranslateSingleLineAsync(slice[0], sourceCode, targetCode, ct).ConfigureAwait(false)];
+        }
+
+        string joined = string.Join('\n', slice);
+        string raw = await TranslateSingleLineAsync(joined, sourceCode, targetCode, ct).ConfigureAwait(false);
+        string[] parts = raw.Split('\n', StringSplitOptions.None)
+            .Select(static p => p.Trim())
+            .ToArray();
+
+        if (parts.Length == slice.Length && Array.TrueForAll(parts, static p => p.Length > 0))
+        {
+            return parts;
+        }
+
+        // Fallback cleanly to individual per-line calls if the neural model merged/split newlines.
+        var individual = new string[slice.Length];
+        for (int i = 0; i < slice.Length; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            individual[i] = await TranslateSingleLineAsync(slice[i], sourceCode, targetCode, ct).ConfigureAwait(false);
+        }
+
+        return individual;
+    }
+
+    private bool IsGtxCircuitOpen()
+    {
+        long until = Volatile.Read(ref _gtxBlockedUntilTickCount64);
+        return until > 0 && Environment.TickCount64 < until;
+    }
+
+    private static void AddBrowserHeaders(HttpRequestMessage request)
+    {
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.TryAddWithoutValidation(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+    }
+
+    private async Task<string> TranslateSingleLineAsync(
+        string text,
+        string sourceCode,
+        string targetCode,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        if (!IsGtxCircuitOpen())
+        {
+            string gtxUrl =
+                $"https://translate.googleapis.com/translate_a/single?client=gtx&sl={Uri.EscapeDataString(sourceCode)}&tl={Uri.EscapeDataString(targetCode)}&dt=t";
+
+            using var content = new FormUrlEncodedContent([new KeyValuePair<string, string>("q", text)]);
+            using var request = new HttpRequestMessage(HttpMethod.Post, gtxUrl) { Content = content };
+            AddBrowserHeaders(request);
+
+            try
+            {
+                using HttpResponseMessage response = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode)
+                {
+                    string json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    return ParseGoogleGtxResponse(json);
+                }
+
+                // Avoid repeated blocked requests to translate.googleapis.com after 429/403/503.
+                if ((int)response.StatusCode is 429 or 403 or 503)
+                {
+                    Volatile.Write(
+                        ref _gtxBlockedUntilTickCount64,
+                        Math.Max(1L, Environment.TickCount64 + GtxCooldownMs));
+                }
+            }
+            catch (HttpRequestException)
+            {
+                // Transient transport error on primary GTX endpoint; fail over cleanly below.
+            }
+        }
+
+        return await TranslateViaClients5Async(text, sourceCode, targetCode, ct).ConfigureAwait(false);
+    }
+
+    private async Task<string> TranslateViaClients5Async(
+        string text,
+        string sourceCode,
+        string targetCode,
+        CancellationToken ct)
+    {
+        const string clients5Url = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex";
+
+        using var content = new FormUrlEncodedContent(
+        [
+            new KeyValuePair<string, string>("sl", sourceCode),
+            new KeyValuePair<string, string>("tl", targetCode),
+            new KeyValuePair<string, string>("q", text),
+        ]);
+        using var request = new HttpRequestMessage(HttpMethod.Post, clients5Url) { Content = content };
+        AddBrowserHeaders(request);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        string json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        return ParseClients5Response(json);
+    }
+
+    internal static string ParseClients5Response(string json)
+    {
+        using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array)
+        {
+            return string.Empty;
+        }
+
+        var sb = new System.Text.StringBuilder();
+        foreach (System.Text.Json.JsonElement item in doc.RootElement.EnumerateArray())
+        {
+            if (item.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                sb.Append(item.GetString());
+            }
+            else if (item.ValueKind == System.Text.Json.JsonValueKind.Array
+                && item.GetArrayLength() > 0
+                && item[0].ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                sb.Append(item[0].GetString());
+            }
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    internal static string ParseGoogleGtxResponse(string json)
+    {
+        using JsonDocument doc = JsonDocument.Parse(json);
+        if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
+        {
+            return string.Empty;
+        }
+
+        JsonElement sentences = doc.RootElement[0];
+        if (sentences.ValueKind != JsonValueKind.Array)
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder();
+        foreach (JsonElement item in sentences.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Array && item.GetArrayLength() > 0 &&
+                item[0].ValueKind == JsonValueKind.String)
+            {
+                sb.Append(item[0].GetString());
+            }
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    /// <inheritdoc />
+    public ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0 && _ownsHttpClient)
+        {
+            _httpClient.Dispose();
+        }
+
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>
+/// Context-aware subtitle dialogue translator supporting OpenAI-compatible HTTP endpoints
+/// (OpenAI, DeepSeek, Groq, Ollama, LM Studio) as well as native Gemini REST endpoints.
+/// </summary>
+public sealed partial class LlmDialogueTextTranslator : ITextTranslator
+{
+    private const long DefaultRateLimitCooldownMs = 65_000L;
+    private const long AuthErrorCooldownMs = 5 * 60_000L;
+    private const long MaxHeaderCooldownMs = 10 * 60_000L;
+
+    private readonly string _endpointUrl;
+    private readonly string _modelName;
+    private readonly string[] _apiKeys;
+    private readonly long[] _keyCooldownUntilTickCount64;
+    private readonly object _keyRotationLock = new();
+    private readonly HttpClient _httpClient;
+    private readonly bool _ownsHttpClient;
+    private int _activeKeyIndex;
+    private int _disposed;
+
+    [GeneratedRegex(@"^\[(?<idx>\d+)\]\s*(?<text>.+)$", RegexOptions.Compiled)]
+    private static partial Regex NumberedLineRegex();
+
+    [GeneratedRegex(@"/models/(?<model>[^/:]+):generateContent", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+    private static partial Regex GeminiModelPathRegex();
+
+    public LlmDialogueTextTranslator(
+        string endpointUrl,
+        string modelName,
+        string? apiKey = null,
+        HttpClient? httpClient = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(endpointUrl);
+        _apiKeys = ParseApiKeys(ResolveRawApiKey(apiKey)).ToArray();
+        _keyCooldownUntilTickCount64 = new long[_apiKeys.Length];
+        _endpointUrl = NormalizeEndpointUrl(endpointUrl, modelName);
+        _modelName = string.IsNullOrWhiteSpace(modelName)
+            ? TryExtractModelFromGenerateContentUrl(_endpointUrl) ?? "qwen2.5:3b"
+            : modelName.Trim();
+        if (httpClient is not null)
+        {
+            _httpClient = httpClient;
+            _ownsHttpClient = false;
+        }
+        else
+        {
+            _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            _ownsHttpClient = true;
+        }
+    }
+
+    /// <inheritdoc />
+    public string BackendName => $"LLM ({_modelName})";
+
+    /// <summary>Gets the normalized request URL used for diagnostics/testing (without credentials).</summary>
+    public string EndpointUrl => _endpointUrl;
+
+    /// <summary>Gets the number of unique API keys configured for automatic rate-limit rotation.</summary>
+    public int KeyCount => _apiKeys.Length;
+
+    /// <summary>Gets the zero-based index of the currently active API key in the pool.</summary>
+    public int ActiveKeyIndex
+    {
+        get
+        {
+            lock (_keyRotationLock)
+            {
+                return _activeKeyIndex;
+            }
+        }
+    }
+
+    /// <summary>Splits comma-, semicolon-, or newline-separated API keys cleanly while preserving order.</summary>
+    public static IReadOnlyList<string> ParseApiKeys(string? rawKeys)
+    {
+        if (string.IsNullOrWhiteSpace(rawKeys))
+        {
+            return [];
+        }
+
+        string[] tokens = rawKeys.Split(['\r', '\n', ',', ';'], StringSplitOptions.RemoveEmptyEntries);
+        var unique = new List<string>(tokens.Length);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string token in tokens)
+        {
+            string cleaned = token.Trim().Trim('"', '\'');
+            if (cleaned.Length > 0 && seen.Add(cleaned))
+            {
+                unique.Add(cleaned);
+            }
+        }
+
+        return unique;
+    }
+
+    /// <summary>Normalizes base localhost URLs (e.g. Ollama <c>:11434</c>, LM Studio <c>:1234</c>) to chat-completions routes.</summary>
+    public static string NormalizeEndpointUrl(string rawUrl) =>
+        NormalizeEndpointUrl(rawUrl, modelName: null);
+
+    /// <summary>Normalizes LLM endpoints including base Google AI Studio and Vertex AI hosts.</summary>
+    public static string NormalizeEndpointUrl(string rawUrl, string? modelName)
+    {
+        string trimmed = rawUrl.Trim().TrimEnd('/');
+        if (trimmed.Length == 0)
+        {
+            return trimmed;
+        }
+
+        if (!trimmed.Contains("://", StringComparison.Ordinal))
+        {
+            string scheme = trimmed.StartsWith("localhost", StringComparison.OrdinalIgnoreCase) ||
+                            trimmed.StartsWith("127.0.0.1", StringComparison.Ordinal)
+                ? "http://"
+                : "https://";
+            trimmed = scheme + trimmed;
+        }
+
+        bool isGenerativeLanguageHost = trimmed.Contains("generativelanguage.googleapis.com", StringComparison.OrdinalIgnoreCase);
+        bool isAiPlatformHost = trimmed.Contains("aiplatform.googleapis.com", StringComparison.OrdinalIgnoreCase);
+
+        if (isGenerativeLanguageHost || isAiPlatformHost)
+        {
+            string? urlModel = TryExtractModelFromGenerateContentUrl(trimmed);
+            string resolvedModel = !string.IsNullOrWhiteSpace(modelName)
+                ? modelName.Trim()
+                : !string.IsNullOrWhiteSpace(urlModel)
+                    ? urlModel
+                    : "gemini-2.5-flash";
+
+            if (trimmed.Contains(":generateContent", StringComparison.OrdinalIgnoreCase))
+            {
+                return !string.IsNullOrWhiteSpace(modelName)
+                    ? GeminiModelPathRegex().Replace(trimmed, $"/models/{resolvedModel}:generateContent")
+                    : trimmed;
+            }
+
+            if (trimmed.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+            {
+                return trimmed;
+            }
+
+            return isAiPlatformHost
+                ? $"https://aiplatform.googleapis.com/v1/publishers/google/models/{resolvedModel}:generateContent"
+                : $"https://generativelanguage.googleapis.com/v1beta/models/{resolvedModel}:generateContent";
+        }
+
+        if (trimmed.Contains(":generateContent", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+        {
+            return trimmed;
+        }
+
+        if (trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{trimmed}/chat/completions";
+        }
+
+        return $"{trimmed}/v1/chat/completions";
+    }
+
+    private static string? TryExtractModelFromGenerateContentUrl(string url)
+    {
+        Match m = GeminiModelPathRegex().Match(url);
+        return m.Success ? m.Groups["model"].Value : null;
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<string>> TranslateBatchAsync(
+        IReadOnlyList<string> lines,
+        string sourceLanguage,
+        string targetLanguage,
+        IReadOnlyList<string>? contextLines = null,
+        string? glossaryPrompt = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (lines.Count == 0)
+        {
+            return [];
+        }
+
+        string systemPrompt = BuildSystemPrompt(sourceLanguage, targetLanguage, glossaryPrompt);
+        string userPrompt = BuildUserPrompt(lines, contextLines);
+        string rawResponse = await ExecuteWithKeyRotationAsync(systemPrompt, userPrompt, ct).ConfigureAwait(false);
+
+        if (TryParseNumberedLines(rawResponse, lines.Count, out string[] parsed))
+        {
+            return parsed;
+        }
+
+        throw new InvalidOperationException($"LLM response did not return {lines.Count} aligned subtitle lines.");
+    }
+
+    private async Task<string> ExecuteWithKeyRotationAsync(string systemPrompt, string userPrompt, CancellationToken ct)
+    {
+        bool isGemini = IsGeminiNativeEndpoint(_endpointUrl);
+        if (_apiKeys.Length == 0)
+        {
+            return isGemini
+                ? await SendGeminiGenerateContentAsync(systemPrompt, userPrompt, string.Empty, ct).ConfigureAwait(false)
+                : await SendOpenAiChatCompletionsAsync(systemPrompt, userPrompt, string.Empty, ct).ConfigureAwait(false);
+        }
+
+        List<int> candidates = GetCandidateKeyIndices();
+        LlmHttpException? lastRotatableError = null;
+
+        foreach (int idx in candidates)
+        {
+            string key = _apiKeys[idx];
+            try
+            {
+                string responseText = isGemini
+                    ? await SendGeminiGenerateContentAsync(systemPrompt, userPrompt, key, ct).ConfigureAwait(false)
+                    : await SendOpenAiChatCompletionsAsync(systemPrompt, userPrompt, key, ct).ConfigureAwait(false);
+
+                lock (_keyRotationLock)
+                {
+                    _activeKeyIndex = idx;
+                    _keyCooldownUntilTickCount64[idx] = 0;
+                }
+
+                return responseText;
+            }
+            catch (LlmHttpException ex) when (IsRotatableKeyError(ex.StatusCode))
+            {
+                lastRotatableError = ex;
+                lock (_keyRotationLock)
+                {
+                    _keyCooldownUntilTickCount64[idx] = Math.Max(1L, Environment.TickCount64 + ex.SuggestedCooldownMs);
+                    if (_apiKeys.Length > 1)
+                    {
+                        _activeKeyIndex = (idx + 1) % _apiKeys.Length;
+                    }
+                }
+            }
+        }
+
+        throw lastRotatableError!;
+    }
+
+    private List<int> GetCandidateKeyIndices()
+    {
+        long now = Environment.TickCount64;
+        var ready = new List<int>(_apiKeys.Length);
+        int earliestIdx = 0;
+        long earliestUntil = long.MaxValue;
+
+        lock (_keyRotationLock)
+        {
+            for (int offset = 0; offset < _apiKeys.Length; offset++)
+            {
+                int idx = (_activeKeyIndex + offset) % _apiKeys.Length;
+                long until = _keyCooldownUntilTickCount64[idx];
+                if (until <= 0 || now >= until)
+                {
+                    ready.Add(idx);
+                }
+                else if (until < earliestUntil)
+                {
+                    earliestUntil = until;
+                    earliestIdx = idx;
+                }
+            }
+        }
+
+        if (ready.Count == 0)
+        {
+            ready.Add(earliestIdx);
+        }
+
+        return ready;
+    }
+
+    private static bool IsRotatableKeyError(System.Net.HttpStatusCode? statusCode) =>
+        statusCode is System.Net.HttpStatusCode.TooManyRequests
+            or System.Net.HttpStatusCode.Unauthorized
+            or System.Net.HttpStatusCode.Forbidden
+            or System.Net.HttpStatusCode.PaymentRequired;
+
+    private async Task<string> SendOpenAiChatCompletionsAsync(
+        string systemPrompt,
+        string userPrompt,
+        string apiKey,
+        CancellationToken ct)
+    {
+        var payload = new
+        {
+            model = _modelName,
+            temperature = 0.1,
+            messages = new object[]
+            {
+                new { role = "system", content = systemPrompt },
+                new { role = "user", content = userPrompt }
+            }
+        };
+
+        string json = JsonSerializer.Serialize(payload);
+        using var request = new HttpRequestMessage(HttpMethod.Post, _endpointUrl)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+
+        if (!string.IsNullOrEmpty(apiKey))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
+        await EnsureSuccessOrThrowDetailedAsync(response, ct).ConfigureAwait(false);
+
+        string responseBody = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = JsonDocument.Parse(responseBody);
+        return doc.RootElement
+            .GetProperty("choices")[0]
+            .GetProperty("message")
+            .GetProperty("content")
+            .GetString() ?? string.Empty;
+    }
+
+    private async Task<string> SendGeminiGenerateContentAsync(
+        string systemPrompt,
+        string userPrompt,
+        string apiKey,
+        CancellationToken ct)
+    {
+        var payload = new
+        {
+            systemInstruction = new { parts = new[] { new { text = systemPrompt } } },
+            contents = new[] { new { role = "user", parts = new[] { new { text = userPrompt } } } },
+            generationConfig = new { temperature = 0.1 }
+        };
+
+        string json = JsonSerializer.Serialize(payload);
+        using var request = new HttpRequestMessage(HttpMethod.Post, _endpointUrl)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+
+        if (!string.IsNullOrEmpty(apiKey))
+        {
+            request.Headers.Add("x-goog-api-key", apiKey);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, ct).ConfigureAwait(false);
+        await EnsureSuccessOrThrowDetailedAsync(response, ct).ConfigureAwait(false);
+
+        string responseBody = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = JsonDocument.Parse(responseBody);
+        JsonElement parts = doc.RootElement
+            .GetProperty("candidates")[0]
+            .GetProperty("content")
+            .GetProperty("parts");
+
+        var sb = new StringBuilder();
+        foreach (JsonElement part in parts.EnumerateArray())
+        {
+            if (part.TryGetProperty("thought", out JsonElement thoughtEl) &&
+                thoughtEl.ValueKind == JsonValueKind.True)
+            {
+                continue;
+            }
+
+            if (part.TryGetProperty("text", out JsonElement textEl) &&
+                textEl.ValueKind == JsonValueKind.String)
+            {
+                sb.Append(textEl.GetString());
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static async Task EnsureSuccessOrThrowDetailedAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        if (response.IsSuccessStatusCode)
+        {
+            return;
+        }
+
+        string detail = string.Empty;
+        try
+        {
+            string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(body))
+            {
+                using JsonDocument doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("error", out JsonElement err) &&
+                    err.ValueKind == JsonValueKind.Object &&
+                    err.TryGetProperty("message", out JsonElement msgEl) &&
+                    msgEl.ValueKind == JsonValueKind.String)
+                {
+                    detail = msgEl.GetString() ?? string.Empty;
+                }
+                else
+                {
+                    detail = body.Length > 220 ? body[..220] : body;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Fall through to HTTP reason status below when error response isn't JSON.
+        }
+
+        long cooldownMs = ResolveCooldownMs(response);
+        string message = string.IsNullOrWhiteSpace(detail)
+            ? $"HTTP {(int)response.StatusCode} ({response.ReasonPhrase})"
+            : $"HTTP {(int)response.StatusCode}: {detail}";
+        throw new LlmHttpException(message, response.StatusCode, cooldownMs);
+    }
+
+    private static long ResolveCooldownMs(HttpResponseMessage response)
+    {
+        if (response.Headers.RetryAfter is { } retryAfter)
+        {
+            if (retryAfter.Delta is { } delta)
+            {
+                return Math.Clamp((long)delta.TotalMilliseconds, 5_000L, MaxHeaderCooldownMs);
+            }
+
+            if (retryAfter.Date is { } retryDate)
+            {
+                double diffMs = (retryDate - DateTimeOffset.UtcNow).TotalMilliseconds;
+                return Math.Clamp((long)diffMs, 5_000L, MaxHeaderCooldownMs);
+            }
+        }
+
+        return response.StatusCode == System.Net.HttpStatusCode.TooManyRequests
+            ? DefaultRateLimitCooldownMs
+            : AuthErrorCooldownMs;
+    }
+
+    private sealed class LlmHttpException(
+        string message,
+        System.Net.HttpStatusCode statusCode,
+        long suggestedCooldownMs)
+        : HttpRequestException(message, null, statusCode)
+    {
+        public long SuggestedCooldownMs { get; } = suggestedCooldownMs;
+    }
+
+    private static string BuildSystemPrompt(string sourceLanguage, string targetLanguage, string? glossaryPrompt)
+    {
+        string sourceName = TranslationLanguages.GetPromptLanguageName(sourceLanguage);
+        string targetName = TranslationLanguages.GetPromptLanguageName(targetLanguage);
+        string normTarget = TranslationLanguages.NormalizeTargetLanguage(targetLanguage);
+
+        var sb = new StringBuilder();
+        sb.Append(CultureInfo.InvariantCulture,
+            $"You are an expert drama and video subtitle translator translating dialogue from {sourceName} into natural, idiomatic {targetName}. ");
+        sb.Append("Inputs come from speech recognition (ASR) or burned-in subtitle OCR, so Chinese spoken 'ta' may be mis-transcribed as 他 instead of 她, or subjects and objects (I/you/he/she/they) may be omitted. ");
+        sb.Append("Use the prior dialogue context and character names or hints to resolve who is speaking to whom, accurately distinguish 'he/him/his' vs 'she/her/hers' (never default blindly to 'he/his' or literal 'yourself' when context clearly refers to a woman/third party), and keep gender and perspective strictly consistent across lines. ");
+        if (string.Equals(normTarget, "vi", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.Append(
+                "For Vietnamese: AVOID stiff textbook 'tôi / bạn' in casual, romantic, family, or peer dialogue. " +
+                "Infer relationship, age, and gender from scene context and stay strictly consistent across lines: use natural 'anh / em' for couples, flirtation, affectionate teasing, or older-male/younger-female (or 'chị / em' if female is older), casual 'tao / mày' or 'mình / cậu' for close peers, 'con / bố / mẹ' in family talk, and 'tôi / anh / chị / cô / sếp / ngài' (not 'bạn') with strangers or superiors. ");
+        }
+
+        if (!string.IsNullOrWhiteSpace(glossaryPrompt))
+        {
+            sb.Append("Keep these character names, genders, pronouns, and terms consistent: ").Append(glossaryPrompt.Trim()).Append(". ");
+        }
+
+        sb.Append("Output ONLY the translated lines in exact format [0] <translation>, [1] <translation>, one per input index, without commentary or markdown.");
+        return sb.ToString();
+    }
+
+    private static string BuildUserPrompt(IReadOnlyList<string> lines, IReadOnlyList<string>? contextLines)
+    {
+        var sb = new StringBuilder();
+        if (contextLines is { Count: > 0 })
+        {
+            sb.AppendLine("Recent prior dialogue context (for pronoun/tone continuity only, DO NOT output these):");
+            foreach (string ctx in contextLines)
+            {
+                if (!string.IsNullOrWhiteSpace(ctx))
+                {
+                    sb.Append("- ").AppendLine(ctx.Trim());
+                }
+            }
+
+            sb.AppendLine();
+        }
+
+        sb.AppendLine("Translate each numbered line below 1-for-1:");
+        for (int i = 0; i < lines.Count; i++)
+        {
+            sb.Append('[').Append(i).Append("] ").AppendLine(lines[i]);
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    internal static bool TryParseNumberedLines(string rawResponse, int expectedCount, out string[] parsed)
+    {
+        parsed = new string[expectedCount];
+        if (string.IsNullOrWhiteSpace(rawResponse))
+        {
+            return false;
+        }
+
+        var map = new Dictionary<int, string>(expectedCount);
+        foreach (string rawLine in rawResponse.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            string line = rawLine.Trim();
+            Match m = NumberedLineRegex().Match(line);
+            if (m.Success &&
+                int.TryParse(m.Groups["idx"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx) &&
+                idx >= 0 && idx < expectedCount)
+            {
+                map[idx] = m.Groups["text"].Value.Trim();
+            }
+        }
+
+        if (map.Count == expectedCount)
+        {
+            for (int i = 0; i < expectedCount; i++)
+            {
+                parsed[i] = map[i];
+            }
+
+            return true;
+        }
+
+        string[] plain = rawResponse
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(static l => NumberedLineRegex().Replace(l.Trim(), "${text}").Trim())
+            .Where(static l => l.Length > 0 && !l.StartsWith("```", StringComparison.Ordinal))
+            .ToArray();
+
+        if (plain.Length == expectedCount)
+        {
+            parsed = plain;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsGeminiNativeEndpoint(string url) =>
+        url.Contains(":generateContent", StringComparison.OrdinalIgnoreCase);
+
+    private static string ResolveRawApiKey(string? explicitKey)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitKey))
+        {
+            return explicitKey.Trim();
+        }
+
+        return Environment.GetEnvironmentVariable("LUMEN2_TRANSLATE_API_KEY")?.Trim() ?? string.Empty;
+    }
+
+    /// <inheritdoc />
+    public ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0 && _ownsHttpClient)
+        {
+            _httpClient.Dispose();
+        }
+
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>
+/// Caching, fault-tolerant Stage-2 translator coordinating primary LLM/WebNeural backends with zero-overhead line cache.
+/// </summary>
+public sealed class SmartResilientTextTranslator : ITextTranslator
+{
+    private const int MaxCacheEntries = 8_000;
+    private readonly ITextTranslator? _primaryLlm;
+    private readonly ITextTranslator? _webFallback;
+    private readonly SecondaryTranslationBackend _mode;
+    private readonly ConcurrentDictionary<(string SourceLang, string TargetLang, string Text), (string Translated, bool FromMultiLineBatch)> _cache = new();
+    private string? _lastError;
+    private int _disposed;
+
+    public SmartResilientTextTranslator(
+        SecondaryTranslationBackend mode = SecondaryTranslationBackend.Auto,
+        ITextTranslator? primaryLlm = null,
+        ITextTranslator? webFallback = null)
+    {
+        _mode = mode;
+        _primaryLlm = primaryLlm;
+        _webFallback = webFallback;
+    }
+
+    /// <inheritdoc />
+    public string BackendName => (_mode, _primaryLlm) switch
+    {
+        (SecondaryTranslationBackend.LlmEndpoint, { } llm) => llm.BackendName,
+        (SecondaryTranslationBackend.Auto, { } llm) => $"{llm.BackendName} + Web",
+        _ => _webFallback?.BackendName ?? "None"
+    };
+
+    /// <summary>Last non-cancellation error message observed when Stage-2 backend failed, or null.</summary>
+    public string? LastError => Volatile.Read(ref _lastError);
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<string>> TranslateBatchAsync(
+        IReadOnlyList<string> lines,
+        string sourceLanguage,
+        string targetLanguage,
+        IReadOnlyList<string>? contextLines = null,
+        string? glossaryPrompt = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (lines.Count == 0)
+        {
+            return [];
+        }
+
+        string normSrc = TranslationLanguages.NormalizeSourceLanguage(sourceLanguage);
+        string normTgt = TranslationLanguages.NormalizeTargetLanguage(targetLanguage);
+        bool isBatchLlmPass = lines.Count > 1 &&
+                              _mode is SecondaryTranslationBackend.Auto or SecondaryTranslationBackend.LlmEndpoint &&
+                              _primaryLlm is not null;
+
+        string[] result = new string[lines.Count];
+        var uncachedIndices = new List<int>(lines.Count);
+        var uncachedLines = new List<string>(lines.Count);
+
+        for (int i = 0; i < lines.Count; i++)
+        {
+            string line = lines[i]?.Trim() ?? string.Empty;
+            if (line.Length == 0)
+            {
+                result[i] = string.Empty;
+                continue;
+            }
+
+            if (_cache.TryGetValue((normSrc, normTgt, line), out var cached) &&
+                (!isBatchLlmPass || cached.FromMultiLineBatch))
+            {
+                result[i] = cached.Translated;
+            }
+            else
+            {
+                uncachedIndices.Add(i);
+                uncachedLines.Add(line);
+            }
+        }
+
+        if (uncachedLines.Count == 0)
+        {
+            return result;
+        }
+
+        IReadOnlyList<string> translated = await ExecuteWithFallbackAsync(
+            uncachedLines, normSrc, normTgt, contextLines, glossaryPrompt, ct).ConfigureAwait(false);
+
+        if (_cache.Count > MaxCacheEntries)
+        {
+            _cache.Clear();
+        }
+
+        bool fromMultiLineBatch = lines.Count > 1;
+        for (int j = 0; j < uncachedIndices.Count && j < translated.Count; j++)
+        {
+            int idx = uncachedIndices[j];
+            string cleanOut = string.IsNullOrWhiteSpace(translated[j]) ? uncachedLines[j] : translated[j].Trim();
+            result[idx] = cleanOut;
+            _cache[(normSrc, normTgt, uncachedLines[j])] = (cleanOut, fromMultiLineBatch);
+        }
+
+        Volatile.Write(ref _lastError, null);
+        return result;
+    }
+
+    private async Task<IReadOnlyList<string>> ExecuteWithFallbackAsync(
+        IReadOnlyList<string> uncachedLines,
+        string sourceLanguage,
+        string targetLanguage,
+        IReadOnlyList<string>? contextLines,
+        string? glossaryPrompt,
+        CancellationToken ct)
+    {
+        Exception? primaryError = null;
+        if (_mode is SecondaryTranslationBackend.Auto or SecondaryTranslationBackend.LlmEndpoint &&
+            _primaryLlm is not null)
+        {
+            try
+            {
+                return await _primaryLlm.TranslateBatchAsync(
+                    uncachedLines, sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (_mode == SecondaryTranslationBackend.Auto && _webFallback is not null)
+            {
+                primaryError = ex;
+            }
+            catch (Exception ex)
+            {
+                Volatile.Write(ref _lastError, ex.Message);
+                throw;
+            }
+        }
+
+        if (_webFallback is not null)
+        {
+            try
+            {
+                return await _webFallback.TranslateBatchAsync(
+                    uncachedLines, sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Volatile.Write(ref _lastError, primaryError is not null
+                    ? $"LLM error ({primaryError.Message}); Web fallback error ({ex.Message})"
+                    : ex.Message);
+                throw;
+            }
+        }
+
+        throw new InvalidOperationException("No Stage-2 text translation backend is configured.");
+    }
+
+    /// <inheritdoc />
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        if (_primaryLlm is not null)
+        {
+            await _primaryLlm.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (_webFallback is not null)
+        {
+            await _webFallback.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+}

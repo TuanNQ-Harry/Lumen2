@@ -17,6 +17,7 @@ public sealed record VadSegmenterOptions
     public TimeSpan MinSilenceDuration { get; init; } = TimeSpan.FromMilliseconds(400);
     public TimeSpan MaxSpeechDuration { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan SpeechPadding { get; init; } = TimeSpan.FromMilliseconds(150);
+    public TimeSpan MergeGapThreshold { get; init; } = TimeSpan.Zero;
 }
 
 /// <summary>
@@ -95,7 +96,14 @@ public sealed class AudioVadSegmenter : IAsyncDisposable
             IReadOnlyList<VadSegmentData> rawSegments =
                 await _vadProcessor.DetectSpeechAsync(pcm16kMono, ct).ConfigureAwait(false);
 
-            return ConvertVadSegments(rawSegments, pcm16kMono.Length, _options.SampleRateHz);
+            IReadOnlyList<SpeechSegment> converted = ConvertVadSegments(rawSegments, pcm16kMono.Length, _options.SampleRateHz);
+            if (_options.MergeGapThreshold > TimeSpan.Zero)
+            {
+                converted = ExtendSoftLeadIn(pcm16kMono.Span, converted, _options);
+                converted = CoalesceSpeechSegments(converted, _options.MergeGapThreshold, _options.MaxSpeechDuration, _options.SampleRateHz);
+            }
+
+            return SplitOverlongSegments(pcm16kMono.Span, converted, _options.MaxSpeechDuration, _options.SampleRateHz);
         }
         catch (OperationCanceledException)
         {
@@ -288,6 +296,195 @@ public sealed class AudioVadSegmenter : IAsyncDisposable
         }
 
         return result;
+    }
+
+    private static IReadOnlyList<SpeechSegment> ExtendSoftLeadIn(
+        ReadOnlySpan<float> samples,
+        IReadOnlyList<SpeechSegment> segments,
+        VadSegmenterOptions options)
+    {
+        if (segments.Count == 0 || samples.IsEmpty)
+        {
+            return segments;
+        }
+
+        int sampleRate = Math.Max(1, options.SampleRateHz);
+        int maxLookbackSamples = (int)Math.Round(0.36 * sampleRate);
+        int windowSamples = Math.Max(1, (int)Math.Round(0.04 * sampleRate)); // 40 ms contiguous energy window
+        int padSamples = Math.Max(0, (int)Math.Round(0.08 * sampleRate));
+        float rmsFloor = Math.Max(0.010f, options.RmsThreshold * 0.8f);
+
+        var extended = new List<SpeechSegment>(segments.Count);
+        int previousEndSample = 0;
+
+        for (int i = 0; i < segments.Count; i++)
+        {
+            SpeechSegment seg = segments[i];
+            int floorSample = Math.Max(previousEndSample, seg.StartSample - maxLookbackSamples);
+            int newStart = seg.StartSample;
+
+            if (seg.StartSample - floorSample >= windowSamples)
+            {
+                int earliestActive = seg.StartSample;
+                int quietStreak = 0;
+                for (int cursor = seg.StartSample - windowSamples; cursor >= floorSample; cursor -= windowSamples)
+                {
+                    float rms = ComputeRms(samples.Slice(cursor, windowSamples));
+                    if (rms >= rmsFloor)
+                    {
+                        earliestActive = cursor;
+                        quietStreak = 0;
+                    }
+                    else if (++quietStreak > 1)
+                    {
+                        // Stop immediately once pre-speech audio turns quiet so silence/BGM gaps are never bridged.
+                        break;
+                    }
+                }
+
+                if (earliestActive < seg.StartSample)
+                {
+                    newStart = Math.Max(previousEndSample, earliestActive - padSamples);
+                }
+            }
+
+            SpeechSegment updated = newStart < seg.StartSample
+                ? CreateSegment(newStart, seg.EndSample, sampleRate)
+                : seg;
+            extended.Add(updated);
+            previousEndSample = updated.EndSample;
+        }
+
+        return extended;
+    }
+
+    /// <summary>
+    /// Enforces <paramref name="maxDuration"/> across VAD segments (including Silero runs that omit an internal
+    /// pause) by splitting overlong segments at the lowest-RMS 20 ms frame inside the trailing 2.5 s search band.
+    /// </summary>
+    public static IReadOnlyList<SpeechSegment> SplitOverlongSegments(
+        ReadOnlySpan<float> samples,
+        IReadOnlyList<SpeechSegment> segments,
+        TimeSpan maxDuration,
+        int sampleRate = FfmpegAudioExtractor.TargetSampleRateHz)
+    {
+        if (segments.Count == 0 || maxDuration <= TimeSpan.Zero || samples.IsEmpty)
+        {
+            return segments;
+        }
+
+        int effectiveRate = Math.Max(1, sampleRate);
+        int frameSamples = Math.Max(1, effectiveRate / 50); // 20 ms frame
+        int maxSpeechSamples = Math.Max(frameSamples, (int)Math.Round(maxDuration.TotalSeconds * effectiveRate));
+        int trailingWindowSamples = (int)Math.Round(2.5 * effectiveRate);
+
+        bool anyOverlong = false;
+        foreach (SpeechSegment seg in segments)
+        {
+            if (seg.SampleCount > maxSpeechSamples)
+            {
+                anyOverlong = true;
+                break;
+            }
+        }
+
+        if (!anyOverlong)
+        {
+            return segments;
+        }
+
+        var result = new List<SpeechSegment>(segments.Count + 4);
+        foreach (SpeechSegment seg in segments)
+        {
+            int segStart = Math.Clamp(seg.StartSample, 0, samples.Length);
+            int segEnd = Math.Clamp(seg.EndSample, segStart, samples.Length);
+            if (segEnd - segStart <= maxSpeechSamples)
+            {
+                result.Add(seg);
+                continue;
+            }
+
+            int cursor = segStart;
+            while (segEnd - cursor > maxSpeechSamples)
+            {
+                int hardLimit = Math.Min(segEnd, cursor + maxSpeechSamples);
+                int searchStart = Math.Max(cursor + frameSamples, hardLimit - Math.Min(maxSpeechSamples / 3, trailingWindowSamples));
+                int bestSplit = FindLowestRmsSampleDirect(samples, searchStart, hardLimit, frameSamples);
+                bestSplit = Math.Clamp(bestSplit, cursor + frameSamples, hardLimit);
+                result.Add(CreateSegment(cursor, bestSplit, effectiveRate));
+                cursor = bestSplit;
+            }
+
+            if (segEnd > cursor)
+            {
+                result.Add(CreateSegment(cursor, segEnd, effectiveRate));
+            }
+        }
+
+        return result;
+    }
+
+    private static int FindLowestRmsSampleDirect(
+        ReadOnlySpan<float> samples,
+        int searchStartSample,
+        int limitSample,
+        int frameSamples)
+    {
+        int bestSample = limitSample;
+        float lowestRms = float.MaxValue;
+        for (int pos = searchStartSample; pos + frameSamples <= limitSample; pos += frameSamples)
+        {
+            float rms = ComputeRms(samples.Slice(pos, frameSamples));
+            if (rms < lowestRms)
+            {
+                lowestRms = rms;
+                bestSample = pos;
+            }
+        }
+
+        return bestSample;
+    }
+
+    /// <summary>
+    /// Coalesces adjacent or overlapping speech segments separated by at most <paramref name="maxGap"/>
+    /// whenever the combined span does not exceed <paramref name="maxMergedDuration"/>.
+    /// Prevents sentence fragmentation across short breath pauses and reduces redundant Whisper encoder passes.
+    /// </summary>
+    public static IReadOnlyList<SpeechSegment> CoalesceSpeechSegments(
+        IReadOnlyList<SpeechSegment> segments,
+        TimeSpan maxGap,
+        TimeSpan maxMergedDuration,
+        int sampleRate = FfmpegAudioExtractor.TargetSampleRateHz)
+    {
+        if (segments.Count <= 1 || maxGap < TimeSpan.Zero)
+        {
+            return segments;
+        }
+
+        int effectiveRate = Math.Max(1, sampleRate);
+        var merged = new List<SpeechSegment>(segments.Count);
+        SpeechSegment current = segments[0];
+
+        for (int i = 1; i < segments.Count; i++)
+        {
+            SpeechSegment next = segments[i];
+            TimeSpan gap = next.Start - current.End;
+            TimeSpan combinedDuration = (next.End > current.End ? next.End : current.End) - current.Start;
+
+            if (gap <= maxGap && combinedDuration <= maxMergedDuration)
+            {
+                int mergedEndSample = Math.Max(current.EndSample, next.EndSample);
+                current = CreateSegment(current.StartSample, mergedEndSample, effectiveRate);
+            }
+            else
+            {
+                merged.Add(current);
+                current = next;
+            }
+        }
+
+        merged.Add(current);
+        return merged;
     }
 
     private static List<(int StartFrame, int EndFrame)> ExtractAndBridgeActiveRuns(bool[] activeFrames, int maxSilenceFrames)

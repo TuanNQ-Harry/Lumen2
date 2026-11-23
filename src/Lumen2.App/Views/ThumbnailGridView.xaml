@@ -87,7 +87,9 @@
                                            Foreground="{StaticResource TextMutedBrush}"
                                            HorizontalAlignment="Center"
                                            VerticalAlignment="Center" />
-                                <Image Source="{Binding Thumbnail}" Stretch="UniformToFill" />
+                                <Image Source="{Binding Thumbnail}"
+                                       Stretch="UniformToFill"
+                                       RenderOptions.BitmapScalingMode="HighQuality" />
 
                                 <Border HorizontalAlignment="Right"
                                         VerticalAlignment="Bottom"

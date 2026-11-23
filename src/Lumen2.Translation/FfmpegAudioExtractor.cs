@@ -33,14 +33,39 @@ public sealed class FfmpegAudioExtractor : IAudioExtractor
     /// Builds safe FFmpeg CLI argument tokens for <see cref="ProcessStartInfo.ArgumentList"/>
     /// outputting raw 16 kHz mono float32 PCM to <c>pipe:1</c> without gain modification.
     /// </summary>
-    public static IReadOnlyList<string> BuildArguments(string mediaPath, TimeSpan start, TimeSpan duration)
+    public static IReadOnlyList<string> BuildArguments(string mediaPath, TimeSpan start, TimeSpan duration) =>
+        BuildArguments(mediaPath, start, duration, ffmpegStreamIndex: null, speechFilter: false);
+
+    /// <summary>
+    /// Builds safe FFmpeg CLI argument tokens targeting an explicit stream index and optional speech bandpass cleanup
+    /// (<c>highpass=f=80,lowpass=f=7600</c>) without gain modification.
+    /// </summary>
+    public static IReadOnlyList<string> BuildArguments(
+        string mediaPath,
+        TimeSpan start,
+        TimeSpan duration,
+        int? ffmpegStreamIndex,
+        bool speechFilter = false) =>
+        BuildArguments(mediaPath, start, duration, ffmpegStreamIndex, speechFilter, enhancedVoice: false);
+
+    /// <summary>
+    /// Builds safe FFmpeg CLI argument tokens targeting an explicit stream index, optional speech bandpass cleanup,
+    /// and tighter noise-safe vocal band filtering (<c>highpass=f=100,lowpass=f=7200</c>) without inflating silence before VAD.
+    /// </summary>
+    public static IReadOnlyList<string> BuildArguments(
+        string mediaPath,
+        TimeSpan start,
+        TimeSpan duration,
+        int? ffmpegStreamIndex,
+        bool speechFilter,
+        bool enhancedVoice)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mediaPath);
         ArgumentOutOfRangeException.ThrowIfLessThan(start, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(duration, TimeSpan.Zero);
 
-        return
-        [
+        var args = new List<string>(22)
+        {
             "-nostdin",
             "-v",
             "error",
@@ -50,17 +75,36 @@ public sealed class FfmpegAudioExtractor : IAudioExtractor
             duration.TotalSeconds.ToString("0.###", CultureInfo.InvariantCulture),
             "-i",
             mediaPath,
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            TargetSampleRateHz.ToString(CultureInfo.InvariantCulture),
-            "-f",
-            "f32le",
-            "-acodec",
-            "pcm_f32le",
-            "pipe:1"
-        ];
+            "-vn"
+        };
+
+        if (ffmpegStreamIndex is >= 0)
+        {
+            args.Add("-map");
+            args.Add(string.Create(CultureInfo.InvariantCulture, $"0:{ffmpegStreamIndex.Value}"));
+        }
+
+        if (speechFilter)
+        {
+            args.Add("-af");
+            // Never run dynaudnorm/afftdn before Silero VAD: amplifying ambient silence triggers phantom speech hallucinations.
+            // Voice boosting runs cleanly post-VAD on detected speech segments only.
+            args.Add(enhancedVoice
+                ? "highpass=f=100,lowpass=f=7200"
+                : "highpass=f=80,lowpass=f=7600");
+        }
+
+        args.Add("-ac");
+        args.Add("1");
+        args.Add("-ar");
+        args.Add(TargetSampleRateHz.ToString(CultureInfo.InvariantCulture));
+        args.Add("-f");
+        args.Add("f32le");
+        args.Add("-acodec");
+        args.Add("pcm_f32le");
+        args.Add("pipe:1");
+
+        return args;
     }
 
     /// <summary>
@@ -78,16 +122,48 @@ public sealed class FfmpegAudioExtractor : IAudioExtractor
     }
 
     /// <inheritdoc />
-    public async Task<float[]> ExtractPcm16kMonoAsync(
+    public Task<float[]> ExtractPcm16kMonoAsync(
         string mediaPath,
         TimeSpan start,
         TimeSpan duration,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        ExtractPcm16kMonoAsync(mediaPath, start, duration, ffmpegStreamIndex: null, speechFilter: false, ct);
+
+    /// <inheritdoc />
+    public Task<float[]> ExtractPcm16kMonoAsync(
+        string mediaPath,
+        TimeSpan start,
+        TimeSpan duration,
+        int? ffmpegStreamIndex,
+        bool speechFilter = false,
+        CancellationToken ct = default) =>
+        ExtractPcm16kMonoCoreAsync(mediaPath, start, duration, ffmpegStreamIndex, speechFilter, enhancedVoice: false, ct);
+
+    /// <inheritdoc />
+    public Task<float[]> ExtractPcm16kMonoAsync(
+        string mediaPath,
+        TimeSpan start,
+        TimeSpan duration,
+        int? ffmpegStreamIndex,
+        bool speechFilter,
+        bool enhancedVoice,
+        CancellationToken ct = default) =>
+        ExtractPcm16kMonoCoreAsync(mediaPath, start, duration, ffmpegStreamIndex, speechFilter, enhancedVoice, ct);
+
+    private async Task<float[]> ExtractPcm16kMonoCoreAsync(
+        string mediaPath,
+        TimeSpan start,
+        TimeSpan duration,
+        int? ffmpegStreamIndex,
+        bool speechFilter,
+        bool enhancedVoice,
+        CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mediaPath);
         ct.ThrowIfCancellationRequested();
 
-        if (!File.Exists(mediaPath))
+        bool isRemoteUri = Uri.TryCreate(mediaPath, UriKind.Absolute, out Uri? parsedUri) && !parsedUri.IsFile;
+        if (!isRemoteUri && !File.Exists(mediaPath))
         {
             throw new FileNotFoundException("Media file not found for audio extraction.", mediaPath);
         }
@@ -95,7 +171,7 @@ public sealed class FfmpegAudioExtractor : IAudioExtractor
         string ffmpeg = _ffmpegPath.Value
             ?? throw new FileNotFoundException("ffmpeg.exe could not be located on PATH or standard install paths.", "ffmpeg.exe");
 
-        IReadOnlyList<string> args = BuildArguments(mediaPath, start, duration);
+        IReadOnlyList<string> args = BuildArguments(mediaPath, start, duration, ffmpegStreamIndex, speechFilter, enhancedVoice);
 
         var startInfo = new ProcessStartInfo
         {

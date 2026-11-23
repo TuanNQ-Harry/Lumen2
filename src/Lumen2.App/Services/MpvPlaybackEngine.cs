@@ -37,6 +37,12 @@ public interface IMediaPlaybackEngine : ISubtitleOverlayTarget, IDisposable
     /// <summary>Raised when mute state changes.</summary>
     event Action<bool>? MuteChanged;
 
+    /// <summary>Raised when active audio track (<c>aid</c>) changes.</summary>
+    event Action<long>? AudioTrackChanged { add { } remove { } }
+
+    /// <summary>Raised when active video dimensions (width, height) are observed.</summary>
+    event Action<int, int>? VideoSizeChanged { add { } remove { } }
+
     /// <summary>Initializes the player backend.</summary>
     void Initialize(long windowHandle = 0, PerformanceProfile profile = PerformanceProfile.Balanced, string gpuAdapter = "Auto", bool headless = false);
 
@@ -108,12 +114,44 @@ public interface IMediaPlaybackEngine : ISubtitleOverlayTarget, IDisposable
 
     /// <summary>Reads a numeric property from the player.</summary>
     double GetPropertyDouble(string name);
+
+    /// <summary>Returns the 0-based FFmpeg stream index for the active audio track, or <see langword="null"/> if unavailable.</summary>
+    int? GetActiveAudioStreamIndex() => null;
+
+    /// <summary>Returns the observed video dimensions (width, height), or <c>(0, 0)</c> when unknown.</summary>
+    (int Width, int Height) GetVideoDimensions() => (0, 0);
+
+    /// <summary>Rotates video display by <paramref name="degrees"/> (<c>0, 90, 180, 270</c>).</summary>
+    void SetVideoRotate(int degrees) { }
+
+    /// <summary>Sets pan-and-scan crop factor (<c>0.0</c> uncropped to <c>1.0</c> zoomed to fill).</summary>
+    void SetVideoPanscan(double panscan) { }
+
+    /// <summary>Enables or disables dynamic audio normalization for quiet dialogue clarity.</summary>
+    void SetDialogueNormalize(bool enabled) { }
+
+    /// <summary>Resets subtitle and audio timing delays to zero seconds.</summary>
+    void ResetDelays() { }
+
+    /// <summary>Selects a specific embedded audio track ID (<c>aid</c>).</summary>
+    void SelectAudioTrack(long trackId) { }
+
+    /// <summary>Selects a specific subtitle track ID (<c>sid</c>).</summary>
+    void SelectSubtitleTrack(long trackId) { }
+
+    /// <summary>Enumerates all tracks reported by the playback backend.</summary>
+    IReadOnlyList<MediaTrackInfo> GetMediaTracks() => [];
+
+    /// <summary>Collects live playback decoder/renderer diagnostics when initialized.</summary>
+    IReadOnlyDictionary<string, string> GetPlaybackStats() => new Dictionary<string, string>();
 }
 
 /// <summary>Production <see cref="IMediaPlaybackEngine"/> delegating directly to <see cref="MpvPlayer"/>.</summary>
 public sealed class MpvPlaybackEngine : IMediaPlaybackEngine
 {
     private readonly MpvPlayer _player;
+    private int _videoWidth;
+    private int _videoHeight;
 
     /// <summary>Wraps a concrete <see cref="MpvPlayer"/> instance.</summary>
     public MpvPlaybackEngine(MpvPlayer player)
@@ -128,6 +166,23 @@ public sealed class MpvPlaybackEngine : IMediaPlaybackEngine
         _player.VolumeChanged += vol => VolumeChanged?.Invoke(vol);
         _player.SpeedChanged += spd => SpeedChanged?.Invoke(spd);
         _player.PauseChanged += paused => PauseChanged?.Invoke(paused);
+        _player.AudioTrackChanged += aid => AudioTrackChanged?.Invoke(aid);
+        _player.VideoWidthChanged += w =>
+        {
+            _videoWidth = w is > 0 and <= int.MaxValue ? (int)w : 0;
+            if (_videoWidth > 0 && _videoHeight > 0)
+            {
+                VideoSizeChanged?.Invoke(_videoWidth, _videoHeight);
+            }
+        };
+        _player.VideoHeightChanged += h =>
+        {
+            _videoHeight = h is > 0 and <= int.MaxValue ? (int)h : 0;
+            if (_videoWidth > 0 && _videoHeight > 0)
+            {
+                VideoSizeChanged?.Invoke(_videoWidth, _videoHeight);
+            }
+        };
     }
 
     /// <summary>Exposes the underlying <see cref="MpvPlayer"/> for advanced diagnostics.</summary>
@@ -164,14 +219,30 @@ public sealed class MpvPlaybackEngine : IMediaPlaybackEngine
     public event Action<bool>? MuteChanged;
 
     /// <inheritdoc />
+    public event Action<long>? AudioTrackChanged;
+
+    /// <inheritdoc />
+    public event Action<int, int>? VideoSizeChanged;
+
+    /// <inheritdoc />
     public void Initialize(long windowHandle = 0, PerformanceProfile profile = PerformanceProfile.Balanced, string gpuAdapter = "Auto", bool headless = false) =>
         _player.Initialize(windowHandle, profile, gpuAdapter, headless);
 
     /// <inheritdoc />
-    public void LoadFile(string path) => _player.LoadFile(path);
+    public void LoadFile(string path)
+    {
+        _videoWidth = 0;
+        _videoHeight = 0;
+        _player.LoadFile(path);
+    }
 
     /// <inheritdoc />
-    public void Stop() => _player.Stop();
+    public void Stop()
+    {
+        _videoWidth = 0;
+        _videoHeight = 0;
+        _player.Stop();
+    }
 
     /// <inheritdoc />
     public void Play() => _player.Play();
@@ -240,6 +311,54 @@ public sealed class MpvPlaybackEngine : IMediaPlaybackEngine
 
     /// <inheritdoc />
     public double GetPropertyDouble(string name) => _player.GetPropertyDouble(name) ?? double.NaN;
+
+    /// <inheritdoc />
+    public int? GetActiveAudioStreamIndex() => _player.GetActiveAudioFfStreamIndex();
+
+    /// <inheritdoc />
+    public void SetVideoRotate(int degrees) => _player.SetVideoRotate(degrees);
+
+    /// <inheritdoc />
+    public void SetVideoPanscan(double panscan) => _player.SetVideoPanscan(panscan);
+
+    /// <inheritdoc />
+    public void SetDialogueNormalize(bool enabled) => _player.SetDialogueNormalize(enabled);
+
+    /// <inheritdoc />
+    public void ResetDelays() => _player.ResetDelays();
+
+    /// <inheritdoc />
+    public void SelectAudioTrack(long trackId) => _player.SelectAudioTrack(trackId);
+
+    /// <inheritdoc />
+    public void SelectSubtitleTrack(long trackId) => _player.SelectSubtitleTrack(trackId);
+
+    /// <inheritdoc />
+    public IReadOnlyList<MediaTrackInfo> GetMediaTracks() => _player.GetMediaTracks();
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<string, string> GetPlaybackStats() =>
+        _player.IsInitialized ? new StatsCollector(_player).GetStats() : new Dictionary<string, string>();
+
+    /// <inheritdoc />
+    public (int Width, int Height) GetVideoDimensions()
+    {
+        if (_videoWidth > 0 && _videoHeight > 0)
+        {
+            return (_videoWidth, _videoHeight);
+        }
+
+        if (!_player.IsInitialized)
+        {
+            return (0, 0);
+        }
+
+        long? w = _player.GetPropertyLong("video-params/w") ?? _player.GetPropertyLong("width");
+        long? h = _player.GetPropertyLong("video-params/h") ?? _player.GetPropertyLong("height");
+        int width = w is > 0 and <= int.MaxValue ? (int)w.Value : 0;
+        int height = h is > 0 and <= int.MaxValue ? (int)h.Value : 0;
+        return (width, height);
+    }
 
     /// <inheritdoc />
     public void SetAssOverlay(int overlayId, string assEventsData, int resX = 1280, int resY = 720)

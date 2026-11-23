@@ -21,6 +21,8 @@ public sealed class AppConfigTests
         config.SubFontSize.Should().Be(0);
         config.SubFontName.Should().BeEmpty();
         config.SubColor.Should().BeEmpty();
+        config.SubPositionTop.Should().BeFalse();
+        config.SubBackgroundBox.Should().BeFalse();
         double.IsNaN(config.WindowLeft).Should().BeTrue();
         double.IsNaN(config.WindowTop).Should().BeTrue();
         config.WindowWidth.Should().Be(1280);
@@ -31,6 +33,24 @@ public sealed class AppConfigTests
         config.TranslationModel.Should().Be("ggml-medium-q5_0.bin");
         config.TranslationUseVulkan.Should().BeTrue();
         config.TranslationLookaheadSeconds.Should().Be(20);
+        config.TranslationKeepEnabledAcrossVideos.Should().BeFalse();
+        config.TranslationSpeechFilter.Should().BeTrue();
+        config.SubMarginVertical.Should().Be(0);
+        config.PlaylistShuffle.Should().BeFalse();
+        config.PlaylistRepeatMode.Should().Be(1);
+        config.PlaylistGroupByFolder.Should().BeFalse();
+        config.DialogueNormalize.Should().BeFalse();
+        config.TranslationEnhancedAudio.Should().BeFalse();
+        config.TranslationTimingOffsetMs.Should().Be(0);
+        config.TranslationGlossaryPrompt.Should().BeEmpty();
+        config.TranslationSourceLanguage.Should().Be("zh");
+        config.TranslationTargetLanguage.Should().Be("en");
+        config.TranslationInputMode.Should().Be(TranslationInputMode.SpeechWhisper);
+        config.TranslationSecondaryBackend.Should().Be(SecondaryTranslationBackend.Auto);
+        config.TranslationPivotMode.Should().Be(TranslationPivotMode.SmartNativeFirst);
+        config.TranslationLlmEndpoint.Should().BeEmpty();
+        config.TranslationLlmModel.Should().BeEmpty();
+        config.TranslationLlmKey.Should().BeEmpty();
     }
 
     [Fact]
@@ -58,15 +78,35 @@ public sealed class AppConfigTests
             nameof(AppConfig.SubFontSize),
             nameof(AppConfig.SubFontName),
             nameof(AppConfig.SubColor),
+            nameof(AppConfig.SubPositionTop),
+            nameof(AppConfig.SubBackgroundBox),
+            nameof(AppConfig.SubMarginVertical),
             nameof(AppConfig.WindowLeft),
             nameof(AppConfig.WindowTop),
             nameof(AppConfig.WindowWidth),
             nameof(AppConfig.WindowHeight),
             nameof(AppConfig.FolderTreeWidth),
             nameof(AppConfig.PlaylistWidth),
+            nameof(AppConfig.PlaylistShuffle),
+            nameof(AppConfig.PlaylistRepeatMode),
+            nameof(AppConfig.PlaylistGroupByFolder),
+            nameof(AppConfig.DialogueNormalize),
             nameof(AppConfig.TranslationModel),
             nameof(AppConfig.TranslationUseVulkan),
-            nameof(AppConfig.TranslationLookaheadSeconds)
+            nameof(AppConfig.TranslationLookaheadSeconds),
+            nameof(AppConfig.TranslationKeepEnabledAcrossVideos),
+            nameof(AppConfig.TranslationSpeechFilter),
+            nameof(AppConfig.TranslationEnhancedAudio),
+            nameof(AppConfig.TranslationTimingOffsetMs),
+            nameof(AppConfig.TranslationGlossaryPrompt),
+            nameof(AppConfig.TranslationInputMode),
+            nameof(AppConfig.TranslationSourceLanguage),
+            nameof(AppConfig.TranslationTargetLanguage),
+            nameof(AppConfig.TranslationSecondaryBackend),
+            nameof(AppConfig.TranslationPivotMode),
+            nameof(AppConfig.TranslationLlmEndpoint),
+            nameof(AppConfig.TranslationLlmModel),
+            nameof(AppConfig.TranslationLlmKey)
         });
     }
 
@@ -78,6 +118,21 @@ public sealed class AppConfigTests
             TranslationModel = TranslationModelOption.FallbackModelFileName,
             TranslationUseVulkan = false,
             TranslationLookaheadSeconds = 25,
+            SubMarginVertical = 40,
+            TranslationTimingOffsetMs = -400,
+            TranslationGlossaryPrompt = "Qiu Yu, Jiang Lin",
+            TranslationInputMode = TranslationInputMode.BurnedSubtitleOcr,
+            TranslationSourceLanguage = "ja",
+            TranslationTargetLanguage = "vi",
+            TranslationSecondaryBackend = SecondaryTranslationBackend.LlmEndpoint,
+            TranslationPivotMode = TranslationPivotMode.AlwaysEnglishPivot,
+            TranslationLlmEndpoint = "http://localhost:11434",
+            TranslationLlmModel = "qwen2.5:3b",
+            TranslationEnhancedAudio = true,
+            PlaylistShuffle = true,
+            PlaylistRepeatMode = 2,
+            PlaylistGroupByFolder = true,
+            DialogueNormalize = true,
             FavoriteFolders = new string?[] { @"D:\Fav1", @"D:\Fav2" }
         };
 
@@ -90,5 +145,20 @@ public sealed class AppConfigTests
         clone.TranslationModel.Should().Be("ggml-base.bin");
         clone.TranslationUseVulkan.Should().BeFalse();
         clone.TranslationLookaheadSeconds.Should().Be(25);
+        clone.SubMarginVertical.Should().Be(40);
+        clone.TranslationTimingOffsetMs.Should().Be(-400);
+        clone.TranslationGlossaryPrompt.Should().Be("Qiu Yu, Jiang Lin");
+        clone.TranslationInputMode.Should().Be(TranslationInputMode.BurnedSubtitleOcr);
+        clone.TranslationSourceLanguage.Should().Be("ja");
+        clone.TranslationTargetLanguage.Should().Be("vi");
+        clone.TranslationSecondaryBackend.Should().Be(SecondaryTranslationBackend.LlmEndpoint);
+        clone.TranslationPivotMode.Should().Be(TranslationPivotMode.AlwaysEnglishPivot);
+        clone.TranslationLlmEndpoint.Should().Be("http://localhost:11434");
+        clone.TranslationLlmModel.Should().Be("qwen2.5:3b");
+        clone.TranslationEnhancedAudio.Should().BeTrue();
+        clone.PlaylistShuffle.Should().BeTrue();
+        clone.PlaylistRepeatMode.Should().Be(2);
+        clone.PlaylistGroupByFolder.Should().BeTrue();
+        clone.DialogueNormalize.Should().BeTrue();
     }
 }

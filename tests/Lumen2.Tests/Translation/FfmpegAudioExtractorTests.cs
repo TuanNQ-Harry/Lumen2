@@ -49,6 +49,26 @@ public sealed class FfmpegAudioExtractorTests
 
             args.Should().NotContain("-af");
             args.Should().NotContain("wav");
+
+            IReadOnlyList<string> mappedArgs = FfmpegAudioExtractor.BuildArguments(
+                @"C:\media\clip 01.mp4",
+                TimeSpan.FromSeconds(2),
+                TimeSpan.FromSeconds(10),
+                ffmpegStreamIndex: 2,
+                speechFilter: true);
+
+            mappedArgs.Should().ContainInOrder("-i", @"C:\media\clip 01.mp4", "-vn", "-map", "0:2", "-af", "highpass=f=80,lowpass=f=7600");
+
+            IReadOnlyList<string> enhancedArgs = FfmpegAudioExtractor.BuildArguments(
+                @"C:\media\clip 01.mp4",
+                TimeSpan.FromSeconds(2),
+                TimeSpan.FromSeconds(10),
+                ffmpegStreamIndex: 1,
+                speechFilter: true,
+                enhancedVoice: true);
+
+            enhancedArgs.Should().ContainInOrder("-af", "highpass=f=100,lowpass=f=7200");
+            enhancedArgs.Should().NotContain(a => a.Contains("dynaudnorm", StringComparison.OrdinalIgnoreCase));
         }
         finally
         {

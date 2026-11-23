@@ -204,4 +204,44 @@ public sealed class PlaylistViewModelTests
         vm.Items[0].SizeText.Should().Be("256 B");
         vm.Items[0].WatchProgress.Should().BeApproximately(0.25, 0.01);
     }
+
+    [Fact]
+    public async Task MediaFilterAndPlaylistModePersistence_WorkAndSurviveReload()
+    {
+        using var scope = new TempTestScope();
+        var configPath = Path.Combine(scope.RootDir, "config.json");
+        var folder = scope.CreateSubDir("Mix");
+        var vidDone = scope.CreateDummyFile(Path.Combine("Mix", "done.mp4"), 200);
+        var vidNew = scope.CreateDummyFile(Path.Combine("Mix", "new.mp4"), 200);
+        var img = scope.CreateDummyFile(Path.Combine("Mix", "pic.jpg"), 100);
+
+        var config1 = new ConfigService(configPath);
+        await using var store = new MediaLibraryStore(Path.Combine(scope.RootDir, "library.db"));
+        await store.UpsertMetadataAsync(vidDone, 200, File.GetLastWriteTimeUtc(vidDone).Ticks, MediaType.Video, 100.0, 1280, 720);
+        await store.SavePlaybackPositionAsync(vidDone, 95.0); // >= 90% watched
+
+        var vm1 = new PlaylistViewModel(config1, new FileOperationService(), new PlaylistIoService(), store);
+        vm1.SetItems([new PlaylistItem(vidDone, 200, 100.0), new PlaylistItem(vidNew, 200, 100.0), new PlaylistItem(img, 100)]);
+        await vm1.LoadFolderWatchProgressAsync(folder);
+
+        vm1.MediaFilter = PlaylistMediaFilter.Videos;
+        vm1.Items.Select(i => i.FilePath).Should().BeEquivalentTo([vidDone, vidNew]);
+
+        vm1.MediaFilter = PlaylistMediaFilter.Images;
+        vm1.Items.Select(i => i.FilePath).Should().BeEquivalentTo([img]);
+
+        vm1.MediaFilter = PlaylistMediaFilter.Unwatched;
+        vm1.Items.Select(i => i.FilePath).Should().BeEquivalentTo([vidNew, img]);
+
+        vm1.IsShuffled = true;
+        vm1.RepeatMode = RepeatMode.One;
+        vm1.GroupByFolder = true;
+
+        // Rehydrate from saved config on a new instance
+        var config2 = new ConfigService(configPath);
+        var vm2 = new PlaylistViewModel(config2, new FileOperationService(), new PlaylistIoService(), store);
+        vm2.IsShuffled.Should().BeTrue();
+        vm2.RepeatMode.Should().Be(RepeatMode.One);
+        vm2.GroupByFolder.Should().BeTrue();
+    }
 }

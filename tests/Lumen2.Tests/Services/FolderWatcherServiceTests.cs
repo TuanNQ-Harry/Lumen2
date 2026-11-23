@@ -105,4 +105,23 @@ public sealed class FolderWatcherServiceTests : IDisposable
         watcher.Dispose(); // Double-dispose safe.
         Assert.Throws<ObjectDisposedException>(() => watcher.WatchFolder(_watchDir));
     }
+
+    [Fact]
+    public void WatchSingleFolder_ReplacesPreviousWatchedFoldersWithoutAccumulating()
+    {
+        var dirA = Path.Combine(_watchDir, "FolderA");
+        var dirB = Path.Combine(_watchDir, "FolderB");
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+
+        using var watcher = new FolderWatcherService(TimeSpan.FromMilliseconds(50));
+        watcher.WatchSingleFolder(dirA, includeSubdirectories: false);
+        watcher.WatchedFolders.Should().ContainSingle().Which.Should().Be(dirA);
+
+        watcher.WatchSingleFolder(dirB, includeSubdirectories: false);
+        watcher.WatchedFolders.Should().ContainSingle().Which.Should().Be(dirB);
+
+        watcher.WatchSingleFolder(Path.Combine(_watchDir, "DoesNotExist"), includeSubdirectories: false);
+        watcher.WatchedFolders.Should().BeEmpty();
+    }
 }

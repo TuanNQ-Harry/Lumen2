@@ -11,46 +11,86 @@ public sealed record LiveTranslationOptions
 
     public int OverlayId { get; init; } = 1;
     public TimeSpan ChunkDuration { get; init; } = TimeSpan.FromSeconds(20);
+    public TimeSpan? InitialChunkDuration { get; init; }
     public TimeSpan ChunkOverlap { get; init; } = TimeSpan.FromSeconds(3);
     public TimeSpan LookaheadBuffer { get; init; } = TimeSpan.FromSeconds(20);
     public TimeSpan SeekCancelThreshold { get; init; } = TimeSpan.FromSeconds(2);
     public TimeSpan SeekPreRoll { get; init; } = TimeSpan.FromMilliseconds(500);
     public int FontSize { get; init; } = 42;
     public string? SubColor { get; init; }
+    public string? SubFontName { get; init; }
     public int OverlayResX { get; init; } = 1280;
     public int OverlayResY { get; init; } = 720;
     public int MaxCharsPerLine { get; init; } = 42;
+    public int? AudioStreamIndex { get; init; }
+    public bool SpeechFilter { get; init; }
+    public bool EnhancedVoiceFilter { get; init; }
+    public bool SubPositionTop { get; init; }
+    public bool SubBackgroundBox { get; init; }
+    public int SubMarginVertical { get; init; }
+    public TimeSpan TimingOffset { get; init; } = TimeSpan.Zero;
+    public double PlaybackSpeed { get; init; } = 1.0;
+    public string SourceLanguage { get; init; } = TranslationLanguages.DefaultSourceCode;
+    public string TargetLanguage { get; init; } = TranslationLanguages.DefaultTargetCode;
+    public bool Stage1IsNativeTranscript { get; init; }
+    public string? GlossaryPrompt { get; init; }
 }
 
+/// <summary>Live runtime telemetry emitted by <see cref="LiveTranslationCoordinator"/>.</summary>
+public sealed record LiveTranslationMetrics(
+    TimeSpan BufferedStart,
+    TimeSpan BufferedEnd,
+    double? LastChunkElapsedMs,
+    int CachedSegmentCount,
+    bool CacheHitOnLastSeek);
+
 /// <summary>
-/// Coordinates sliding-window FFmpeg audio extraction, Whisper ZH-to-EN translation,
-/// overlap deduplication, instant seek cancellation, and idempotent libmpv ASS overlay updates.
+/// Coordinates sliding-window FFmpeg audio extraction, Whisper multi-language speech decoding,
+/// optional Stage-2 neural/LLM target translation, overlap deduplication, non-contiguous seek cue caching,
+/// instant seek cancellation, and idempotent libmpv ASS overlay updates.
 /// </summary>
 public sealed class LiveTranslationCoordinator : IAsyncDisposable
 {
     private const int MaxConsecutiveChunkErrors = 3;
+    private const int MaxRetainedSegments = 48;
+    private const int MaxRetainedCues = 4_000;
 
-    private readonly IAudioExtractor _audioExtractor;
-    private readonly IChineseSpeechTranslator _translator;
+    private sealed class CoveredSegment(TimeSpan start, TimeSpan end, List<TranslatedCue> cues)
+    {
+        public TimeSpan Start { get; set; } = start;
+        public TimeSpan End { get; set; } = end;
+        public List<TranslatedCue> Cues { get; set; } = cues;
+    }
+
+    private readonly IAudioExtractor? _audioExtractor;
+    private readonly IChineseSpeechTranslator? _translator;
+    private readonly IOcrChunkExtractor? _ocrExtractor;
+    private readonly ITextTranslator? _textTranslator;
     private readonly ISubtitleOverlayTarget _overlayTarget;
     private readonly bool _ownsTranslator;
+    private readonly bool _ownsOcrExtractor;
+    private readonly bool _ownsTextTranslator;
     private readonly object _stateLock = new();
     private readonly object _overlayLock = new();
 
     private LiveTranslationOptions _options;
-    private List<TranslatedCue> _cues = [];
+    private readonly List<CoveredSegment> _segments = [];
+    private CoveredSegment? _activeSegment;
     private string _mediaPath = string.Empty;
     private TimeSpan? _mediaDuration;
     private TimeSpan _bufferedStart;
     private TimeSpan _bufferedEnd;
     private TimeSpan _nextChunkStart;
     private TimeSpan _lastPosition;
+    private double? _lastChunkElapsedMs;
+    private bool _lastSeekWasCacheHit;
     private long _generation;
     private long _overlaySequence;
     private long _lastAppliedOverlaySequence;
     private int _consecutiveChunkErrors;
     private bool _pausedOnError;
     private string? _lastRenderedAss;
+    private string? _secondaryWarning;
 
     private CancellationTokenSource? _sessionCts;
     private CancellationTokenSource? _activeChunkCts;
@@ -59,27 +99,62 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
     private int _disposed;
 
     /// <summary>
-    /// Initializes a <see cref="LiveTranslationCoordinator"/> with decoupled extraction, translation, and overlay services.
+    /// Initializes a <see cref="LiveTranslationCoordinator"/> with decoupled extraction, Stage-1 Whisper,
+    /// optional Stage-2 target translator, and overlay services.
     /// </summary>
     public LiveTranslationCoordinator(
         IAudioExtractor audioExtractor,
         IChineseSpeechTranslator translator,
         ISubtitleOverlayTarget overlayTarget,
         LiveTranslationOptions? options = null,
-        bool ownsTranslator = false)
+        bool ownsTranslator = false,
+        ITextTranslator? textTranslator = null,
+        bool ownsTextTranslator = false)
     {
         _audioExtractor = audioExtractor ?? throw new ArgumentNullException(nameof(audioExtractor));
         _translator = translator ?? throw new ArgumentNullException(nameof(translator));
         _overlayTarget = overlayTarget ?? throw new ArgumentNullException(nameof(overlayTarget));
         _options = ValidateOptions(options ?? LiveTranslationOptions.Default);
         _ownsTranslator = ownsTranslator;
+        _textTranslator = textTranslator;
+        _ownsTextTranslator = ownsTextTranslator;
+    }
+
+    /// <summary>
+    /// Initializes a <see cref="LiveTranslationCoordinator"/> backed by burned-in subtitle OCR extraction
+    /// reusing the same lookahead, Stage-2 translation, seek cache, and libmpv ASS overlay pipeline.
+    /// </summary>
+    public LiveTranslationCoordinator(
+        IOcrChunkExtractor ocrExtractor,
+        ISubtitleOverlayTarget overlayTarget,
+        LiveTranslationOptions? options = null,
+        bool ownsOcrExtractor = false,
+        ITextTranslator? textTranslator = null,
+        bool ownsTextTranslator = false)
+    {
+        _ocrExtractor = ocrExtractor ?? throw new ArgumentNullException(nameof(ocrExtractor));
+        _overlayTarget = overlayTarget ?? throw new ArgumentNullException(nameof(overlayTarget));
+        _options = ValidateOptions(options ?? LiveTranslationOptions.Default);
+        _ownsOcrExtractor = ownsOcrExtractor;
+        _textTranslator = textTranslator;
+        _ownsTextTranslator = ownsTextTranslator;
     }
 
     /// <summary>Raised when a non-cancellation background translation error occurs.</summary>
     public event Action<Exception>? TranslationError;
 
-    /// <summary>Active native runtime reported by the underlying translator.</summary>
-    public WhisperActiveRuntime ActiveRuntime => _translator.ActiveRuntime;
+    /// <summary>Raised when lookahead buffer bounds, chunk timings, or seek cache hits update.</summary>
+    public event Action<LiveTranslationMetrics>? MetricsUpdated;
+
+    /// <summary>Raised when buffered/cached translated cues change (partial segment, completed chunk, or stop).</summary>
+    public event Action<IReadOnlyList<TranslatedCue>>? CuesUpdated;
+
+    /// <summary>Raised when Stage-2 target translation switches into offline fallback or recovers.</summary>
+    public event Action<string?>? SecondaryStatusChanged;
+
+    /// <summary>Active native runtime reported by the underlying translator or OCR engine.</summary>
+    public WhisperActiveRuntime ActiveRuntime =>
+        _ocrExtractor?.ActiveRuntime ?? _translator?.ActiveRuntime ?? WhisperActiveRuntime.Unknown;
 
     /// <summary>True while a live translation session is running.</summary>
     public bool IsRunning
@@ -105,7 +180,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         }
     }
 
-    /// <summary>Updates subtitle styling or lookahead options at runtime.</summary>
+    /// <summary>Updates subtitle styling, playback speed scaling, or lookahead options at runtime.</summary>
     public void UpdateOptions(LiveTranslationOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -113,6 +188,8 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         string? desiredAss;
         long overlaySequence;
         bool isRunning;
+        bool needWake;
+        SemaphoreSlim? wakeSignal;
 
         lock (_stateLock)
         {
@@ -120,21 +197,46 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             desiredAss = FindActiveAssOverlayLocked(_lastPosition);
             overlaySequence = ++_overlaySequence;
             isRunning = _workerTask is { IsCompleted: false } && _sessionCts is { IsCancellationRequested: false };
+            TimeSpan effectiveLookahead = ComputeEffectiveLookaheadLocked();
+            needWake = isRunning &&
+                       !_pausedOnError &&
+                       _bufferedEnd < _lastPosition + effectiveLookahead &&
+                       (_mediaDuration is null || _nextChunkStart < _mediaDuration.Value);
+            wakeSignal = _wakeSignal;
         }
 
         if (isRunning)
         {
             PushOverlayIfChanged(desiredAss, overlaySequence);
+            if (needWake)
+            {
+                ReleaseSafely(wakeSignal);
+            }
         }
     }
 
-    /// <summary>Returns an immutable snapshot of currently buffered translated cues.</summary>
+    /// <summary>Returns an immutable snapshot of currently retained translated cues across cached segments.</summary>
     public IReadOnlyList<TranslatedCue> GetBufferedCuesSnapshot()
     {
         lock (_stateLock)
         {
-            return _cues.ToArray();
+            return SnapshotCuesLocked();
         }
+    }
+
+    private IReadOnlyList<TranslatedCue> SnapshotCuesLocked()
+    {
+        if (_segments.Count == 0)
+        {
+            return [];
+        }
+
+        if (_segments.Count == 1)
+        {
+            return _segments[0].Cues.ToArray();
+        }
+
+        return _segments.SelectMany(static s => s.Cues).OrderBy(static c => c.Start).ToArray();
     }
 
     /// <summary>
@@ -164,11 +266,14 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         {
             _mediaPath = mediaPath;
             _mediaDuration = mediaDuration is { } d && d > TimeSpan.Zero ? d : null;
+            _segments.Clear();
+            _activeSegment = null;
             _bufferedStart = clampedStart;
             _bufferedEnd = clampedStart;
             _nextChunkStart = clampedStart;
             _lastPosition = initialPosition < TimeSpan.Zero ? TimeSpan.Zero : initialPosition;
-            _cues = [];
+            _lastChunkElapsedMs = null;
+            _lastSeekWasCacheHit = false;
             _generation++;
             _consecutiveChunkErrors = 0;
             _pausedOnError = false;
@@ -208,7 +313,8 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             _consecutiveChunkErrors = 0;
             _pausedOnError = false;
             clearOverlaySeq = ++_overlaySequence;
-            _cues = [];
+            _segments.Clear();
+            _activeSegment = null;
             _bufferedStart = TimeSpan.Zero;
             _bufferedEnd = TimeSpan.Zero;
             _nextChunkStart = TimeSpan.Zero;
@@ -235,6 +341,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         wakeSignal?.Dispose();
 
         ForceClearOverlay(clearOverlaySeq);
+        CuesUpdated?.Invoke([]);
     }
 
     /// <summary>
@@ -258,11 +365,31 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         IReadOnlyList<TranslatedCue> existing,
         IReadOnlyList<TranslatedCue> incoming,
         TimeSpan overlapStart,
-        TimeSpan overlapEnd)
+        TimeSpan overlapEnd) =>
+        MergeAndDeduplicateCues(
+            existing,
+            incoming,
+            overlapStart,
+            overlapEnd,
+            sourceLanguage: TranslationLanguages.DefaultSourceCode,
+            targetLanguage: TranslationLanguages.DefaultTargetCode,
+            allowNativeSourceScript: false);
+
+    /// <summary>
+    /// Merges newly translated overlap chunk cues into existing cues with explicit source/target language cleaning rules.
+    /// </summary>
+    public static IReadOnlyList<TranslatedCue> MergeAndDeduplicateCues(
+        IReadOnlyList<TranslatedCue> existing,
+        IReadOnlyList<TranslatedCue> incoming,
+        TimeSpan overlapStart,
+        TimeSpan overlapEnd,
+        string? sourceLanguage,
+        string? targetLanguage,
+        bool allowNativeSourceScript = false)
     {
         if (existing.Count == 0)
         {
-            return SubtitleTextCleaner.FilterAndNormalizeCues(incoming);
+            return SubtitleTextCleaner.FilterAndNormalizeCues(incoming, sourceLanguage, targetLanguage, allowNativeSourceScript);
         }
 
         if (incoming.Count == 0)
@@ -275,7 +402,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             var combinedSimple = new List<TranslatedCue>(existing.Count + incoming.Count);
             combinedSimple.AddRange(existing);
             combinedSimple.AddRange(incoming);
-            return SubtitleTextCleaner.FilterAndNormalizeCues(combinedSimple);
+            return SubtitleTextCleaner.FilterAndNormalizeCues(combinedSimple, sourceLanguage, targetLanguage, allowNativeSourceScript);
         }
 
         TimeSpan tolerance = TimeSpan.FromMilliseconds(500);
@@ -343,7 +470,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                     merged.Add(cue);
                 }
 
-                return SubtitleTextCleaner.FilterAndNormalizeCues(merged);
+                return SubtitleTextCleaner.FilterAndNormalizeCues(merged, sourceLanguage, targetLanguage, allowNativeSourceScript);
             }
         }
 
@@ -359,16 +486,35 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             }
         }
 
+        bool isFirstKeptIncoming = true;
         foreach (TranslatedCue cue in incoming)
         {
             TimeSpan cueMid = cue.Start + TimeSpan.FromTicks(cue.Duration.Ticks / 2);
             if (cueMid > midpoint)
             {
-                merged.Add(cue);
+                TranslatedCue toAdd = cue;
+                if (isFirstKeptIncoming && merged.Count > 0)
+                {
+                    TranslatedCue tail = merged[^1];
+                    if (tail.Start >= overlapStart - tolerance &&
+                        toAdd.Start - tail.Start < TimeSpan.FromMilliseconds(600) &&
+                        toAdd.End >= tail.End)
+                    {
+                        merged.RemoveAt(merged.Count - 1);
+                        if (tail.Start < toAdd.Start)
+                        {
+                            toAdd = toAdd with { Start = tail.Start };
+                        }
+                    }
+
+                    isFirstKeptIncoming = false;
+                }
+
+                merged.Add(toAdd);
             }
         }
 
-        return SubtitleTextCleaner.FilterAndNormalizeCues(merged);
+        return SubtitleTextCleaner.FilterAndNormalizeCues(merged, sourceLanguage, targetLanguage, allowNativeSourceScript);
     }
 
     /// <inheritdoc />
@@ -381,9 +527,19 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
         await StopAsync().ConfigureAwait(false);
 
-        if (_ownsTranslator)
+        if (_ownsTranslator && _translator is not null)
         {
             await _translator.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (_ownsOcrExtractor && _ocrExtractor is not null)
+        {
+            await _ocrExtractor.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (_ownsTextTranslator && _textTranslator is not null)
+        {
+            await _textTranslator.DisposeAsync().ConfigureAwait(false);
         }
     }
 
@@ -401,6 +557,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         long overlaySequence;
         CancellationTokenSource? chunkToCancel = null;
         SemaphoreSlim? wakeSignal = null;
+        LiveTranslationMetrics? metricsToPublish = null;
 
         lock (_stateLock)
         {
@@ -410,6 +567,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             }
 
             TimeSpan threshold = _options.SeekCancelThreshold;
+            TimeSpan effectiveLookahead = ComputeEffectiveLookaheadLocked();
             bool outsideBuffered = normalizedPos < _bufferedStart - threshold ||
                                    normalizedPos > _bufferedEnd + threshold;
             bool jumped = isExplicitSeek ||
@@ -417,28 +575,53 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
             if (outsideBuffered && jumped)
             {
-                TimeSpan resetCursor = normalizedPos > _options.SeekPreRoll
-                    ? normalizedPos - _options.SeekPreRoll
-                    : TimeSpan.Zero;
+                CoveredSegment? cachedSegment = FindCoveringSegmentLocked(normalizedPos);
+                if (cachedSegment is not null)
+                {
+                    _activeSegment = cachedSegment;
+                    _bufferedStart = cachedSegment.Start;
+                    _bufferedEnd = cachedSegment.End;
+                    _nextChunkStart = ComputeResumeChunkStartLocked(cachedSegment.Start, cachedSegment.End);
+                    _generation++;
+                    _consecutiveChunkErrors = 0;
+                    _pausedOnError = false;
+                    _lastSeekWasCacheHit = true;
+                    chunkToCancel = _activeChunkCts;
+                    _activeChunkCts = null;
 
-                _generation++;
-                _consecutiveChunkErrors = 0;
-                _pausedOnError = false;
-                _cues.Clear();
-                _bufferedStart = resetCursor;
-                _bufferedEnd = resetCursor;
-                _nextChunkStart = resetCursor;
-                chunkToCancel = _activeChunkCts;
-                _activeChunkCts = null;
+                    desiredAss = FindActiveAssOverlayLocked(normalizedPos);
+                    overlaySequence = ++_overlaySequence;
+                    needWake = _bufferedEnd < normalizedPos + effectiveLookahead &&
+                               (_mediaDuration is null || _nextChunkStart < _mediaDuration.Value);
+                    metricsToPublish = SnapshotMetricsLocked();
+                }
+                else
+                {
+                    TimeSpan resetCursor = normalizedPos > _options.SeekPreRoll
+                        ? normalizedPos - _options.SeekPreRoll
+                        : TimeSpan.Zero;
 
-                overlaySequence = ++_overlaySequence;
-                needImmediateClear = true;
-                needWake = true;
+                    _activeSegment = null;
+                    _generation++;
+                    _consecutiveChunkErrors = 0;
+                    _pausedOnError = false;
+                    _lastSeekWasCacheHit = false;
+                    _bufferedStart = resetCursor;
+                    _bufferedEnd = resetCursor;
+                    _nextChunkStart = resetCursor;
+                    chunkToCancel = _activeChunkCts;
+                    _activeChunkCts = null;
+
+                    overlaySequence = ++_overlaySequence;
+                    needImmediateClear = true;
+                    needWake = true;
+                    metricsToPublish = SnapshotMetricsLocked();
+                }
             }
             else
             {
                 bool needsMoreBuffer = !_pausedOnError &&
-                                       _bufferedEnd < normalizedPos + _options.LookaheadBuffer &&
+                                       _bufferedEnd < normalizedPos + effectiveLookahead &&
                                        (_mediaDuration is null || _nextChunkStart < _mediaDuration.Value);
                 if (needsMoreBuffer)
                 {
@@ -467,6 +650,11 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             PushOverlayIfChanged(desiredAss, overlaySequence);
         }
 
+        if (metricsToPublish is not null)
+        {
+            MetricsUpdated?.Invoke(metricsToPublish);
+        }
+
         if (needWake)
         {
             ReleaseSafely(wakeSignal);
@@ -480,6 +668,14 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             string mediaPath;
             TimeSpan chunkStart;
             TimeSpan chunkDuration;
+            bool isFinalChunk;
+            int? audioStreamIndex;
+            bool speechFilter;
+            bool enhancedVoiceFilter;
+            string sourceLanguage;
+            string targetLanguage;
+            bool stage1IsNative;
+            string? glossaryPrompt;
             long generation;
             CancellationTokenSource? chunkCts = null;
             bool shouldWait = false;
@@ -491,8 +687,9 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                     break;
                 }
 
+                TimeSpan effectiveLookahead = ComputeEffectiveLookaheadLocked();
                 bool reachedEof = _mediaDuration is { } dur && _nextChunkStart >= dur;
-                bool bufferSatisfied = _bufferedEnd >= _lastPosition + _options.LookaheadBuffer;
+                bool bufferSatisfied = _bufferedEnd >= _lastPosition + effectiveLookahead;
 
                 if (_pausedOnError || reachedEof || bufferSatisfied)
                 {
@@ -500,13 +697,27 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                     mediaPath = string.Empty;
                     chunkStart = TimeSpan.Zero;
                     chunkDuration = TimeSpan.Zero;
+                    isFinalChunk = false;
+                    audioStreamIndex = null;
+                    speechFilter = false;
+                    enhancedVoiceFilter = false;
+                    sourceLanguage = TranslationLanguages.DefaultSourceCode;
+                    targetLanguage = TranslationLanguages.DefaultTargetCode;
+                    stage1IsNative = false;
+                    glossaryPrompt = null;
                     generation = _generation;
                 }
                 else
                 {
                     mediaPath = _mediaPath;
                     chunkStart = _nextChunkStart;
-                    chunkDuration = _options.ChunkDuration;
+                    bool isInitialChunk = _bufferedEnd <= _bufferedStart;
+                    chunkDuration = isInitialChunk &&
+                                    _options.InitialChunkDuration is { } initDur &&
+                                    initDur < _options.ChunkDuration
+                        ? initDur
+                        : _options.ChunkDuration;
+                    isFinalChunk = false;
                     if (_mediaDuration is { } totalDur)
                     {
                         TimeSpan remaining = totalDur - chunkStart;
@@ -514,8 +725,17 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                         {
                             chunkDuration = remaining;
                         }
+
+                        isFinalChunk = chunkStart + chunkDuration >= totalDur;
                     }
 
+                    audioStreamIndex = _options.AudioStreamIndex;
+                    speechFilter = _options.SpeechFilter;
+                    enhancedVoiceFilter = _options.EnhancedVoiceFilter;
+                    sourceLanguage = TranslationLanguages.NormalizeSourceLanguage(_options.SourceLanguage);
+                    targetLanguage = TranslationLanguages.NormalizeTargetLanguage(_options.TargetLanguage);
+                    stage1IsNative = _options.Stage1IsNativeTranscript;
+                    glossaryPrompt = _options.GlossaryPrompt;
                     generation = _generation;
                     chunkCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCt);
                     _activeChunkCts = chunkCts;
@@ -538,18 +758,159 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
             try
             {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
                 CancellationToken chunkToken = chunkCts!.Token;
-                float[] pcm = await _audioExtractor
-                    .ExtractPcm16kMonoAsync(mediaPath, chunkStart, chunkDuration, chunkToken)
-                    .ConfigureAwait(false);
 
-                IReadOnlyList<TranslatedCue> chunkCues = await _translator
-                    .TranslateChunkAsync(pcm, chunkStart, chunkToken)
-                    .ConfigureAwait(false);
+                TimeSpan preChunkBufferedEnd;
+                List<TranslatedCue> baseCuesSnapshot;
+                lock (_stateLock)
+                {
+                    preChunkBufferedEnd = _bufferedEnd > chunkStart ? _bufferedEnd : chunkStart;
+                    baseCuesSnapshot = _activeSegment is not null ? [.. _activeSegment.Cues] : [];
+                }
+
+                var chunkPartialAccumulated = new List<TranslatedCue>();
+                bool lastStage2Fallback = false;
+
+                async Task OnPartialSegmentAsync(IReadOnlyList<TranslatedCue> partialCues)
+                {
+                    if (partialCues.Count == 0 || sessionCt.IsCancellationRequested || chunkToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    List<string> contextLines = CollectRecentContextLines(baseCuesSnapshot, chunkPartialAccumulated, maxLines: 8);
+                    (IReadOnlyList<TranslatedCue> translatedPartial, bool fallbackUsed) =
+                        await TranslateCuesIfNeededAsync(
+                            partialCues,
+                            contextLines,
+                            sourceLanguage,
+                            targetLanguage,
+                            stage1IsNative,
+                            glossaryPrompt,
+                            chunkToken).ConfigureAwait(false);
+
+                    if (translatedPartial.Count == 0 || sessionCt.IsCancellationRequested || chunkToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    lastStage2Fallback = fallbackUsed;
+                    chunkPartialAccumulated.AddRange(translatedPartial);
+
+                    string? partialAss = null;
+                    long partialSeq = 0;
+                    bool applyPartial = false;
+                    IReadOnlyList<TranslatedCue>? partialCuesSnapshot = null;
+
+                    lock (_stateLock)
+                    {
+                        if (!sessionCt.IsCancellationRequested &&
+                            !chunkToken.IsCancellationRequested &&
+                            generation == _generation)
+                        {
+                            TimeSpan maxCueEnd = translatedPartial.Max(static c => c.End);
+                            CoveredSegment segment = EnsureActiveSegmentLocked(chunkStart, maxCueEnd > chunkStart ? maxCueEnd : chunkStart);
+                            segment.Cues = MergeAndDeduplicateCues(
+                                baseCuesSnapshot,
+                                chunkPartialAccumulated,
+                                chunkStart,
+                                preChunkBufferedEnd,
+                                sourceLanguage,
+                                targetLanguage,
+                                allowNativeSourceScript: stage1IsNative && fallbackUsed).ToList();
+
+                            if (maxCueEnd > segment.End)
+                            {
+                                segment.End = maxCueEnd;
+                            }
+
+                            _bufferedStart = segment.Start;
+                            if (segment.End > _bufferedEnd)
+                            {
+                                _bufferedEnd = segment.End;
+                            }
+
+                            PruneSegmentsIfNeededLocked();
+                            partialAss = FindActiveAssOverlayLocked(_lastPosition);
+                            partialSeq = ++_overlaySequence;
+                            applyPartial = true;
+                            if (CuesUpdated is not null)
+                            {
+                                partialCuesSnapshot = SnapshotCuesLocked();
+                            }
+                        }
+                    }
+
+                    if (applyPartial)
+                    {
+                        PushOverlayIfChanged(partialAss, partialSeq);
+                    }
+
+                    if (partialCuesSnapshot is not null)
+                    {
+                        CuesUpdated?.Invoke(partialCuesSnapshot);
+                    }
+                }
+
+                IReadOnlyList<TranslatedCue> rawChunkCues;
+                if (_ocrExtractor is not null)
+                {
+                    OcrChunkExtractionResult ocrResult = await _ocrExtractor
+                        .ExtractCuesFromChunkAsync(mediaPath, chunkStart, chunkDuration, isFinalChunk, chunkToken)
+                        .ConfigureAwait(false);
+
+                    if (ocrResult.HitEndOfMedia)
+                    {
+                        MarkUnknownDurationEof(chunkCts, sessionCt, chunkToken, generation, chunkStart);
+                        continue;
+                    }
+
+                    rawChunkCues = ocrResult.Cues;
+                }
+                else
+                {
+                    float[] pcm = enhancedVoiceFilter
+                        ? await _audioExtractor!
+                            .ExtractPcm16kMonoAsync(mediaPath, chunkStart, chunkDuration, audioStreamIndex, speechFilter, enhancedVoiceFilter, chunkToken)
+                            .ConfigureAwait(false)
+                        : audioStreamIndex.HasValue || speechFilter
+                            ? await _audioExtractor!
+                                .ExtractPcm16kMonoAsync(mediaPath, chunkStart, chunkDuration, audioStreamIndex, speechFilter, chunkToken)
+                                .ConfigureAwait(false)
+                            : await _audioExtractor!
+                                .ExtractPcm16kMonoAsync(mediaPath, chunkStart, chunkDuration, chunkToken)
+                                .ConfigureAwait(false);
+
+                    if (pcm.Length == 0)
+                    {
+                        MarkUnknownDurationEof(chunkCts, sessionCt, chunkToken, generation, chunkStart);
+                        continue;
+                    }
+
+                    rawChunkCues = _translator is IStreamingChineseSpeechTranslator streaming
+                        ? await streaming.TranslateChunkStreamingAsync(pcm, chunkStart, OnPartialSegmentAsync, isFinalChunk, chunkToken).ConfigureAwait(false)
+                        : await _translator!.TranslateChunkAsync(pcm, chunkStart, chunkToken).ConfigureAwait(false);
+                }
+
+                List<string> chunkContextLines = CollectRecentContextLines(baseCuesSnapshot, [], maxLines: 8);
+                (IReadOnlyList<TranslatedCue> chunkCues, bool finalFallbackUsed) =
+                    await TranslateCuesIfNeededAsync(
+                        rawChunkCues,
+                        chunkContextLines,
+                        sourceLanguage,
+                        targetLanguage,
+                        stage1IsNative,
+                        glossaryPrompt,
+                        chunkToken).ConfigureAwait(false);
+                bool allowNativeChunkFallback = stage1IsNative && (finalFallbackUsed || lastStage2Fallback);
+                sw.Stop();
 
                 string? desiredAss = null;
                 long overlaySequence = 0;
                 bool applyOverlay = false;
+                LiveTranslationMetrics? metricsToPublish = null;
+                IReadOnlyList<TranslatedCue>? finalCuesSnapshot = null;
 
                 lock (_stateLock)
                 {
@@ -564,20 +925,39 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                     {
                         _consecutiveChunkErrors = 0;
                         _pausedOnError = false;
+                        _lastChunkElapsedMs = sw.Elapsed.TotalMilliseconds;
 
                         TimeSpan chunkEnd = chunkStart + chunkDuration;
                         TimeSpan overlapStart = chunkStart;
-                        TimeSpan overlapEnd = _bufferedEnd > chunkStart ? _bufferedEnd : chunkStart;
+                        TimeSpan overlapEnd = preChunkBufferedEnd;
 
-                        _cues = MergeAndDeduplicateCues(_cues, chunkCues, overlapStart, overlapEnd).ToList();
-                        if (chunkEnd > _bufferedEnd)
+                        CoveredSegment segment = EnsureActiveSegmentLocked(chunkStart, chunkEnd);
+                        segment.Cues = MergeAndDeduplicateCues(
+                            baseCuesSnapshot,
+                            chunkCues,
+                            overlapStart,
+                            overlapEnd,
+                            sourceLanguage,
+                            targetLanguage,
+                            allowNativeSourceScript: allowNativeChunkFallback).ToList();
+                        if (chunkEnd > segment.End)
                         {
-                            _bufferedEnd = chunkEnd;
+                            segment.End = chunkEnd;
                         }
 
-                        if (_mediaDuration is { } dur && chunkEnd >= dur)
+                        CoalesceOverlappingSegmentsLocked(segment);
+
+                        _bufferedStart = segment.Start;
+                        _bufferedEnd = segment.End;
+
+                        if (_mediaDuration is { } dur && segment.End >= dur)
                         {
                             _nextChunkStart = dur;
+                        }
+                        else if (segment.End > chunkEnd + TimeSpan.FromMilliseconds(500))
+                        {
+                            // Coalesced with a future cached segment: continue from end of cached span minus overlap.
+                            _nextChunkStart = ComputeResumeChunkStartLocked(segment.Start, segment.End);
                         }
                         else
                         {
@@ -587,15 +967,31 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                             _nextChunkStart = chunkStart + stride;
                         }
 
+                        PruneSegmentsIfNeededLocked();
                         desiredAss = FindActiveAssOverlayLocked(_lastPosition);
                         overlaySequence = ++_overlaySequence;
                         applyOverlay = true;
+                        metricsToPublish = SnapshotMetricsLocked();
+                        if (CuesUpdated is not null)
+                        {
+                            finalCuesSnapshot = SnapshotCuesLocked();
+                        }
                     }
                 }
 
                 if (applyOverlay)
                 {
                     PushOverlayIfChanged(desiredAss, overlaySequence);
+                }
+
+                if (metricsToPublish is not null)
+                {
+                    MetricsUpdated?.Invoke(metricsToPublish);
+                }
+
+                if (finalCuesSnapshot is not null)
+                {
+                    CuesUpdated?.Invoke(finalCuesSnapshot);
                 }
             }
             catch (OperationCanceledException) when (!sessionCt.IsCancellationRequested)
@@ -650,22 +1046,233 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         }
     }
 
-    private string? FindActiveAssOverlayLocked(TimeSpan position)
+    private void MarkUnknownDurationEof(
+        CancellationTokenSource? chunkCts,
+        CancellationToken sessionCt,
+        CancellationToken chunkToken,
+        long generation,
+        TimeSpan chunkStart)
     {
-        foreach (TranslatedCue cue in _cues)
+        lock (_stateLock)
         {
-            if (cue.Contains(position))
+            if (ReferenceEquals(_activeChunkCts, chunkCts))
             {
-                string formatted = SubtitleTextCleaner.FormatAssDialogueEvent(
-                    cue,
-                    _options.FontSize,
-                    _options.SubColor,
-                    _options.MaxCharsPerLine);
-                return formatted.Length > 0 ? formatted : null;
+                _activeChunkCts = null;
+            }
+
+            if (!sessionCt.IsCancellationRequested &&
+                !chunkToken.IsCancellationRequested &&
+                generation == _generation &&
+                _mediaDuration is null &&
+                chunkStart > TimeSpan.Zero)
+            {
+                _mediaDuration = chunkStart;
+                _nextChunkStart = chunkStart;
+                _bufferedEnd = chunkStart > _bufferedEnd ? chunkStart : _bufferedEnd;
+                if (_activeSegment is not null && chunkStart > _activeSegment.End)
+                {
+                    _activeSegment.End = chunkStart;
+                }
+            }
+        }
+    }
+
+    private TimeSpan ComputeEffectiveLookaheadLocked()
+    {
+        double speedScale = double.IsFinite(_options.PlaybackSpeed)
+            ? Math.Clamp(_options.PlaybackSpeed, 1.0, 2.5)
+            : 1.0;
+        double scaledSeconds = Math.Clamp(_options.LookaheadBuffer.TotalSeconds * speedScale, 5.0, 90.0);
+        return TimeSpan.FromSeconds(scaledSeconds);
+    }
+
+    private CoveredSegment? FindCoveringSegmentLocked(TimeSpan position)
+    {
+        foreach (CoveredSegment seg in _segments)
+        {
+            if (position >= seg.Start && position < seg.End && seg.End > seg.Start)
+            {
+                return seg;
             }
         }
 
         return null;
+    }
+
+    private TimeSpan ComputeResumeChunkStartLocked(TimeSpan segmentStart, TimeSpan segmentEnd)
+    {
+        if (_mediaDuration is { } dur && segmentEnd >= dur)
+        {
+            return dur;
+        }
+
+        TimeSpan overlap = _options.ChunkOverlap;
+        return segmentEnd - segmentStart > overlap ? segmentEnd - overlap : segmentStart;
+    }
+
+    private CoveredSegment EnsureActiveSegmentLocked(TimeSpan defaultStart, TimeSpan defaultEnd)
+    {
+        if (_activeSegment is not null)
+        {
+            return _activeSegment;
+        }
+
+        TimeSpan start = _bufferedStart < defaultStart ? _bufferedStart : defaultStart;
+        TimeSpan end = defaultEnd > start ? defaultEnd : start;
+        var created = new CoveredSegment(start, end, []);
+
+        int insertIndex = 0;
+        while (insertIndex < _segments.Count && _segments[insertIndex].Start < start)
+        {
+            insertIndex++;
+        }
+
+        _segments.Insert(insertIndex, created);
+        _activeSegment = created;
+        return created;
+    }
+
+    private void CoalesceOverlappingSegmentsLocked(CoveredSegment active)
+    {
+        int activeIndex = _segments.IndexOf(active);
+        if (activeIndex < 0)
+        {
+            return;
+        }
+
+        TimeSpan seamTolerance = TimeSpan.FromMilliseconds(500);
+        while (activeIndex + 1 < _segments.Count)
+        {
+            CoveredSegment next = _segments[activeIndex + 1];
+            if (active.End + seamTolerance < next.Start)
+            {
+                break;
+            }
+
+            TimeSpan overlapStart = next.Start > seamTolerance ? next.Start - seamTolerance : TimeSpan.Zero;
+            TimeSpan overlapEnd = active.End + seamTolerance;
+            bool allowNativeFallback = _options.Stage1IsNativeTranscript && !string.IsNullOrEmpty(_secondaryWarning);
+            active.Cues = MergeAndDeduplicateCues(
+                active.Cues,
+                next.Cues,
+                overlapStart,
+                overlapEnd,
+                _options.SourceLanguage,
+                _options.TargetLanguage,
+                allowNativeFallback).ToList();
+            if (next.End > active.End)
+            {
+                active.End = next.End;
+            }
+
+            _segments.RemoveAt(activeIndex + 1);
+        }
+    }
+
+    private void PruneSegmentsIfNeededLocked()
+    {
+        if (_segments.Count <= MaxRetainedSegments && CountTotalCuesLocked() <= MaxRetainedCues)
+        {
+            return;
+        }
+
+        while ((_segments.Count > MaxRetainedSegments || CountTotalCuesLocked() > MaxRetainedCues) && _segments.Count > 1)
+        {
+            int farthestIdx = -1;
+            double farthestDistance = -1.0;
+
+            for (int i = 0; i < _segments.Count; i++)
+            {
+                CoveredSegment seg = _segments[i];
+                if (ReferenceEquals(seg, _activeSegment))
+                {
+                    continue;
+                }
+
+                TimeSpan mid = seg.Start + TimeSpan.FromTicks((seg.End - seg.Start).Ticks / 2);
+                double dist = Math.Abs((mid - _lastPosition).TotalSeconds);
+                if (dist > farthestDistance)
+                {
+                    farthestDistance = dist;
+                    farthestIdx = i;
+                }
+            }
+
+            if (farthestIdx < 0)
+            {
+                break;
+            }
+
+            _segments.RemoveAt(farthestIdx);
+        }
+    }
+
+    private int CountTotalCuesLocked()
+    {
+        int total = 0;
+        foreach (CoveredSegment seg in _segments)
+        {
+            total += seg.Cues.Count;
+        }
+
+        return total;
+    }
+
+    private LiveTranslationMetrics SnapshotMetricsLocked() =>
+        new(_bufferedStart, _bufferedEnd, _lastChunkElapsedMs, _segments.Count, _lastSeekWasCacheHit);
+
+    private string? FindActiveAssOverlayLocked(TimeSpan position)
+    {
+        TimeSpan effectivePosition = position - _options.TimingOffset;
+
+        if (_activeSegment is not null &&
+            TryFormatSegmentCueLocked(_activeSegment, effectivePosition, out string? activeAss))
+        {
+            return activeAss;
+        }
+
+        foreach (CoveredSegment seg in _segments)
+        {
+            if (ReferenceEquals(seg, _activeSegment) || effectivePosition < seg.Start || effectivePosition >= seg.End)
+            {
+                continue;
+            }
+
+            if (TryFormatSegmentCueLocked(seg, effectivePosition, out string? cachedAss))
+            {
+                return cachedAss;
+            }
+        }
+
+        return null;
+    }
+
+    private bool TryFormatSegmentCueLocked(CoveredSegment segment, TimeSpan position, out string? assOverlay)
+    {
+        foreach (TranslatedCue cue in segment.Cues)
+        {
+            if (!cue.Contains(position))
+            {
+                continue;
+            }
+
+            string formatted = SubtitleTextCleaner.FormatAssDialogueEvent(
+                cue,
+                _options.FontSize,
+                _options.SubColor,
+                _options.MaxCharsPerLine,
+                _options.SubFontName,
+                _options.SubPositionTop,
+                _options.SubBackgroundBox,
+                _options.SubMarginVertical,
+                _options.OverlayResX,
+                _options.OverlayResY);
+            assOverlay = formatted.Length > 0 ? formatted : null;
+            return true;
+        }
+
+        assOverlay = null;
+        return false;
     }
 
     private void PushOverlayIfChanged(string? desiredAss, long overlaySequence)
@@ -756,7 +1363,39 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             return false;
         }
 
-        return ComputeTextSimilarity(left.EnglishText, right.EnglishText) >= 0.65;
+        if (ComputeTextSimilarity(left.EnglishText, right.EnglishText) >= 0.65)
+        {
+            return true;
+        }
+
+        string a = SubtitleTextCleaner.NormalizeComparisonKey(left.EnglishText);
+        string b = SubtitleTextCleaner.NormalizeComparisonKey(right.EnglishText);
+        return IsMultiWordPrefixMatch(a, b);
+    }
+
+    private static bool IsMultiWordPrefixMatch(string a, string b)
+    {
+        if (a.Length == 0 || b.Length == 0)
+        {
+            return false;
+        }
+
+        (string shorter, string longer) = a.Length <= b.Length ? (a, b) : (b, a);
+        int spaceCount = 0;
+        foreach (char ch in shorter)
+        {
+            if (ch == ' ')
+            {
+                spaceCount++;
+            }
+        }
+
+        if (spaceCount < 1 || !longer.StartsWith(shorter, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return longer.Length == shorter.Length || longer[shorter.Length] == ' ';
     }
 
     internal static double ComputeTextSimilarity(string first, string second)
@@ -806,10 +1445,130 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         return prev[b.Length];
     }
 
+    private static List<string> CollectRecentContextLines(
+        IReadOnlyList<TranslatedCue> baseCues,
+        IReadOnlyList<TranslatedCue> partialCues,
+        int maxLines)
+    {
+        var context = new List<string>(maxLines);
+        int total = baseCues.Count + partialCues.Count;
+        int start = Math.Max(0, total - maxLines);
+        for (int i = start; i < total; i++)
+        {
+            TranslatedCue cue = i < baseCues.Count
+                ? baseCues[i]
+                : partialCues[i - baseCues.Count];
+            if (!string.IsNullOrWhiteSpace(cue.EnglishText))
+            {
+                string translated = cue.EnglishText.Trim();
+                if (!string.IsNullOrWhiteSpace(cue.RawChineseText) &&
+                    !string.Equals(cue.RawChineseText.Trim(), translated, StringComparison.Ordinal))
+                {
+                    context.Add($"{cue.RawChineseText.Trim()} -> {translated}");
+                }
+                else
+                {
+                    context.Add(translated);
+                }
+            }
+        }
+
+        return context;
+    }
+
+    private async Task<(IReadOnlyList<TranslatedCue> Cues, bool FallbackUsed)> TranslateCuesIfNeededAsync(
+        IReadOnlyList<TranslatedCue> cues,
+        IReadOnlyList<string> contextLines,
+        string sourceLanguage,
+        string targetLanguage,
+        bool stage1IsNative,
+        string? glossaryPrompt,
+        CancellationToken ct)
+    {
+        if (cues.Count == 0 ||
+            _textTranslator is null ||
+            (!stage1IsNative && TranslationLanguages.IsEnglishTarget(targetLanguage)))
+        {
+            return (cues, false);
+        }
+
+        // Preserve Stage-1 native or English pivot line in RawChineseText while overwriting display text with Stage-2 output.
+        string effectiveSource = stage1IsNative
+            ? (string.Equals(sourceLanguage, "auto", StringComparison.OrdinalIgnoreCase) &&
+               _translator is WhisperChineseTranslator { LastDetectedLanguage: { Length: > 0 } detected }
+                ? detected
+                : sourceLanguage)
+            : TranslationLanguages.DefaultTargetCode;
+
+        if (string.Equals(effectiveSource, targetLanguage, StringComparison.OrdinalIgnoreCase))
+        {
+            return (cues, false);
+        }
+
+        var rawLines = new string[cues.Count];
+        for (int i = 0; i < cues.Count; i++)
+        {
+            rawLines[i] = cues[i].EnglishText;
+        }
+
+        try
+        {
+            IReadOnlyList<string> translated = await _textTranslator.TranslateBatchAsync(
+                rawLines,
+                effectiveSource,
+                targetLanguage,
+                contextLines,
+                glossaryPrompt,
+                ct).ConfigureAwait(false);
+
+            var updated = new List<TranslatedCue>(cues.Count);
+            for (int i = 0; i < cues.Count; i++)
+            {
+                string originalStage1 = cues[i].RawChineseText ?? cues[i].EnglishText;
+                string translatedLine = i < translated.Count && !string.IsNullOrWhiteSpace(translated[i])
+                    ? translated[i].Trim()
+                    : cues[i].EnglishText;
+                updated.Add(cues[i] with { EnglishText = translatedLine, RawChineseText = originalStage1 });
+            }
+
+            IReadOnlyList<TranslatedCue> normalized = SubtitleTextCleaner.FilterAndNormalizeCues(
+                updated,
+                effectiveSource,
+                targetLanguage,
+                allowNativeSourceScript: false);
+
+            UpdateSecondaryWarning(null);
+            return (normalized, false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            UpdateSecondaryWarning($"Stage-2 offline ({ex.Message})");
+            return (cues, true);
+        }
+    }
+
+    private void UpdateSecondaryWarning(string? warning)
+    {
+        string? prev = Interlocked.Exchange(ref _secondaryWarning, warning);
+        if (!string.Equals(prev, warning, StringComparison.Ordinal))
+        {
+            SecondaryStatusChanged?.Invoke(warning);
+        }
+    }
+
     private static LiveTranslationOptions ValidateOptions(LiveTranslationOptions options)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(options.OverlayId);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.ChunkDuration, TimeSpan.Zero);
+        if (options.InitialChunkDuration is { } initDur)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(initDur, TimeSpan.Zero);
+        }
+
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ChunkOverlap, TimeSpan.Zero);
         if (options.ChunkOverlap >= options.ChunkDuration)
         {
@@ -822,6 +1581,12 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.OverlayResX, 0);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.OverlayResY, 0);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxCharsPerLine, 8);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.SubMarginVertical);
+        if (!double.IsFinite(options.PlaybackSpeed) || options.PlaybackSpeed <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "PlaybackSpeed must be positive and finite.");
+        }
+
         return options;
     }
 

@@ -77,14 +77,26 @@ public sealed class SettingsViewModelTests
         vm.SelectedTranslationModel = TranslationModelOption.LargeModelFileName;
         vm.TranslationUseVulkan = false;
         vm.SubFontSize = 36;
+        vm.SubFontName = "Segoe UI";
+        vm.SubColor = "#FFFFFF00";
+        vm.SubPositionTop = true;
+        vm.SubBackgroundBox = true;
         vm.TranslationLookaheadSeconds = 28;
+        vm.TranslationKeepEnabledAcrossVideos = true;
+        vm.TranslationSpeechFilter = false;
         vm.ConfirmBeforeMove = true;
 
         var reloaded = new ConfigService(configPath).GetSnapshot();
         reloaded.TranslationModel.Should().Be(TranslationModelOption.LargeModelFileName);
         reloaded.TranslationUseVulkan.Should().BeFalse();
         reloaded.SubFontSize.Should().Be(36);
+        reloaded.SubFontName.Should().Be("Segoe UI");
+        reloaded.SubColor.Should().Be("#FFFFFF00");
+        reloaded.SubPositionTop.Should().BeTrue();
+        reloaded.SubBackgroundBox.Should().BeTrue();
         reloaded.TranslationLookaheadSeconds.Should().Be(28);
+        reloaded.TranslationKeepEnabledAcrossVideos.Should().BeTrue();
+        reloaded.TranslationSpeechFilter.Should().BeFalse();
         reloaded.ConfirmBeforeMove.Should().BeTrue();
 
         reloaded.WindowLeft.Should().Be(140);
@@ -296,5 +308,89 @@ public sealed class SettingsViewModelTests
         {
             Registry.CurrentUser.DeleteSubKeyTree(tempSubKey, throwOnMissingSubKey: false);
         }
+    }
+
+    [Fact]
+    public void ExtendedTranslationAndAudioSettings_PersistAndClampCorrectly()
+    {
+        using var scope = new TempTestScope();
+        var configPath = Path.Combine(scope.RootDir, "config.json");
+        var config = new ConfigService(configPath);
+        var modelManager = new WhisperModelManager(scope.CreateSubDir("models"));
+
+        using var vm = new SettingsViewModel(config, modelManager);
+        vm.SubMarginVertical = 999; // clamped to 300
+        vm.TranslationTimingOffsetMs = -9000; // clamped to -5000
+        vm.TranslationGlossaryPrompt = "  Qiu Yu,\r\n  中文\t Jiang Lin  ";
+        vm.TranslationEnhancedAudio = true;
+        vm.DialogueNormalize = true;
+
+        var snap = config.GetSnapshot();
+        snap.SubMarginVertical.Should().Be(300);
+        snap.TranslationTimingOffsetMs.Should().Be(-5000);
+        snap.TranslationGlossaryPrompt.Should().Be("Qiu Yu, 中文 Jiang Lin");
+        snap.TranslationEnhancedAudio.Should().BeTrue();
+        snap.DialogueNormalize.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task TestLlmCommand_ValidatesEndpointAndSurfacesResultOrFailure()
+    {
+        using var scope = new TempTestScope();
+        var config = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        var modelManager = new WhisperModelManager(scope.CreateSubDir("models"));
+        bool shouldFail = false;
+
+        using var vm = new SettingsViewModel(
+            config,
+            modelManager,
+            testLlmFunc: (endpoint, model, _, tgt, _) =>
+            {
+                if (shouldFail)
+                {
+                    throw new HttpRequestException("HTTP 404: models/bad-model is not found");
+                }
+
+                return Task.FromResult($"LLM ({model}) [{tgt}] -> \"Damn it if I speak out now\"");
+            });
+
+        vm.TestLlmCommand.Execute(null);
+        await vm.ActiveLlmTestTask!;
+        vm.LlmTestStatusText.Should().StartWith("Enter an LLM Endpoint first");
+
+        vm.TranslationLlmEndpoint = "https://generativelanguage.googleapis.com";
+        vm.TranslationLlmModel = "gemini-2.5-flash";
+        vm.TranslationTargetLanguage = "en";
+        vm.TestLlmCommand.Execute(null);
+        await vm.ActiveLlmTestTask!;
+        vm.LlmTestStatusText.Should().StartWith("OK (").And.Contain("Damn it if I speak out now");
+
+        shouldFail = true;
+        vm.TestLlmCommand.Execute(null);
+        await vm.ActiveLlmTestTask!;
+        vm.LlmTestStatusText.Should().Be("Failed: HTTP 404: models/bad-model is not found");
+        vm.IsTestingLlm.Should().BeFalse();
+    }
+
+    [Fact]
+    public void LlmKeyPoolSummary_ReflectsUniqueMultiKeyPoolCountAndPersistsMultilineKeys()
+    {
+        using var scope = new TempTestScope();
+        var configPath = Path.Combine(scope.RootDir, "config.json");
+        var config = new ConfigService(configPath);
+        var modelManager = new WhisperModelManager(scope.CreateSubDir("models"));
+
+        using var vm = new SettingsViewModel(config, modelManager);
+        vm.LlmKeyPoolSummary.Should().StartWith("0 keys entered");
+
+        vm.TranslationLlmKey = "key-one";
+        vm.LlmKeyPoolSummary.Should().StartWith("1 key active");
+
+        vm.TranslationLlmKey = "key-one\r\nkey-two, key-three; key-one";
+        vm.LlmKeyPoolSummary.Should().StartWith("3 keys configured");
+
+        var reloaded = new ConfigService(configPath).GetSnapshot();
+        LlmDialogueTextTranslator.ParseApiKeys(reloaded.TranslationLlmKey)
+            .Should().Equal("key-one", "key-two", "key-three");
     }
 }

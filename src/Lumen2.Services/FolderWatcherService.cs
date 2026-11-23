@@ -55,6 +55,35 @@ public sealed class FolderWatcherService : IDisposable
     }
 
     /// <summary>
+    /// Replaces any existing watchers so only <paramref name="folderPath"/> is actively watched.
+    /// </summary>
+    public void WatchSingleFolder(string folderPath, bool includeSubdirectories = false)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
+        {
+            UnwatchAll();
+            return;
+        }
+
+        string normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folderPath));
+        List<string> staleFolders;
+        lock (_lock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            staleFolders = _watchers.Keys
+                .Where(k => !string.Equals(k, normalized, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        foreach (var stale in staleFolders)
+        {
+            UnwatchFolder(stale);
+        }
+
+        WatchFolder(normalized, includeSubdirectories);
+    }
+
+    /// <summary>
     /// Starts watching <paramref name="folderPath"/> for new or renamed supported media files.
     /// </summary>
     public void WatchFolder(string folderPath, bool includeSubdirectories = true)

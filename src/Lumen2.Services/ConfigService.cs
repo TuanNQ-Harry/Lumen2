@@ -159,6 +159,17 @@ public sealed class ConfigService
             clone.TranslationModel = TranslationModelOption.DefaultModelFileName;
         }
 
+        if (!Enum.IsDefined(clone.TranslationInputMode))
+        {
+            clone.TranslationInputMode = TranslationInputMode.SpeechWhisper;
+        }
+
+        clone.TranslationSourceLanguage = TranslationLanguages.NormalizeSourceLanguage(clone.TranslationSourceLanguage);
+        clone.TranslationTargetLanguage = TranslationLanguages.NormalizeTargetLanguage(clone.TranslationTargetLanguage);
+        clone.TranslationLlmEndpoint = clone.TranslationLlmEndpoint?.Trim() ?? string.Empty;
+        clone.TranslationLlmModel = clone.TranslationLlmModel?.Trim() ?? string.Empty;
+        clone.TranslationLlmKey = clone.TranslationLlmKey?.Trim() ?? string.Empty;
+
         return clone;
     }
 

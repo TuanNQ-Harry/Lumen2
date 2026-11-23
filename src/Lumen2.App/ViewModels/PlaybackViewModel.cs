@@ -35,6 +35,9 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
     private double _audioDelay;
     private double? _abLoopStart;
     private double? _abLoopEnd;
+    private int _videoRotateDegrees;
+    private bool _isCroppedFill;
+    private bool _isDialogueNormalized;
     private string _currentMediaPath = string.Empty;
 
     /// <summary>Creates a PlaybackViewModel backed by <paramref name="engine"/> and shared <paramref name="configService"/>.</summary>
@@ -51,6 +54,7 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
         _configService = configService;
         _perfLog = perfLog;
         _uiDispatch = uiDispatch;
+        _isDialogueNormalized = _configService.GetSnapshot().DialogueNormalize;
 
         WireEngineEvents();
         _configService.ConfigChanged += OnConfigChanged;
@@ -70,6 +74,10 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
         DecreaseSubDelayCommand = new RelayCommand(() => AdjustSubDelay(-0.1));
         IncreaseAudioDelayCommand = new RelayCommand(() => AdjustAudioDelay(0.1));
         DecreaseAudioDelayCommand = new RelayCommand(() => AdjustAudioDelay(-0.1));
+        ResetDelaysCommand = new RelayCommand(ResetDelays);
+        RotateVideoCommand = new RelayCommand(RotateVideoClockwise);
+        ToggleCropFillCommand = new RelayCommand(ToggleCropFill);
+        ToggleDialogueNormalizeCommand = new RelayCommand(ToggleDialogueNormalize);
         ScreenshotCommand = new RelayCommand(() => _engine.Screenshot());
         ToggleAbLoopCommand = new RelayCommand(ToggleAbLoop);
     }
@@ -85,6 +93,12 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
 
     /// <summary>Raised when the engine finishes opening a media item.</summary>
     public event Action? MediaLoaded;
+
+    /// <summary>Raised when the active audio track (<c>aid</c>) changes.</summary>
+    public event Action<long>? AudioTrackChanged;
+
+    /// <summary>Raised when active video dimensions (width, height) are observed.</summary>
+    public event Action<int, int>? VideoSizeChanged;
 
     /// <summary>Underlying playback engine.</summary>
     public IMediaPlaybackEngine Engine => _engine;
@@ -255,6 +269,33 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
     /// <summary>Cycles A -> A-B -> Clear loop markers.</summary>
     public ICommand ToggleAbLoopCommand { get; }
 
+    /// <summary>Resets subtitle and audio timing delays to 0 seconds.</summary>
+    public ICommand ResetDelaysCommand { get; }
+
+    /// <summary>Rotates active video clockwise in 90-degree steps.</summary>
+    public ICommand RotateVideoCommand { get; }
+
+    /// <summary>Toggles between fit-inside and cropped fill (<c>panscan = 1.0</c>).</summary>
+    public ICommand ToggleCropFillCommand { get; }
+
+    /// <summary>Toggles dynamic dialogue normalization (<c>dynaudnorm</c>).</summary>
+    public ICommand ToggleDialogueNormalizeCommand { get; }
+
+    /// <summary>Current cumulative subtitle delay adjustment in seconds.</summary>
+    public double SubtitleDelay => _subtitleDelay;
+
+    /// <summary>Current cumulative audio delay adjustment in seconds.</summary>
+    public double AudioDelay => _audioDelay;
+
+    /// <summary>Current clockwise video rotation angle in degrees (<c>0, 90, 180, 270</c>).</summary>
+    public int VideoRotateDegrees => _videoRotateDegrees;
+
+    /// <summary>True when video pan-and-scan crop-to-fill is enabled.</summary>
+    public bool IsCroppedFill => _isCroppedFill;
+
+    /// <summary>True when dynamic dialogue audio normalization is enabled.</summary>
+    public bool IsDialogueNormalized => _isDialogueNormalized;
+
     /// <summary>Initializes the playback engine against a child window handle or headless mode.</summary>
     public void Initialize(long windowHandle, bool headless = false)
     {
@@ -267,6 +308,7 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
         var cfg = _configService.GetSnapshot();
         _engine.Initialize(windowHandle, cfg.PlaybackProfile, cfg.GpuAdapter, headless);
         ApplyConfiguredSubtitleStyle(cfg);
+        _engine.SetDialogueNormalize(_isDialogueNormalized);
     }
 
     /// <summary>Loads and plays a media file or stream URL, applying infinite loop automatically for .gif.</summary>
@@ -382,6 +424,13 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
         SetSpeed(idx >= 0 ? SpeedSteps[idx] : SpeedSteps[0]);
     }
 
+    /// <summary>Steps playback speed down to the previous preset (symmetric with <see cref="CycleSpeed"/>).</summary>
+    public void StepSpeedDown()
+    {
+        var idx = Array.FindLastIndex(SpeedSteps, s => s < Speed - 0.01);
+        SetSpeed(idx >= 0 ? SpeedSteps[idx] : SpeedSteps[^1]);
+    }
+
     /// <summary>Cycles A-B loop state (Set A -> Set B -> Clear).</summary>
     public void ToggleAbLoop()
     {
@@ -421,9 +470,18 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
         }
     }
 
+    /// <summary>Returns the active 0-based FFmpeg stream index reported by the engine, or <see langword="null"/>.</summary>
+    public int? GetActiveAudioStreamIndex() =>
+        _engine.IsInitialized ? _engine.GetActiveAudioStreamIndex() : null;
+
+    /// <summary>Returns the current video dimensions (width, height) from the engine, or <c>(0, 0)</c>.</summary>
+    public (int Width, int Height) GetVideoDimensions() =>
+        _engine.IsInitialized ? _engine.GetVideoDimensions() : (0, 0);
+
     private void AdjustSubDelay(double delta)
     {
         _subtitleDelay += delta;
+        OnPropertyChanged(nameof(SubtitleDelay));
         if (_engine.IsInitialized)
         {
             _engine.AdjustSubtitleDelay(delta);
@@ -433,11 +491,94 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
     private void AdjustAudioDelay(double delta)
     {
         _audioDelay += delta;
+        OnPropertyChanged(nameof(AudioDelay));
         if (_engine.IsInitialized)
         {
             _engine.AdjustAudioDelay(delta);
         }
     }
+
+    /// <summary>Resets subtitle and audio timing offsets back to zero seconds.</summary>
+    public void ResetDelays()
+    {
+        _subtitleDelay = 0;
+        _audioDelay = 0;
+        OnPropertyChanged(nameof(SubtitleDelay));
+        OnPropertyChanged(nameof(AudioDelay));
+        if (_engine.IsInitialized)
+        {
+            _engine.ResetDelays();
+        }
+    }
+
+    /// <summary>Rotates video output clockwise in 90-degree increments.</summary>
+    public void RotateVideoClockwise()
+    {
+        _videoRotateDegrees = (_videoRotateDegrees + 90) % 360;
+        OnPropertyChanged(nameof(VideoRotateDegrees));
+        if (_engine.IsInitialized)
+        {
+            _engine.SetVideoRotate(_videoRotateDegrees);
+        }
+    }
+
+    /// <summary>Toggles between fit-inside and cropped pan-and-scan fill.</summary>
+    public void ToggleCropFill()
+    {
+        _isCroppedFill = !_isCroppedFill;
+        OnPropertyChanged(nameof(IsCroppedFill));
+        if (_engine.IsInitialized)
+        {
+            _engine.SetVideoPanscan(_isCroppedFill ? 1.0 : 0.0);
+        }
+    }
+
+    /// <summary>Toggles dynamic dialogue audio normalization and saves it to configuration.</summary>
+    public void ToggleDialogueNormalize()
+    {
+        _isDialogueNormalized = !_isDialogueNormalized;
+        OnPropertyChanged(nameof(IsDialogueNormalized));
+        if (_engine.IsInitialized)
+        {
+            _engine.SetDialogueNormalize(_isDialogueNormalized);
+        }
+
+        _configService.Update(c => c.DialogueNormalize = _isDialogueNormalized);
+    }
+
+    /// <summary>Returns available audio tracks reported by the playback backend.</summary>
+    public IReadOnlyList<MediaTrackInfo> GetAudioTracks() =>
+        _engine.IsInitialized
+            ? _engine.GetMediaTracks().Where(static t => string.Equals(t.Type, "audio", StringComparison.OrdinalIgnoreCase)).ToList()
+            : [];
+
+    /// <summary>Returns available subtitle tracks reported by the playback backend.</summary>
+    public IReadOnlyList<MediaTrackInfo> GetSubtitleTracks() =>
+        _engine.IsInitialized
+            ? _engine.GetMediaTracks().Where(static t => string.Equals(t.Type, "sub", StringComparison.OrdinalIgnoreCase)).ToList()
+            : [];
+
+    /// <summary>Selects an embedded audio track ID (<c>aid</c>).</summary>
+    public void SelectAudioTrack(long trackId)
+    {
+        if (_engine.IsInitialized)
+        {
+            _engine.SelectAudioTrack(trackId);
+        }
+    }
+
+    /// <summary>Selects an embedded subtitle track ID (<c>sid</c>), or disables subtitles when &lt;= 0.</summary>
+    public void SelectSubtitleTrack(long trackId)
+    {
+        if (_engine.IsInitialized)
+        {
+            _engine.SelectSubtitleTrack(trackId);
+        }
+    }
+
+    /// <summary>Collects live playback stats from the active backend when initialized.</summary>
+    public IReadOnlyDictionary<string, string> GetPlaybackStats() =>
+        _engine.IsInitialized ? _engine.GetPlaybackStats() : new Dictionary<string, string>();
 
     private void WireEngineEvents()
     {
@@ -481,6 +622,8 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
 
         _engine.SpeedChanged += spd => Dispatch(() => Speed = spd);
         _engine.PauseChanged += paused => Dispatch(() => IsPaused = paused);
+        _engine.AudioTrackChanged += aid => Dispatch(() => AudioTrackChanged?.Invoke(aid));
+        _engine.VideoSizeChanged += (w, h) => Dispatch(() => VideoSizeChanged?.Invoke(w, h));
 
         _engine.FileLoaded += () => Dispatch(() =>
         {
@@ -533,6 +676,12 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
 
         _engine.ApplyPerformanceProfile(cfg.PlaybackProfile);
         ApplyConfiguredSubtitleStyle(cfg);
+        if (_isDialogueNormalized != cfg.DialogueNormalize)
+        {
+            _isDialogueNormalized = cfg.DialogueNormalize;
+            _engine.SetDialogueNormalize(_isDialogueNormalized);
+            OnPropertyChanged(nameof(IsDialogueNormalized));
+        }
     }
 
     private void ApplyConfiguredSubtitleStyle(AppConfig cfg) =>

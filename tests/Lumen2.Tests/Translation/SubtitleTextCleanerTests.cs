@@ -26,9 +26,86 @@ public sealed class SubtitleTextCleanerTests
     [InlineData("no no no no")]
     [InlineData("I think I think I think I think")]
     [InlineData("supercalifragilisticexpialidociousmorechars")]
+    [InlineData("今天天气真不错")]
+    [InlineData("我们一起去吧 yes")]
+    [InlineData("Thanks for watching!")]
+    [InlineData("Please subscribe to my channel.")]
+    [InlineData("Ah!")]
+    [InlineData("Ah! Ah! Ah!")]
+    [InlineData("Ugh!")]
+    [InlineData("Hmm.")]
+    [InlineData("♪Ah~ah~ah~ah~ah~♪")]
+    [InlineData("♫ How can I be sure? ♫")]
+    [InlineData("(sighs softly)")]
+    [InlineData("(loud music playing in background)")]
+    [InlineData("(字幕君:测试)")]
+    [InlineData("= The First Episode of The First Episode of The First Episode =")]
+    [InlineData("=== Ending Banner ===")]
+    [InlineData("中文字幕提供")]
+    [InlineData("MING PAO CANADA // MING PAO TORONTO")]
+    [InlineData("我们需要使用简体中文。")]
     public void IsHallucinationOrNoise_FiltersSfxSpamAndLoops(string? text)
     {
         SubtitleTextCleaner.CleanSegmentText(text).Should().BeNull();
+    }
+
+    [Fact]
+    public void CleanSegmentText_UnwrapsMultiWordBracketedSpeechStripsDoubledQuotesAndFormatsDualSpeaker()
+    {
+        SubtitleTextCleaner.CleanSegmentText("[Qiu Yu, I don't think you're a man who resists]")
+            .Should().Be("Qiu Yu, I don't think you're a man who resists");
+
+        SubtitleTextCleaner.CleanSegmentText("(Sister, I've been waiting for you all evening.)")
+            .Should().Be("Sister, I've been waiting for you all evening.");
+
+        SubtitleTextCleaner.CleanSegmentText("\"\"My parents went out for work a month ago.\"\"")
+            .Should().Be("My parents went out for work a month ago.");
+
+        SubtitleTextCleaner.WrapEnglishBalanced("-I don't drink alcohol. -You can't drink what you want.", maxCharsPerLine: 42)
+            .Should().Be(@"- I don't drink alcohol.\N- You can't drink what you want.");
+
+        var cues = new List<TranslatedCue>
+        {
+            new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3), "Why don't you"),
+            new(TimeSpan.FromSeconds(3.1), TimeSpan.FromSeconds(5), "take a look at this?"),
+            new(TimeSpan.FromSeconds(5.1), TimeSpan.FromSeconds(7), "sure, let's check now.")
+        };
+        IReadOnlyList<TranslatedCue> normalized = SubtitleTextCleaner.FilterAndNormalizeCues(cues);
+        normalized[0].EnglishText.Should().Be("Why don't you");
+        normalized[1].EnglishText.Should().Be("take a look at this?");
+        normalized[2].EnglishText.Should().Be("Sure, let's check now.");
+    }
+
+    [Fact]
+    public void CleanSegmentText_NormalizesMandarinHomophoneMistranslations_AndSplitsOverlongMultiSentenceCues()
+    {
+        SubtitleTextCleaner.CleanSegmentText("Give me the oxygen in your body.")
+            .Should().Be("Give me the yang energy in your body.");
+
+        SubtitleTextCleaner.CleanSegmentText("As long as you lose the needle, you will die with no doubt.")
+            .Should().Be("As long as you lose your chastity, you will die with no doubt.");
+
+        SubtitleTextCleaner.CleanSegmentText("Only when you are washed by the golden leaves of Zhiyang")
+            .Should().Be("Only when you are washed by the yang essence of Zhiyang");
+
+        SubtitleTextCleaner.CleanSegmentText("So, little当妇, you will accompany me tonight.")
+            .Should().Be("So, little vixen, you will accompany me tonight.");
+
+        var overlong = new List<TranslatedCue>
+        {
+            new(
+                TimeSpan.FromSeconds(10),
+                TimeSpan.FromSeconds(15),
+                "Definitely, I agree with you. Xiao Feng, get ready because Li Ling'er will arrive in two days.")
+        };
+
+        IReadOnlyList<TranslatedCue> split = SubtitleTextCleaner.OptimizeTiming(overlong);
+        split.Should().HaveCount(2);
+        split[0].EnglishText.Should().Be("Definitely, I agree with you.");
+        split[1].EnglishText.Should().Be("Xiao Feng, get ready because Li Ling'er will arrive in two days.");
+        split[0].Start.Should().Be(TimeSpan.FromSeconds(10));
+        split[1].End.Should().Be(TimeSpan.FromSeconds(15));
+        split[0].End.Should().BeLessThanOrEqualTo(split[1].Start);
     }
 
     [Fact]
@@ -78,13 +155,30 @@ public sealed class SubtitleTextCleanerTests
 
             string defaultDialogue = SubtitleTextCleaner.FormatAssDialogueEvent("Welcome home.");
             defaultDialogue.Should().Be(
-                @"Dialogue: 0,0:00:00.00,9:59:59.00,Default,,0,0,0,,{\an2\fs42\bord2\shad1\1c&H00FFFFFF&\3c&H80000000&}Welcome home.");
+                @"{\an2\fs42\bord2\shad1\1c&H00FFFFFF&\3c&H000000&}Welcome home.");
+            defaultDialogue.Should().NotStartWith("Dialogue:");
 
             string styledDialogue = SubtitleTextCleaner.FormatAssDialogueEvent(
                 "Yellow line",
                 fontSize: 48,
                 subColor: "#FFFFFF00");
-            styledDialogue.Should().Contain(@"{\an2\fs48\bord2\shad1\1c&H0000FFFF&\3c&H80000000&}Yellow line");
+            styledDialogue.Should().Be(@"{\an2\fs48\bord2\shad1\1c&H0000FFFF&\3c&H000000&}Yellow line");
+
+            string fontStyledDialogue = SubtitleTextCleaner.FormatAssDialogueEvent(
+                "Custom font line",
+                fontSize: 36,
+                subColor: "#8000FFFF",
+                subFontName: "Segoe {UI}\\Bold");
+            fontStyledDialogue.Should().Be(@"{\an2\fnSegoe UIBold\fs36\bord2\shad1\1c&H00FFFF00&\3c&H000000&}Custom font line");
+
+            string topContrastDialogue = SubtitleTextCleaner.FormatAssDialogueEvent(
+                "Top high contrast line",
+                fontSize: 40,
+                subColor: null,
+                subFontName: null,
+                topPosition: true,
+                highContrastBacking: true);
+            topContrastDialogue.Should().Be(@"{\an8\fs40\bord4\shad2\1c&H00FFFFFF&\3c&H000000&\3a&H20&\4c&H000000&\4a&H50&}Top high contrast line");
         }
         finally
         {
@@ -121,5 +215,27 @@ public sealed class SubtitleTextCleanerTests
             optimized[i].End.Should().BeLessThanOrEqualTo(optimized[i + 1].Start);
             optimized[i].Duration.Should().BeGreaterThan(TimeSpan.Zero);
         }
+    }
+
+    [Fact]
+    public void FormatAssDialogueEvent_AppliesVerticalMarginPosOnlyWhenPositive()
+    {
+        string bottomOffset = SubtitleTextCleaner.FormatAssDialogueEvent(
+            "Raised subtitle line",
+            fontSize: 40,
+            topPosition: false,
+            subMarginVertical: 60,
+            playResX: 1280,
+            playResY: 720);
+        bottomOffset.Should().Contain(@"\an2\pos(640,636)\fs40");
+
+        string topPortraitOffset = SubtitleTextCleaner.FormatAssDialogueEvent(
+            "Portrait top offset",
+            fontSize: 38,
+            topPosition: true,
+            subMarginVertical: 80,
+            playResX: 720,
+            playResY: 1280);
+        topPortraitOffset.Should().Contain(@"\an8\pos(360,104)\fs38");
     }
 }

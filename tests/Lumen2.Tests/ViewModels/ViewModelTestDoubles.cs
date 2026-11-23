@@ -81,6 +81,8 @@ internal sealed class FakePlaybackEngine : IMediaPlaybackEngine
     public bool LastMuted { get; private set; }
     public double LastSpeed { get; private set; } = 1.0;
     public double SimulatedTimePos { get; set; }
+    public int? SimulatedAudioStreamIndex { get; set; }
+    public (int Width, int Height) SimulatedVideoDimensions { get; set; }
     public int StopCalls { get; private set; }
     public int DisposeCalls { get; private set; }
     public bool IsDisposed { get; private set; }
@@ -97,6 +99,8 @@ internal sealed class FakePlaybackEngine : IMediaPlaybackEngine
     public event Action<double>? SpeedChanged;
     public event Action<bool>? PauseChanged;
     public event Action<bool>? MuteChanged;
+    public event Action<long>? AudioTrackChanged;
+    public event Action<int, int>? VideoSizeChanged;
 
     public void Initialize(long windowHandle = 0, PerformanceProfile profile = PerformanceProfile.Balanced, string gpuAdapter = "Auto", bool headless = false) =>
         IsInitialized = true;
@@ -155,6 +159,33 @@ internal sealed class FakePlaybackEngine : IMediaPlaybackEngine
     public void SetABLoop(double? startSeconds, double? endSeconds) { }
     public void ApplyPerformanceProfile(PerformanceProfile profile) { }
     public double GetPropertyDouble(string name) => name == "time-pos" ? SimulatedTimePos : double.NaN;
+    public int? LastRotateDegrees { get; private set; }
+    public double LastPanscan { get; private set; }
+    public bool LastDialogueNormalize { get; private set; }
+    public int ResetDelaysCalls { get; private set; }
+    public long LastSelectedAudioTrack { get; private set; }
+    public long LastSelectedSubtitleTrack { get; private set; }
+    public List<MediaTrackInfo> SimulatedTracks { get; } = [];
+    public Dictionary<string, string> SimulatedStats { get; } = [];
+
+    public int? GetActiveAudioStreamIndex() => SimulatedAudioStreamIndex;
+    public (int Width, int Height) GetVideoDimensions() => SimulatedVideoDimensions;
+    public void SetVideoRotate(int degrees) => LastRotateDegrees = degrees;
+    public void SetVideoPanscan(double panscan) => LastPanscan = panscan;
+    public void SetDialogueNormalize(bool enabled) => LastDialogueNormalize = enabled;
+    public void ResetDelays() => ResetDelaysCalls++;
+    public void SelectAudioTrack(long trackId) => LastSelectedAudioTrack = trackId;
+    public void SelectSubtitleTrack(long trackId) => LastSelectedSubtitleTrack = trackId;
+    public IReadOnlyList<MediaTrackInfo> GetMediaTracks() => SimulatedTracks;
+    public IReadOnlyDictionary<string, string> GetPlaybackStats() => SimulatedStats;
+
+    public void EmitAudioTrackChanged(long aid) => AudioTrackChanged?.Invoke(aid);
+
+    public void EmitVideoSizeChanged(int width, int height)
+    {
+        SimulatedVideoDimensions = (width, height);
+        VideoSizeChanged?.Invoke(width, height);
+    }
 
     public void SetAssOverlay(int overlayId, string assEventsData, int resX = 1280, int resY = 720) =>
         SetOverlayCalls.Add((overlayId, assEventsData, resX, resY));
@@ -201,7 +232,12 @@ internal sealed class FakeLiveTranslationSession : ILiveTranslationSession
     public List<TimeSpan> SeekedPositions { get; } = [];
     public LiveTranslationOptions? LastUpdatedOptions { get; private set; }
 
+    private IReadOnlyList<TranslatedCue> _lastCues = [];
+
     public event Action<Exception>? TranslationError;
+    public event Action<LiveTranslationMetrics>? MetricsUpdated;
+    public event Action<IReadOnlyList<TranslatedCue>>? CuesUpdated;
+    public event Action<string?>? SecondaryStatusChanged;
 
     public Task StartAsync(string mediaPath, TimeSpan initialPosition, TimeSpan? mediaDuration = null, CancellationToken ct = default)
     {
@@ -236,7 +272,15 @@ internal sealed class FakeLiveTranslationSession : ILiveTranslationSession
     public void OnPositionChanged(TimeSpan position) => ObservedPositions.Add(position);
     public void OnSeeked(TimeSpan position) => SeekedPositions.Add(position);
     public void UpdateOptions(LiveTranslationOptions options) => LastUpdatedOptions = options;
+    public IReadOnlyList<TranslatedCue> GetBufferedCuesSnapshot() => _lastCues;
     public void RaiseError(Exception ex) => TranslationError?.Invoke(ex);
+    public void RaiseMetrics(LiveTranslationMetrics metrics) => MetricsUpdated?.Invoke(metrics);
+    public void RaiseCuesUpdated(IReadOnlyList<TranslatedCue> cues)
+    {
+        _lastCues = cues;
+        CuesUpdated?.Invoke(cues);
+    }
+    public void RaiseSecondaryStatus(string? warning) => SecondaryStatusChanged?.Invoke(warning);
 
     public ValueTask DisposeAsync()
     {
@@ -250,6 +294,7 @@ internal sealed class FakeLiveTranslationSession : ILiveTranslationSession
 internal sealed class FakeLiveTranslationSessionFactory : ILiveTranslationSessionFactory
 {
     public List<FakeLiveTranslationSession> CreatedSessions { get; } = [];
+    public List<(int? AudioStreamIndex, double PlaybackSpeed)> CreateRequests { get; } = [];
     public string? UnavailableReason { get; set; }
     public WhisperActiveRuntime RuntimeToReport { get; set; } = WhisperActiveRuntime.Vulkan;
     public Exception? NextStartException { get; set; }
@@ -269,6 +314,17 @@ internal sealed class FakeLiveTranslationSessionFactory : ILiveTranslationSessio
         NextStartException = null;
         CreatedSessions.Add(session);
         return (session, null);
+    }
+
+    public Task<(ILiveTranslationSession? Session, string? UnavailableReason)> CreateAsync(
+        AppConfig config,
+        ISubtitleOverlayTarget overlayTarget,
+        int? audioStreamIndex,
+        double playbackSpeed,
+        CancellationToken ct = default)
+    {
+        CreateRequests.Add((audioStreamIndex, playbackSpeed));
+        return Task.FromResult(Create(config, overlayTarget));
     }
 }
 
@@ -302,7 +358,7 @@ internal static class TestFixtureFactory
         engine.Initialize(headless: true);
         static void DirectDispatch(Action action) => action();
         var playback = new PlaybackViewModel(engine, config, perf, uiDispatch: DirectDispatch);
-        var playlist = new PlaylistViewModel(config, fileOps, playlistIo, store, perf);
+        var playlist = new PlaylistViewModel(config, fileOps, playlistIo, store, perf, uiDispatch: DirectDispatch);
         var folderTree = new FolderTreeViewModel();
         var translationFactory = new FakeLiveTranslationSessionFactory();
 
