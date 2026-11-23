@@ -354,11 +354,169 @@ public sealed class HardsubOcrTests
         result.Cues[0].EnglishText.Should().Contain("出声");
     }
 
+    [Fact]
+    public async Task WatermarkLayer1_DropsDomainAndPromoBlocksOnFrame1_IncludingRealOcrDualBandFrame()
+    {
+        HardsubOcrTranslator.IsLikelyWatermarkText("最新发布地址 CBDJ.TOP").Should().BeTrue();
+        HardsubOcrTranslator.IsLikelyWatermarkText("CBDJ.TOP").Should().BeTrue();
+        HardsubOcrTranslator.IsLikelyWatermarkText("备用网址: 66dy.com").Should().BeTrue();
+        HardsubOcrTranslator.IsLikelyWatermarkText("https://t.me/dramasub99").Should().BeTrue();
+        HardsubOcrTranslator.IsLikelyWatermarkText("加微信: sub_vip88").Should().BeTrue();
+
+        HardsubOcrTranslator.IsLikelyWatermarkText("我加你微信吧").Should().BeFalse();
+        HardsubOcrTranslator.IsLikelyWatermarkText("我靠要是现在出声").Should().BeFalse();
+        HardsubOcrTranslator.IsLikelyWatermarkText("Dr. Smith called at 3.50 pm.").Should().BeFalse();
+
+        byte[] BrightFrame(byte luma)
+        {
+            byte[] px = new byte[40 * 20 * 4];
+            for (int i = 0; i < px.Length; i += 4)
+            {
+                px[i] = luma;
+                px[i + 1] = luma;
+                px[i + 2] = luma;
+                px[i + 3] = 255;
+            }
+            return px;
+        }
+
+        IReadOnlyList<OcrDetectedBlock> MakeBlocks(string promo, string dialogue) =>
+        [
+            new(0.05f, 0.14f, 0.05f, 0.55f, promo, 0.99f),
+            new(0.72f, 0.84f, 0.25f, 0.75f, dialogue, 0.99f)
+        ];
+
+        var fakeExtractor = new FakeFrameExtractor([
+            new VideoSubtitleFrame(TimeSpan.FromSeconds(1.0), 40, 20, BrightFrame(180)),
+            new VideoSubtitleFrame(TimeSpan.FromSeconds(2.0), 40, 20, BrightFrame(230))
+        ]);
+
+        await using var fakeOcr = new HardsubOcrTranslator(fakeExtractor, (frame, _) =>
+            frame.Timestamp < TimeSpan.FromSeconds(1.5)
+                ? MakeBlocks("最新发布地址 CBDJ.TOP", "我靠要是现在出声")
+                : MakeBlocks("CBDJ.TOP", "明月一定会觉得我是个变态"));
+
+        OcrChunkExtractionResult res = await fakeOcr.ExtractCuesFromChunkAsync(
+            "promo_drama.mp4", TimeSpan.Zero, TimeSpan.FromSeconds(8), isFinalChunk: false);
+
+        res.Cues.Should().HaveCount(2);
+        res.Cues[0].EnglishText.Should().Be("我靠要是现在出声");
+        res.Cues[1].EnglishText.Should().Be("明月一定会觉得我是个变态");
+
+        // Verify against real PP-OCRv6 Small ONNX inference when installed locally
+        var ocrManager = new OcrModelManager();
+        if (ocrManager.IsModelPackInstalled("zh"))
+        {
+            const int w = 540;
+            const int h = 360;
+            using var bmp = new SKBitmap(w, h, SKColorType.Bgra8888, SKAlphaType.Opaque);
+            using (var canvas = new SKCanvas(bmp))
+            {
+                canvas.Clear(new SKColor(18, 20, 26));
+                using var typeface = SKTypeface.FromFamilyName("Microsoft YaHei", SKFontStyleWeight.Bold, SKFontStyleWidth.Normal, SKFontStyleSlant.Upright);
+                using var watermarkFont = new SKFont(typeface, 28);
+                using var subFont = new SKFont(typeface, 42);
+                using var stroke = new SKPaint { Color = SKColors.Black, Style = SKPaintStyle.Stroke, StrokeWidth = 5, IsAntialias = true };
+                using var fill = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill, IsAntialias = true };
+                canvas.DrawText("最新发布地址 CBDJ.TOP", 30, 46, watermarkFont, stroke);
+                canvas.DrawText("最新发布地址 CBDJ.TOP", 30, 46, watermarkFont, fill);
+                canvas.DrawText("我靠要是现在出声", 60, 260, subFont, stroke);
+                canvas.DrawText("我靠要是现在出声", 60, 260, subFont, fill);
+            }
+
+            byte[] bytes = new byte[w * h * 4];
+            Marshal.Copy(bmp.GetPixels(), bytes, 0, bytes.Length);
+            var realFrame = new VideoSubtitleFrame(TimeSpan.FromSeconds(1), w, h, bytes);
+
+            await using var realOcr = HardsubOcrTranslator.FromModelManager(ocrManager, "zh", new FakeFrameExtractor([realFrame]));
+            OcrChunkExtractionResult realResult = await realOcr.ExtractCuesFromChunkAsync(
+                "real_watermark.mp4", TimeSpan.Zero, TimeSpan.FromSeconds(2), isFinalChunk: true);
+
+            realResult.Cues.Should().ContainSingle();
+            realResult.Cues[0].EnglishText.Should().Contain("出声");
+            realResult.Cues[0].EnglishText.Should().NotContain("CBDJ").And.NotContain("发布地址");
+        }
+    }
+
+    [Fact]
+    public async Task WatermarkLayer2And3_SuppressesCornerAndPersistentBannersRetroactively_AndResetsPerMedia()
+    {
+        byte[] BrightFrame(byte luma)
+        {
+            byte[] px = new byte[40 * 20 * 4];
+            for (int i = 0; i < px.Length; i += 4)
+            {
+                px[i] = luma;
+                px[i + 1] = luma;
+                px[i + 2] = luma;
+                px[i + 3] = 255;
+            }
+            return px;
+        }
+
+        // Frame timeline: corner watermark "XX影院专享" (no URL!) sits in top-left across 3 dialogue switches + 1 silent gap frame
+        var timeline = new (double Sec, byte Luma, OcrDetectedBlock[] Blocks)[]
+        {
+            (0.5, 175, [new(0.05f, 0.12f, 0.04f, 0.24f, "XX影院专享", 0.99f), new(0.72f, 0.84f, 0.30f, 0.70f, "你好", 0.99f)]),
+            (1.5, 205, [new(0.05f, 0.12f, 0.04f, 0.24f, "XX影院专享", 0.99f), new(0.72f, 0.84f, 0.30f, 0.70f, "你是谁", 0.99f)]),
+            (2.5, 230, [new(0.05f, 0.12f, 0.04f, 0.24f, "XX影院专享", 0.99f), new(0.72f, 0.84f, 0.30f, 0.70f, "快离开这里", 0.99f)]),
+            (3.5, 250, [new(0.05f, 0.12f, 0.04f, 0.24f, "XX影院专享", 0.99f)])
+        };
+
+        var dynamicExtractor = new DynamicFrameExtractor();
+        var map = timeline.ToDictionary(t => t.Sec, t => t.Blocks);
+        await using var translator = new HardsubOcrTranslator(dynamicExtractor, (frame, _) => map[frame.Timestamp.TotalSeconds]);
+
+        dynamicExtractor.Frames = timeline
+            .Select(t => new VideoSubtitleFrame(TimeSpan.FromSeconds(t.Sec), 40, 20, BrightFrame(t.Luma)))
+            .ToArray();
+
+        OcrChunkExtractionResult chunk1 = await translator.ExtractCuesFromChunkAsync(
+            "video_a.mp4", TimeSpan.Zero, TimeSpan.FromSeconds(8), isFinalChunk: false);
+
+        // Retroactive chunk filtering removes "XX影院专享" even from Frame 0 and leaves zero cue for the silent watermark frame
+        chunk1.Cues.Select(c => c.EnglishText).Should().Equal("你好", "你是谁", "快离开这里");
+
+        // Verify pure centered long-duration banner suppression (>= 12s & >= 10 sightings), and clean reset on video_b.mp4
+        var staticMap = new Dictionary<double, OcrDetectedBlock[]>();
+        var staticFrames = new List<VideoSubtitleFrame>();
+        for (int i = 0; i <= 13; i++)
+        {
+            double sec = i * 1.0;
+            byte luma = (byte)(170 + (i % 4) * 20);
+            staticFrames.Add(new VideoSubtitleFrame(TimeSpan.FromSeconds(sec), 40, 20, BrightFrame(luma)));
+            staticMap[sec] = [new OcrDetectedBlock(0.15f, 0.22f, 0.35f, 0.65f, "高清无码独家", 0.99f)];
+        }
+
+        var staticExtractor = new DynamicFrameExtractor { Frames = staticFrames };
+        await using var staticTranslator = new HardsubOcrTranslator(staticExtractor, (frame, _) => staticMap[frame.Timestamp.TotalSeconds]);
+
+        OcrChunkExtractionResult aRes = await staticTranslator.ExtractCuesFromChunkAsync(
+            "movie_a.mp4", TimeSpan.Zero, TimeSpan.FromSeconds(15), isFinalChunk: false);
+        aRes.Cues.Should().BeEmpty();
+
+        // Switching to a different video resets learned watermarks cleanly
+        staticExtractor.Frames = [new VideoSubtitleFrame(TimeSpan.FromSeconds(1.0), 40, 20, BrightFrame(185))];
+        staticMap[1.0] = [new OcrDetectedBlock(0.15f, 0.22f, 0.35f, 0.65f, "高清无码独家", 0.99f)];
+        OcrChunkExtractionResult bRes = await staticTranslator.ExtractCuesFromChunkAsync(
+            "movie_b.mp4", TimeSpan.Zero, TimeSpan.FromSeconds(4), isFinalChunk: true);
+        bRes.Cues.Should().ContainSingle();
+        bRes.Cues[0].EnglishText.Should().Be("高清无码独家");
+    }
+
     private sealed class FakeFrameExtractor(IReadOnlyList<VideoSubtitleFrame> frames) : IVideoSubtitleFrameExtractor
     {
         public Task<IReadOnlyList<VideoSubtitleFrame>> ExtractFramesAsync(
             string mediaPath, TimeSpan start, TimeSpan duration, double fps = 2.0, CancellationToken ct = default) =>
             Task.FromResult(frames);
+    }
+
+    private sealed class DynamicFrameExtractor : IVideoSubtitleFrameExtractor
+    {
+        public IReadOnlyList<VideoSubtitleFrame> Frames { get; set; } = [];
+        public Task<IReadOnlyList<VideoSubtitleFrame>> ExtractFramesAsync(
+            string mediaPath, TimeSpan start, TimeSpan duration, double fps = 2.0, CancellationToken ct = default) =>
+            Task.FromResult(Frames);
     }
 
     private sealed class DelegateOcrChunkExtractor(

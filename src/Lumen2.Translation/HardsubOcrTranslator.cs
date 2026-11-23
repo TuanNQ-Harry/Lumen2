@@ -1,26 +1,57 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using Lumen2.Core.Models;
 using RapidOcrNet;
 using SkiaSharp;
 
 namespace Lumen2.Translation;
 
+/// <summary>One recognized OCR text box with normalized frame geometry (<c>0..1</c>).</summary>
+internal sealed record OcrDetectedBlock(
+    float TopY,
+    float BottomY,
+    float LeftX,
+    float RightX,
+    string Text,
+    float Score)
+{
+    public float CenterY => (TopY + BottomY) * 0.5f;
+    public float CenterX => (LeftX + RightX) * 0.5f;
+    public float Height => Math.Max(0f, BottomY - TopY);
+}
+
 /// <summary>One timestamped OCR reading emitted from a sampled video frame (internal pipeline unit).</summary>
 internal sealed record OcrFrameObservation(TimeSpan Timestamp, string Text, float Confidence);
 
 /// <summary>
 /// Recognizes burned-in on-screen subtitles using <see cref="RapidOcr"/> ONNX models
-/// with high-luminance pixel-diff deduplication and temporal line coalescing.
+/// with high-luminance pixel-diff deduplication, 3-layer watermark exclusion, and temporal line coalescing.
 /// </summary>
-public sealed class HardsubOcrTranslator : IOcrChunkExtractor
+public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
 {
     private const double FrameSampleFps = FfmpegSubtitleFrameExtractor.DefaultSampleFps;
     private const double PixelDiffSkipThreshold = 2.5;
     private const float MinCharScore = 0.70f;
 
+    [GeneratedRegex(@"(?:https?://|www\.|t\.me/)\S+", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+    private static partial Regex ExplicitUrlRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9])[A-Za-z0-9][A-Za-z0-9-]{1,}\.(?:top|xyz|vip|cc|tv|icu|pw|club|site|live|fun|win|la|kim|lol|bid|mom|shop)(?![A-Za-z0-9])", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+    private static partial Regex HighRiskDomainRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?<host>[A-Za-z0-9][A-Za-z0-9-]{1,})\.(?:com|net|org|cn|info|app|io|me)(?![A-Za-z0-9])", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+    private static partial Regex GeneralDomainRegex();
+
+    [GeneratedRegex(@"(?:最新发布地址|最新发布|永久地址|永久域名|防走丢(?:地址|网址)?|备用(?:地址|网址)|最新(?:地址|网址|域名)|回家地址|迷路地址|官方唯一|永久免费观看|全网免费|免翻墙|请记住网址|收藏本页|认准唯一|欢迎关注频道|字幕组出品)", RegexOptions.Compiled)]
+    private static partial Regex PromoPhraseRegex();
+
+    [GeneratedRegex(@"(?:(?:联系|加|进)?(?:微信号?|QQ群?|Q群|电报|Telegram|TG|VX)\s*[:：]?\s*[@A-Za-z0-9_-]{4,})", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+    private static partial Regex PromoContactRegex();
+
     private readonly IVideoSubtitleFrameExtractor _frameExtractor;
-    private readonly Func<VideoSubtitleFrame, CancellationToken, (string Text, float Confidence)> _recognizeFrame;
+    private readonly Func<VideoSubtitleFrame, CancellationToken, IReadOnlyList<OcrDetectedBlock>> _recognizeFrameBlocks;
+    private readonly WatermarkPersistenceTracker _watermarkTracker = new();
     private readonly RapidOcr? _ownedOcr;
     private readonly SemaphoreSlim _ocrGate = new(1, 1);
     private readonly CancellationTokenSource _disposeCts = new();
@@ -43,7 +74,7 @@ public sealed class HardsubOcrTranslator : IOcrChunkExtractor
             ? RapidOcrOptions.PPOCRv6 with { LimitSideLen = 384, DoAngle = false, TextScore = MinCharScore }
             : RapidOcrOptions.Default with { ImgResize = 480, Padding = 20, DoAngle = false, TextScore = MinCharScore };
 
-        _recognizeFrame = (frame, ct) => RunRapidOcrOnFrame(ocr, ocrOpts, frame, ct);
+        _recognizeFrameBlocks = (frame, ct) => RunRapidOcrOnFrame(ocr, ocrOpts, frame, ct);
     }
 
     internal HardsubOcrTranslator(
@@ -53,7 +84,23 @@ public sealed class HardsubOcrTranslator : IOcrChunkExtractor
         ArgumentNullException.ThrowIfNull(frameExtractor);
         ArgumentNullException.ThrowIfNull(recognizeFrame);
         _frameExtractor = frameExtractor;
-        _recognizeFrame = recognizeFrame;
+        _recognizeFrameBlocks = (frame, ct) =>
+        {
+            (string text, float confidence) = recognizeFrame(frame, ct);
+            return string.IsNullOrWhiteSpace(text)
+                ? []
+                : [new OcrDetectedBlock(0.75f, 0.85f, 0.25f, 0.75f, text.Trim(), confidence)];
+        };
+    }
+
+    internal HardsubOcrTranslator(
+        IVideoSubtitleFrameExtractor frameExtractor,
+        Func<VideoSubtitleFrame, CancellationToken, IReadOnlyList<OcrDetectedBlock>> recognizeFrameBlocks)
+    {
+        ArgumentNullException.ThrowIfNull(frameExtractor);
+        ArgumentNullException.ThrowIfNull(recognizeFrameBlocks);
+        _frameExtractor = frameExtractor;
+        _recognizeFrameBlocks = recognizeFrameBlocks;
     }
 
     /// <summary>Convenience factory loading PP-OCR ONNX weights cleanly for <paramref name="sourceLanguage"/>.</summary>
@@ -102,11 +149,11 @@ public sealed class HardsubOcrTranslator : IOcrChunkExtractor
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            _watermarkTracker.BeginMedia(mediaPath);
 
-            var observations = new List<OcrFrameObservation>(frames.Count);
+            var frameRecords = new List<(TimeSpan Timestamp, IReadOnlyList<OcrDetectedBlock> Blocks)>(frames.Count);
             VideoSubtitleFrame? lastEvaluatedFrame = null;
-            string lastText = string.Empty;
-            float lastConfidence = 0f;
+            IReadOnlyList<OcrDetectedBlock> lastKeptBlocks = [];
 
             foreach (VideoSubtitleFrame frame in frames)
             {
@@ -117,22 +164,26 @@ public sealed class HardsubOcrTranslator : IOcrChunkExtractor
                     lastEvaluatedFrame.Height == frame.Height &&
                     ComputeHighLumaDiff(lastEvaluatedFrame.BgraPixels, frame.BgraPixels) < PixelDiffSkipThreshold)
                 {
-                    if (!string.IsNullOrEmpty(lastText))
-                    {
-                        observations.Add(new OcrFrameObservation(frame.Timestamp, lastText, lastConfidence));
-                    }
-
+                    frameRecords.Add((frame.Timestamp, lastKeptBlocks));
                     continue;
                 }
 
-                (string recognized, float confidence) = _recognizeFrame(frame, effectiveCt);
+                IReadOnlyList<OcrDetectedBlock> rawBlocks = _recognizeFrameBlocks(frame, effectiveCt);
+                IReadOnlyList<OcrDetectedBlock> keptBlocks = _watermarkTracker.FilterAndTrackFrameBlocks(frame.Timestamp, rawBlocks);
                 lastEvaluatedFrame = frame;
-                lastText = recognized;
-                lastConfidence = confidence;
+                lastKeptBlocks = keptBlocks;
+                frameRecords.Add((frame.Timestamp, keptBlocks));
+            }
 
-                if (!string.IsNullOrEmpty(recognized))
+            // Re-apply newly promoted static/corner watermarks retroactively across earlier frames of this chunk.
+            var observations = new List<OcrFrameObservation>(frameRecords.Count);
+            foreach ((TimeSpan timestamp, IReadOnlyList<OcrDetectedBlock> blocks) in frameRecords)
+            {
+                IReadOnlyList<OcrDetectedBlock> cleanBlocks = _watermarkTracker.FilterSuppressedBlocks(blocks);
+                (string assembled, float avgConf) = AssembleSubtitleWithConfidence(cleanBlocks);
+                if (!string.IsNullOrEmpty(assembled))
                 {
-                    observations.Add(new OcrFrameObservation(frame.Timestamp, recognized, confidence));
+                    observations.Add(new OcrFrameObservation(timestamp, assembled, avgConf));
                 }
             }
 
@@ -223,31 +274,45 @@ public sealed class HardsubOcrTranslator : IOcrChunkExtractor
 
     internal static string AssembleSubtitleTextFromBlocks(IEnumerable<(float TopY, string Text, float Score)> blocks)
     {
-        var kept = new List<(float TopY, string Text)>();
-        foreach ((float topY, string rawText, float score) in blocks)
+        var adapted = blocks
+            .Select(static b => new OcrDetectedBlock(b.TopY, b.TopY, 0.25f, 0.75f, b.Text, b.Score))
+            .ToArray();
+        return AssembleSubtitleWithConfidence(adapted).Text;
+    }
+
+    internal static (string Text, float Confidence) AssembleSubtitleWithConfidence(IReadOnlyList<OcrDetectedBlock> blocks)
+    {
+        if (blocks.Count == 0)
         {
-            if (string.IsNullOrWhiteSpace(rawText))
+            return (string.Empty, 0f);
+        }
+
+        var kept = new List<(float TopY, string Text, float Score)>(blocks.Count);
+        foreach (OcrDetectedBlock block in blocks)
+        {
+            if (string.IsNullOrWhiteSpace(block.Text))
             {
                 continue;
             }
 
-            string clean = rawText.Trim();
-            if (IsTransientOcrArtifact(clean, score))
+            string clean = block.Text.Trim();
+            if (IsTransientOcrArtifact(clean, block.Score) || IsLikelyWatermarkText(clean))
             {
                 continue;
             }
 
-            kept.Add((topY, clean));
+            kept.Add((block.TopY, clean, block.Score));
         }
 
         if (kept.Count == 0)
         {
-            return string.Empty;
+            return (string.Empty, 0f);
         }
 
         kept.Sort(static (a, b) => a.TopY.CompareTo(b.TopY));
         var sb = new StringBuilder();
-        foreach ((_, string text) in kept)
+        float scoreSum = 0f;
+        foreach ((_, string text, float score) in kept)
         {
             if (sb.Length > 0)
             {
@@ -261,12 +326,76 @@ public sealed class HardsubOcrTranslator : IOcrChunkExtractor
             }
 
             sb.Append(text);
+            scoreSum += score;
         }
 
-        return sb.ToString().Trim();
+        return (sb.ToString().Trim(), scoreSum / kept.Count);
     }
 
-    private static (string Text, float Confidence) RunRapidOcrOnFrame(
+    internal static bool IsLikelyWatermarkText(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        string trimmed = text.Trim();
+        if (ExplicitUrlRegex().IsMatch(trimmed) ||
+            HighRiskDomainRegex().IsMatch(trimmed) ||
+            PromoPhraseRegex().IsMatch(trimmed) ||
+            PromoContactRegex().IsMatch(trimmed))
+        {
+            return true;
+        }
+
+        Match generalDomain = GeneralDomainRegex().Match(trimmed);
+        if (!generalDomain.Success)
+        {
+            return false;
+        }
+
+        bool hasEastAsian = trimmed.Any(IsCjkOrKanaOrHangul);
+        bool hostHasDigit = generalDomain.Groups["host"].Value.Any(char.IsDigit);
+        int wordCount = trimmed.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries).Length;
+        return hasEastAsian || hostHasDigit || wordCount <= 2;
+    }
+
+    internal static bool IsEdgeOrCornerPinned(
+        OcrDetectedBlock candidate,
+        IReadOnlyList<OcrDetectedBlock> frameBlocks)
+    {
+        if (candidate.CenterX is < 0.28f or > 0.72f)
+        {
+            return true;
+        }
+
+        foreach (OcrDetectedBlock other in frameBlocks)
+        {
+            if (ReferenceEquals(other, candidate))
+            {
+                continue;
+            }
+
+            bool otherCentered = other.CenterX is >= 0.33f and <= 0.67f;
+            bool verticallySeparated = Math.Abs(other.CenterY - candidate.CenterY) >= 0.16f;
+            if (!otherCentered || !verticallySeparated)
+            {
+                continue;
+            }
+
+            bool inEdgeBand = candidate.BottomY <= 0.24f || candidate.TopY >= 0.85f;
+            bool noticeablySmaller = candidate.Height > 0f && other.Height > 0f &&
+                                     candidate.Height < other.Height * 0.72f;
+            if (inEdgeBand || noticeablySmaller)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IReadOnlyList<OcrDetectedBlock> RunRapidOcrOnFrame(
         RapidOcr ocr,
         RapidOcrOptions options,
         VideoSubtitleFrame frame,
@@ -274,9 +403,9 @@ public sealed class HardsubOcrTranslator : IOcrChunkExtractor
     {
         using var bmp = new SKBitmap(frame.Width, frame.Height, SKColorType.Bgra8888, SKAlphaType.Opaque);
         int expectedBytes = frame.Width * frame.Height * 4;
-        if (frame.BgraPixels.Length < expectedBytes)
+        if (frame.BgraPixels.Length < expectedBytes || frame.Width <= 0 || frame.Height <= 0)
         {
-            return (string.Empty, 0f);
+            return [];
         }
 
         Marshal.Copy(frame.BgraPixels, 0, bmp.GetPixels(), expectedBytes);
@@ -285,31 +414,306 @@ public sealed class HardsubOcrTranslator : IOcrChunkExtractor
 
         if (result.TextBlocks is not { Length: > 0 })
         {
-            return (string.Empty, 0f);
+            return [];
         }
 
-        var blocks = new List<(float TopY, string Text, float Score)>(result.TextBlocks.Length);
-        float scoreSum = 0f;
-        int scoreCount = 0;
+        float invWidth = 1f / frame.Width;
+        float invHeight = 1f / frame.Height;
+        var blocks = new List<OcrDetectedBlock>(result.TextBlocks.Length);
         foreach (TextBlock block in result.TextBlocks)
         {
             float blockScore = block.CharScores is { Length: > 0 }
                 ? block.CharScores.Average()
                 : 0f;
-            if (blockScore < MinCharScore)
+            if (blockScore < MinCharScore || string.IsNullOrWhiteSpace(block.Text))
             {
                 continue;
             }
 
-            float topY = block.BoxPoints is { Length: > 0 } ? block.BoxPoints.Min(static p => p.Y) : 0f;
-            blocks.Add((topY, block.Text ?? string.Empty, blockScore));
-            scoreSum += blockScore;
-            scoreCount++;
+            float minY = 0f;
+            float maxY = 0f;
+            float minX = 0.25f;
+            float maxX = 0.75f;
+            if (block.BoxPoints is { Length: > 0 })
+            {
+                minY = Math.Clamp(block.BoxPoints.Min(static p => p.Y) * invHeight, 0f, 1f);
+                maxY = Math.Clamp(block.BoxPoints.Max(static p => p.Y) * invHeight, 0f, 1f);
+                minX = Math.Clamp(block.BoxPoints.Min(static p => p.X) * invWidth, 0f, 1f);
+                maxX = Math.Clamp(block.BoxPoints.Max(static p => p.X) * invWidth, 0f, 1f);
+            }
+
+            blocks.Add(new OcrDetectedBlock(minY, maxY, minX, maxX, block.Text.Trim(), blockScore));
         }
 
-        string assembled = AssembleSubtitleTextFromBlocks(blocks);
-        float avgConfidence = scoreCount > 0 ? scoreSum / scoreCount : 0f;
-        return (assembled, avgConfidence);
+        return blocks;
+    }
+
+    private sealed class WatermarkPersistenceTracker
+    {
+        private const int MaxCandidates = 64;
+        private const int MaxSuppressed = 32;
+        private static readonly TimeSpan CenteredPersistenceDuration = TimeSpan.FromSeconds(12);
+        private static readonly TimeSpan EdgePersistenceDuration = TimeSpan.FromSeconds(6);
+        private static readonly TimeSpan CoOccurringSwitchMinDuration = TimeSpan.FromSeconds(4);
+
+        private string? _mediaKey;
+        private readonly List<CandidateEntry> _candidates = [];
+        private readonly List<SuppressedSignature> _suppressed = [];
+
+        public void BeginMedia(string mediaPath)
+        {
+            string normalizedKey = NormalizeMediaKey(mediaPath);
+            if (!string.Equals(_mediaKey, normalizedKey, StringComparison.OrdinalIgnoreCase))
+            {
+                _mediaKey = normalizedKey;
+                _candidates.Clear();
+                _suppressed.Clear();
+            }
+        }
+
+        public IReadOnlyList<OcrDetectedBlock> FilterAndTrackFrameBlocks(
+            TimeSpan timestamp,
+            IReadOnlyList<OcrDetectedBlock> rawBlocks)
+        {
+            if (rawBlocks.Count == 0)
+            {
+                return [];
+            }
+
+            var validNonPromo = new List<OcrDetectedBlock>(rawBlocks.Count);
+            foreach (OcrDetectedBlock block in rawBlocks)
+            {
+                if (string.IsNullOrWhiteSpace(block.Text) || block.Score < MinCharScore)
+                {
+                    continue;
+                }
+
+                string clean = block.Text.Trim();
+                if (IsTransientOcrArtifact(clean, block.Score) || IsLikelyWatermarkText(clean))
+                {
+                    continue;
+                }
+
+                validNonPromo.Add(clean == block.Text ? block : block with { Text = clean });
+            }
+
+            if (validNonPromo.Count == 0)
+            {
+                return [];
+            }
+
+            for (int i = 0; i < validNonPromo.Count; i++)
+            {
+                OcrDetectedBlock block = validNonPromo[i];
+                if (MatchesAnySuppressed(block))
+                {
+                    continue;
+                }
+
+                bool isEdgePinned = IsEdgeOrCornerPinned(block, validNonPromo);
+                CandidateEntry entry = FindOrAddCandidate(block, timestamp);
+                if (timestamp < entry.MinTimestamp) entry.MinTimestamp = timestamp;
+                if (timestamp > entry.MaxTimestamp) entry.MaxTimestamp = timestamp;
+                entry.EvaluatedSightings++;
+                if (isEdgePinned)
+                {
+                    entry.EdgePinnedSightings++;
+                }
+
+                for (int j = 0; j < validNonPromo.Count; j++)
+                {
+                    if (i == j)
+                    {
+                        continue;
+                    }
+
+                    OcrDetectedBlock other = validNonPromo[j];
+                    if (Math.Abs(other.CenterY - block.CenterY) > 0.10f &&
+                        !MatchesAnySuppressed(other))
+                    {
+                        string otherNorm = StripPunctuationAndSpaces(other.Text);
+                        if (otherNorm.Length > 0 && entry.CoOccurringOtherTexts.Count < 16)
+                        {
+                            entry.CoOccurringOtherTexts.Add(otherNorm);
+                        }
+                    }
+                }
+
+                if (ShouldPromoteCandidate(entry))
+                {
+                    AddSuppressed(new SuppressedSignature(entry.CenterY, entry.CenterX, entry.Text));
+                    _candidates.Remove(entry);
+                }
+            }
+
+            return FilterSuppressedBlocks(validNonPromo);
+        }
+
+        public IReadOnlyList<OcrDetectedBlock> FilterSuppressedBlocks(IReadOnlyList<OcrDetectedBlock> blocks)
+        {
+            if (blocks.Count == 0 || _suppressed.Count == 0)
+            {
+                return blocks;
+            }
+
+            List<OcrDetectedBlock>? kept = null;
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                OcrDetectedBlock block = blocks[i];
+                if (MatchesAnySuppressed(block))
+                {
+                    kept ??= blocks.Take(i).ToList();
+                }
+                else
+                {
+                    kept?.Add(block);
+                }
+            }
+
+            return kept ?? blocks;
+        }
+
+        private CandidateEntry FindOrAddCandidate(OcrDetectedBlock block, TimeSpan timestamp)
+        {
+            foreach (CandidateEntry existing in _candidates)
+            {
+                if (MatchesSpatiallyAndTextually(existing.CenterY, existing.CenterX, existing.Text, block))
+                {
+                    if (block.Text.Length > existing.Text.Length)
+                    {
+                        existing.Text = block.Text;
+                    }
+
+                    return existing;
+                }
+            }
+
+            if (_candidates.Count >= MaxCandidates)
+            {
+                _candidates.RemoveAt(0);
+            }
+
+            var created = new CandidateEntry(block.CenterY, block.CenterX, block.Text, timestamp);
+            _candidates.Add(created);
+            return created;
+        }
+
+        private bool MatchesAnySuppressed(OcrDetectedBlock block)
+        {
+            foreach (SuppressedSignature sig in _suppressed)
+            {
+                if (MatchesSpatiallyAndTextually(sig.CenterY, sig.CenterX, sig.Text, block))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void AddSuppressed(SuppressedSignature signature)
+        {
+            if (_suppressed.Count >= MaxSuppressed)
+            {
+                _suppressed.RemoveAt(0);
+            }
+
+            _suppressed.Add(signature);
+        }
+
+        private static bool ShouldPromoteCandidate(CandidateEntry entry)
+        {
+            TimeSpan span = entry.MaxTimestamp - entry.MinTimestamp;
+            if (entry.EvaluatedSightings >= 10 && span >= CenteredPersistenceDuration)
+            {
+                return true;
+            }
+
+            if (entry.EdgePinnedSightings >= 4 && entry.EvaluatedSightings >= 5 && span >= EdgePersistenceDuration)
+            {
+                return true;
+            }
+
+            return entry.CoOccurringOtherTexts.Count >= 3 &&
+                   (entry.EdgePinnedSightings >= 1 || span >= CoOccurringSwitchMinDuration);
+        }
+
+        private static bool MatchesSpatiallyAndTextually(
+            float refCenterY,
+            float refCenterX,
+            string refText,
+            OcrDetectedBlock block)
+        {
+            if (Math.Abs(refCenterY - block.CenterY) > 0.08f ||
+                Math.Abs(refCenterX - block.CenterX) > 0.16f)
+            {
+                return false;
+            }
+
+            return AreWatermarkTextsSimilar(refText, block.Text);
+        }
+
+        private static bool AreWatermarkTextsSimilar(string aRaw, string bRaw)
+        {
+            if (string.Equals(aRaw, bRaw, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string a = StripPunctuationAndSpaces(aRaw);
+            string b = StripPunctuationAndSpaces(bRaw);
+            if (a.Length == 0 || b.Length == 0)
+            {
+                return false;
+            }
+
+            if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (a.Length >= 4 && b.Length >= 4 &&
+                (a.Contains(b, StringComparison.OrdinalIgnoreCase) || b.Contains(a, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            int maxLen = Math.Max(a.Length, b.Length);
+            return maxLen > 2 && (1.0 - ((double)LevenshteinDistance(a, b) / maxLen)) >= 0.78;
+        }
+
+        private static string NormalizeMediaKey(string mediaPath)
+        {
+            if (string.IsNullOrWhiteSpace(mediaPath))
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                return Uri.TryCreate(mediaPath, UriKind.Absolute, out Uri? uri) && !uri.IsFile
+                    ? mediaPath.Trim()
+                    : Path.GetFullPath(mediaPath);
+            }
+            catch
+            {
+                return mediaPath.Trim();
+            }
+        }
+
+        private sealed class CandidateEntry(float centerY, float centerX, string text, TimeSpan timestamp)
+        {
+            public float CenterY { get; } = centerY;
+            public float CenterX { get; } = centerX;
+            public string Text { get; set; } = text;
+            public TimeSpan MinTimestamp { get; set; } = timestamp;
+            public TimeSpan MaxTimestamp { get; set; } = timestamp;
+            public int EvaluatedSightings { get; set; }
+            public int EdgePinnedSightings { get; set; }
+            public HashSet<string> CoOccurringOtherTexts { get; } = new(StringComparer.OrdinalIgnoreCase);
+        }
+
+        private readonly record struct SuppressedSignature(float CenterY, float CenterX, string Text);
     }
 
     private static bool AreMatchingOcrLines(string first, string second)
