@@ -24,18 +24,24 @@ public sealed class MediaProbeService : IDisposable
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly MediaLibraryStore? _store;
     private readonly Lazy<string?> _ffprobePath;
+    private readonly Func<string, CancellationToken, Task<MediaProbeResult?>>? _documentProber;
     private volatile bool _disposed;
     private int _disposeStarted;
 
     /// <summary>
-    /// Initializes a new <see cref="MediaProbeService"/> with optional persistent store and <c>ffprobe</c> override.
+    /// Initializes a new <see cref="MediaProbeService"/> with optional persistent store, <c>ffprobe</c> override,
+    /// and document prober delegate (e.g., backed by <c>Windows.Data.Pdf</c>).
     /// </summary>
-    public MediaProbeService(MediaLibraryStore? store = null, string? ffprobePath = null)
+    public MediaProbeService(
+        MediaLibraryStore? store = null,
+        string? ffprobePath = null,
+        Func<string, CancellationToken, Task<MediaProbeResult?>>? documentProber = null)
     {
         _store = store;
         _ffprobePath = string.IsNullOrWhiteSpace(ffprobePath)
             ? new Lazy<string?>(() => ExecutableLocator.FindExecutable("ffprobe.exe") ?? "ffprobe")
             : new Lazy<string?>(() => ffprobePath);
+        _documentProber = documentProber;
     }
 
     /// <summary>
@@ -100,6 +106,26 @@ public sealed class MediaProbeService : IDisposable
                 }
             }
 
+            if (SupportedExtensions.Document.Contains(extension) || mediaType == MediaType.Document)
+            {
+                var pdfResult = await Task.Run(() => TryReadPdfHeaderDimensions(filePath), effectiveCt)
+                    .ConfigureAwait(false);
+
+                if ((pdfResult.PixelWidth is not > 0 || pdfResult.PixelHeight is not > 0) && _documentProber is not null)
+                {
+                    pdfResult = await _documentProber(filePath, effectiveCt).ConfigureAwait(false)
+                        ?? new MediaProbeResult(null, null, null);
+                }
+
+                if (pdfResult.PixelWidth.HasValue && pdfResult.PixelHeight.HasValue)
+                {
+                    await SaveToStoreAsync(filePath, fileSize, lastModifiedTicks, mediaType, pdfResult, effectiveCt)
+                        .ConfigureAwait(false);
+                }
+
+                return pdfResult;
+            }
+
             if (SupportedExtensions.Image.Contains(extension))
             {
                 var headerResult = await Task.Run(() => TryReadImageHeaderDimensions(filePath), effectiveCt)
@@ -129,9 +155,21 @@ public sealed class MediaProbeService : IDisposable
                     }
                 }
 
-                var probed = await RunFfprobeAsync(filePath, effectiveCt).ConfigureAwait(false);
+                MediaProbeResult probed;
+                if (string.Equals(extension, ".gifv", StringComparison.OrdinalIgnoreCase))
+                {
+                    var resolution = GifvSourceResolver.ResolveLocalFile(filePath);
+                    probed = resolution.IsHtmlWrapper
+                        ? (File.Exists(resolution.PlayableSource)
+                            ? await RunFfprobeAsync(resolution.PlayableSource, effectiveCt).ConfigureAwait(false)
+                            : new MediaProbeResult(null, null, null))
+                        : await RunFfprobeAsync(filePath, effectiveCt).ConfigureAwait(false);
+                }
+                else
+                {
+                    probed = await RunFfprobeAsync(filePath, effectiveCt).ConfigureAwait(false);
+                }
 
-                // Fallback to binary GIF header if ffprobe failed or is unavailable for animated/static GIFs.
                 if (string.Equals(extension, ".gif", StringComparison.OrdinalIgnoreCase) &&
                     (!probed.PixelWidth.HasValue || !probed.PixelHeight.HasValue))
                 {
@@ -255,6 +293,185 @@ public sealed class MediaProbeService : IDisposable
                 FileOptions.SequentialScan);
 
             return TryReadImageHeaderDimensions(stream);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return new MediaProbeResult(null, null, null);
+        }
+    }
+
+    /// <summary>
+    /// Checks whether a file is an animated WebP container (RIFF WEBP with VP8X animation flag or ANIM chunk).
+    /// </summary>
+    public static bool IsAnimatedWebP(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var stream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
+
+            return IsAnimatedWebP(stream);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Checks whether a stream starts with an animated WebP header (<c>VP8X</c> animation bit or <c>ANIM</c> chunk).
+    /// </summary>
+    public static bool IsAnimatedWebP(Stream stream)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+
+        Span<byte> buf = stackalloc byte[64];
+        int read = ReadUpTo(stream, buf);
+        if (read < 16)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> span = buf[..read];
+        if (!IsRiffWebPHeader(span))
+        {
+            return false;
+        }
+
+        if (span.Length >= 21 &&
+            span[12] == (byte)'V' && span[13] == (byte)'P' && span[14] == (byte)'8' && span[15] == (byte)'X' &&
+            (span[20] & 0x02) != 0)
+        {
+            return true;
+        }
+
+        // Fallback scan for an ANIM chunk within the first header window.
+        for (int i = 12; i <= span.Length - 4; i++)
+        {
+            if (span[i] == (byte)'A' && span[i + 1] == (byte)'N' && span[i + 2] == (byte)'I' && span[i + 3] == (byte)'M')
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true when the file signature matches RIFF/WEBP regardless of filename extension.
+    /// </summary>
+    public static bool LooksLikeWebP(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var stream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 128,
+                FileOptions.SequentialScan);
+
+            Span<byte> header = stackalloc byte[16];
+            int read = ReadUpTo(stream, header);
+            return read >= 12 && IsRiffWebPHeader(header[..read]);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsRiffWebPHeader(ReadOnlySpan<byte> bytes) =>
+        bytes.Length >= 12 &&
+        bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F' &&
+        bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P';
+
+    /// <summary>
+    /// Reads approximate logical DIP dimensions from an uncompressed PDF's first <c>/MediaBox</c>
+    /// without external dependencies or spawning processes.
+    /// </summary>
+    public static MediaProbeResult TryReadPdfHeaderDimensions(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+        {
+            return new MediaProbeResult(null, null, null);
+        }
+
+        try
+        {
+            using var stream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
+
+            byte[] buf = new byte[(int)Math.Min(128 * 1024, stream.Length)];
+            int read = ReadUpTo(stream, buf);
+            if (read < 8 || !System.Text.Encoding.ASCII.GetString(buf, 0, Math.Min(read, 16)).Contains("%PDF-", StringComparison.Ordinal))
+            {
+                return new MediaProbeResult(null, null, null);
+            }
+
+            string text = System.Text.Encoding.Latin1.GetString(buf, 0, read);
+            var match = System.Text.RegularExpressions.Regex.Match(
+                text,
+                @"/MediaBox\s*\[\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\]",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+            // Rebuilt/appended PDFs often place the /Pages /MediaBox near EOF instead of the start.
+            if (!match.Success && stream.CanSeek && stream.Length > buf.Length)
+            {
+                int tailSize = (int)Math.Min(128 * 1024, stream.Length);
+                stream.Seek(-tailSize, SeekOrigin.End);
+                int tailRead = ReadUpTo(stream, buf.AsSpan(0, tailSize));
+                if (tailRead > 0)
+                {
+                    string tailText = System.Text.Encoding.Latin1.GetString(buf, 0, tailRead);
+                    match = System.Text.RegularExpressions.Regex.Match(
+                        tailText,
+                        @"/MediaBox\s*\[\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\]",
+                        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+                }
+            }
+
+            if (!match.Success)
+            {
+                return new MediaProbeResult(null, null, null);
+            }
+
+            if (double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double x0) &&
+                double.TryParse(match.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double y0) &&
+                double.TryParse(match.Groups[3].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double x1) &&
+                double.TryParse(match.Groups[4].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double y1))
+            {
+                // Convert PDF points (1/72 in) to 96 DPI logical pixels (x 96/72 = 4/3) to match Windows.Data.Pdf sizing.
+                int w = Math.Max(1, (int)Math.Round(Math.Abs(x1 - x0) * (96.0 / 72.0)));
+                int h = Math.Max(1, (int)Math.Round(Math.Abs(y1 - y0) * (96.0 / 72.0)));
+                if (w > 0 && h > 0)
+                {
+                    return new MediaProbeResult(null, w, h);
+                }
+            }
+
+            return new MediaProbeResult(null, null, null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
@@ -480,8 +697,8 @@ public sealed class MediaProbeService : IDisposable
 
     private static bool NeedsMetadata(PlaylistItem item)
     {
-        bool needsDimensions = (item.IsImage || item.IsVideo) && !item.ResolutionPixelCount.HasValue;
-        bool needsDuration = !item.IsImage && item.Duration is null;
+        bool needsDimensions = (item.IsImage || item.IsVideo || item.IsDocument) && !item.ResolutionPixelCount.HasValue;
+        bool needsDuration = !item.IsImage && !item.IsDocument && item.Duration is null;
         return needsDimensions || needsDuration;
     }
 
@@ -498,11 +715,11 @@ public sealed class MediaProbeService : IDisposable
             return false;
         }
 
-        bool isImage = SupportedExtensions.Image.Contains(extension);
-        bool isVisual = isImage || SupportedExtensions.Video.Contains(extension);
+        bool isImageOrDoc = SupportedExtensions.Image.Contains(extension) || SupportedExtensions.Document.Contains(extension);
+        bool isVisual = isImageOrDoc || SupportedExtensions.Video.Contains(extension);
         bool hasDimensions = cached.PixelWidth is > 0 && cached.PixelHeight is > 0;
 
-        return (!isVisual || hasDimensions) && (isImage || cached.Duration.HasValue);
+        return (!isVisual || hasDimensions) && (isImageOrDoc || cached.Duration.HasValue);
     }
 
     private static bool TryParsePng(ReadOnlySpan<byte> bytes, out int width, out int height)

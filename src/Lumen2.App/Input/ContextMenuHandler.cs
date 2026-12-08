@@ -32,6 +32,7 @@ public sealed class ContextMenuHandler
         menu.Items.Add(CreateItem("Stop", "S", () => _vm.StopCommand.Execute(null)));
         menu.Items.Add(CreateItem("Previous", "P", () => _vm.PreviousCommand.Execute(null)));
         menu.Items.Add(CreateItem("Next", "N", () => _vm.NextCommand.Execute(null)));
+        menu.Items.Add(CreateItem(_vm.IsFullscreen ? "Exit Fullscreen" : "Fullscreen", "F / F11", () => _vm.ToggleFullscreenCommand.Execute(null)));
         menu.Items.Add(new Separator());
 
         var cfg = _vm.ConfigService.GetSnapshot();
@@ -50,8 +51,10 @@ public sealed class ContextMenuHandler
         menu.Items.Add(CreateItem("Media Info...", "I", () => _vm.ShowMediaInfoCommand.Execute(null)));
         menu.Items.Add(new Separator());
 
+        menu.Items.Add(CreateItem("Open File...", "Ctrl+Shift+O", () => _vm.OpenFileCommand.Execute(null)));
         menu.Items.Add(CreateItem("Open Folder...", "Ctrl+O", () => _vm.OpenFolderCommand.Execute(null)));
         menu.Items.Add(CreateItem("Open Stream URL...", "Ctrl+U", () => _vm.OpenUrlCommand.Execute(null)));
+        menu.Items.Add(CreateItem("Load Playlist (.m3u8 / .m3u)...", "Ctrl+Shift+L", () => _vm.LoadPlaylistCommand.Execute(null)));
         menu.Items.Add(CreateItem("Keyboard Shortcuts...", "F1", () => _vm.ShowShortcutsCommand.Execute(null)));
         menu.Items.Add(CreateItem("Settings...", "Ctrl+,", () => _vm.OpenSettingsCommand.Execute(null)));
         menu.Items.Add(CreateItem("Set Lumen2 as Default Media App", null, RegisterFileAssociations));
@@ -118,11 +121,25 @@ public sealed class ContextMenuHandler
         }
 
         menu.Items.Add(CreateItem("Sort by Name", null, () => _vm.Playlist.SortMode = Core.Models.SortMode.NameAsc));
+        menu.Items.Add(CreateItem("Sort by Name (Z-A)", null, () => _vm.Playlist.SortMode = Core.Models.SortMode.NameDesc));
         menu.Items.Add(CreateItem("Sort by Size", null, () => _vm.Playlist.SortMode = Core.Models.SortMode.SizeDesc));
         menu.Items.Add(CreateItem("Sort by Duration", null, () => _vm.Playlist.SortMode = Core.Models.SortMode.DurationDesc));
         menu.Items.Add(CreateItem("Sort by Resolution", null, () => _vm.Playlist.SortMode = Core.Models.SortMode.ResolutionDesc));
+
+        var groupSortMenu = new MenuItem { Header = "Sort Groups By" };
+        groupSortMenu.Items.Add(CreateItem("Same as File", null, () => _vm.Playlist.GroupSortMode = null));
+        groupSortMenu.Items.Add(CreateItem("Size (Largest First)", null, () => _vm.Playlist.GroupSortMode = Core.Models.SortMode.SizeDesc));
+        groupSortMenu.Items.Add(CreateItem("Size (Smallest First)", null, () => _vm.Playlist.GroupSortMode = Core.Models.SortMode.SizeAsc));
+        groupSortMenu.Items.Add(CreateItem("Name (A-Z)", null, () => _vm.Playlist.GroupSortMode = Core.Models.SortMode.NameAsc));
+        groupSortMenu.Items.Add(CreateItem("Name (Z-A)", null, () => _vm.Playlist.GroupSortMode = Core.Models.SortMode.NameDesc));
+        groupSortMenu.Items.Add(CreateItem("Duration (Longest)", null, () => _vm.Playlist.GroupSortMode = Core.Models.SortMode.DurationDesc));
+        groupSortMenu.Items.Add(CreateItem("Resolution (Highest)", null, () => _vm.Playlist.GroupSortMode = Core.Models.SortMode.ResolutionDesc));
+        menu.Items.Add(groupSortMenu);
+
         menu.Items.Add(CreateItem("Toggle Group by Folder", null, () => _vm.Playlist.GroupByFolder = !_vm.Playlist.GroupByFolder));
+        menu.Items.Add(CreateItem("Toggle Group by Parent Folder (Subfolders)", null, () => _vm.Playlist.GroupByParentFolder = !_vm.Playlist.GroupByParentFolder));
         menu.Items.Add(new Separator());
+        menu.Items.Add(CreateItem("Load Playlist (.m3u8 / .m3u)...", "Ctrl+Shift+L", () => _vm.LoadPlaylistCommand.Execute(null)));
         menu.Items.Add(CreateItem("Save Playlist (.m3u8)...", "Ctrl+S", () => _vm.SavePlaylistCommand.Execute(null)));
 
         var openFavMenu = BuildOpenFavoriteFolderSubmenu();
@@ -146,6 +163,7 @@ public sealed class ContextMenuHandler
         ArgumentNullException.ThrowIfNull(folder);
         var menu = new ContextMenu();
         menu.Items.Add(CreateItem("Open in Playlist", null, () => _ = _vm.OpenFolderAsync(folder.FullPath)));
+        menu.Items.Add(CreateItem("Open Folder + Subfolders in Playlist", null, () => _ = _vm.OpenParentFolderWithSubfoldersAsync(folder.FullPath)));
         menu.Items.Add(CreateItem("Count Media Files", null, () => _ = folder.ComputeStatsAsync()));
         menu.Items.Add(CreateItem("Open in Windows Explorer", null, () => OpenFolderInExplorer(folder.FullPath)));
         return menu;

@@ -84,6 +84,7 @@
                             <TextBlock Text="1..9 / Numpad 1..9 — Move to Favorite Folder" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
                             <TextBlock Text="Ctrl+Z — Undo Last Favorite Move" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
                             <TextBlock Text="Ctrl+O / Ctrl+U / Ctrl+S — Folder / URL / Save M3U8" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
+                            <TextBlock Text="Ctrl+Shift+O / Ctrl+Shift+L — Open File / Load Playlist" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
                             <TextBlock Text="I / Ctrl+, / F1 — Media Info / Settings / Shortcuts" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
                         </UniformGrid>
                     </StackPanel>

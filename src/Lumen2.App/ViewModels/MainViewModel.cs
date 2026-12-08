@@ -38,6 +38,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private readonly ILiveTranslationSessionFactory _translationFactory;
     private readonly ISubtitleOverlayTarget _overlayTarget;
     private readonly Func<string?> _folderPicker;
+    private readonly Func<IReadOnlyList<string>> _filePicker;
     private readonly Action<Action>? _uiDispatch;
 
     private readonly DispatcherTimer? _osdTimer;
@@ -61,8 +62,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private bool _isPlaylistVisible = true;
     private bool _preMiniSidebarVisible = true;
     private bool _preMiniPlaylistVisible = true;
+    private bool _preFullscreenSidebarVisible = true;
+    private bool _preFullscreenPlaylistVisible = true;
+    private bool _preFullscreenTranscriptOpen;
     private bool _isThumbnailGridVisible;
     private bool _isPhotoMode;
+    private bool _isPdfMode;
     private bool _isFullscreen;
     private bool _isAlwaysOnTop;
     private bool _isMiniPlayer;
@@ -89,6 +94,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private bool _isTranscriptDrawerOpen;
     private WhisperActiveRuntime _activeTranslationRuntime = WhisperActiveRuntime.Unknown;
     private double? _pendingResumePositionSeconds;
+    private bool _suppressGroupingRescan;
     private int _disposed;
 
     /// <summary>Creates the main ViewModel. Performs zero blocking DB dumps or ffprobe calls at startup.</summary>
@@ -107,7 +113,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ILiveTranslationSessionFactory translationFactory,
         ISubtitleOverlayTarget? overlayTargetOverride = null,
         Func<string?>? folderPickerOverride = null,
-        Action<Action>? uiDispatch = null)
+        Action<Action>? uiDispatch = null,
+        Func<IReadOnlyList<string>>? filePickerOverride = null)
     {
         ArgumentNullException.ThrowIfNull(configService);
         ArgumentNullException.ThrowIfNull(playback);
@@ -136,6 +143,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _translationFactory = translationFactory;
         _overlayTarget = overlayTargetOverride ?? playback.Engine;
         _folderPicker = folderPickerOverride ?? DefaultOpenFolderDialog;
+        _filePicker = filePickerOverride ?? DefaultOpenFileDialog;
         _uiDispatch = uiDispatch;
 
         WireSubViewModels();
@@ -163,6 +171,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             _positionSaveTimer.Start();
         }
 
+        OpenFileCommand = new RelayCommand(ExecuteOpenFiles);
         OpenFolderCommand = new RelayCommand(ExecuteOpenFolder);
         OpenUrlCommand = new RelayCommand(() => OpenUrlRequested?.Invoke());
         NextCommand = new RelayCommand(() => PlayNext());
@@ -178,6 +187,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ToggleLiveTranslationCommand = new RelayCommand(() => _ = ToggleLiveTranslationAsync());
         ToggleTranscriptDrawerCommand = new RelayCommand(() => IsTranscriptDrawerOpen = !IsTranscriptDrawerOpen);
         CopyTranscriptCommand = new RelayCommand(CopyTranscriptToClipboard);
+        LoadPlaylistCommand = new RelayCommand(() => LoadPlaylistRequested?.Invoke());
         SavePlaylistCommand = new RelayCommand(() => SavePlaylistRequested?.Invoke());
         ShowShortcutsCommand = new RelayCommand(() => ShortcutsRequested?.Invoke());
         OpenSettingsCommand = new RelayCommand(() => SettingsRequested?.Invoke());
@@ -197,6 +207,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Raised when leaving photo viewer mode.</summary>
     public event Action? PhotoCleared;
 
+    /// <summary>Raised to load a PDF document inside the integrated PdfViewer.</summary>
+    public event Action<string>? PdfLoadRequested;
+
+    /// <summary>Raised when leaving PDF document viewer mode.</summary>
+    public event Action? PdfCleared;
+
     /// <summary>Raised when the thumbnail grid should synchronize with playlist items.</summary>
     public event Action? ThumbnailGridRefreshRequested;
 
@@ -205,6 +221,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Raised when the user requests the keyboard shortcuts reference dialog.</summary>
     public event Action? ShortcutsRequested;
+
+    /// <summary>Raised when the user requests loading a saved M3U/M3U8 playlist file.</summary>
+    public event Action? LoadPlaylistRequested;
 
     /// <summary>Raised when the user requests saving the current playlist as M3U8.</summary>
     public event Action? SavePlaylistRequested;
@@ -238,6 +257,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Live translated cues shown in the interactive transcript drawer.</summary>
     public ObservableCollection<LiveTranscriptEntry> LiveTranscriptCues { get; } = [];
+
+    /// <summary>Opens one or more media or PDF files directly via file dialog.</summary>
+    public ICommand OpenFileCommand { get; }
 
     /// <summary>Opens a folder browser dialog.</summary>
     public ICommand OpenFolderCommand { get; }
@@ -283,6 +305,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Copies currently buffered live translation lines to the system clipboard.</summary>
     public ICommand CopyTranscriptCommand { get; }
+
+    /// <summary>Prompts to load a saved M3U/M3U8 playlist file.</summary>
+    public ICommand LoadPlaylistCommand { get; }
 
     /// <summary>Prompts to save the current playlist as M3U8.</summary>
     public ICommand SavePlaylistCommand { get; }
@@ -377,7 +402,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
     }
 
-    /// <summary>True when viewing a still image in PhotoViewer.</summary>
+    /// <summary>True when viewing a still or animated image in PhotoViewer.</summary>
     public bool IsPhotoMode
     {
         get => _isPhotoMode;
@@ -392,11 +417,26 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
     }
 
-    /// <summary>True when neither active video nor photo nor thumbnail grid is showing.</summary>
-    public bool IsIdleMode => !IsThumbnailGridVisible && !IsPhotoMode && CurrentMediaItem is null;
+    /// <summary>True when viewing a PDF document in PdfViewer.</summary>
+    public bool IsPdfMode
+    {
+        get => _isPdfMode;
+        private set
+        {
+            if (SetField(ref _isPdfMode, value))
+            {
+                OnPropertyChanged(nameof(IsVideoSurfaceVisible));
+                OnPropertyChanged(nameof(IsIdleMode));
+                OnPropertyChanged(nameof(CanToggleLiveTranslation));
+            }
+        }
+    }
+
+    /// <summary>True when neither active video nor photo nor PDF nor thumbnail grid is showing.</summary>
+    public bool IsIdleMode => !IsThumbnailGridVisible && !IsPhotoMode && !IsPdfMode && CurrentMediaItem is null;
 
     /// <summary>True when the native Win32 libmpv surface should be displayed.</summary>
-    public bool IsVideoSurfaceVisible => !IsThumbnailGridVisible && !IsPhotoMode && CurrentMediaItem is not null;
+    public bool IsVideoSurfaceVisible => !IsThumbnailGridVisible && !IsPhotoMode && !IsPdfMode && CurrentMediaItem is not null;
 
     /// <summary>True when window is in borderless fullscreen mode.</summary>
     public bool IsFullscreen
@@ -406,6 +446,27 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         {
             if (SetField(ref _isFullscreen, value))
             {
+                if (value)
+                {
+                    if (IsMiniPlayer)
+                    {
+                        IsMiniPlayer = false;
+                    }
+
+                    _preFullscreenSidebarVisible = IsSidebarVisible;
+                    _preFullscreenPlaylistVisible = IsPlaylistVisible;
+                    _preFullscreenTranscriptOpen = IsTranscriptDrawerOpen;
+                    IsSidebarVisible = false;
+                    IsPlaylistVisible = false;
+                    IsTranscriptDrawerOpen = false;
+                }
+                else
+                {
+                    IsSidebarVisible = _preFullscreenSidebarVisible;
+                    IsPlaylistVisible = _preFullscreenPlaylistVisible;
+                    IsTranscriptDrawerOpen = _preFullscreenTranscriptOpen;
+                }
+
                 FullscreenChanged?.Invoke(value);
             }
         }
@@ -432,6 +493,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         {
             if (SetField(ref _isMiniPlayer, value))
             {
+                if (value && IsFullscreen)
+                {
+                    IsFullscreen = false;
+                }
+
                 if (value)
                 {
                     _preMiniSidebarVisible = IsSidebarVisible;
@@ -513,7 +579,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>True when live translation can be toggled for the active media.</summary>
     public bool CanToggleLiveTranslation =>
-        CurrentMediaItem is not null && !CurrentMediaItem.IsImage;
+        CurrentMediaItem is not null && !CurrentMediaItem.IsImage && !CurrentMediaItem.IsDocument;
 
     /// <summary>Shows a brief HUD overlay banner.</summary>
     public void ShowOsd(string message)
@@ -530,7 +596,14 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Opens command-line or dropped files/folders and starts playback cleanly.</summary>
     public async Task OpenPathsAsync(IEnumerable<string> rawPaths, bool autoplayFirst = true, CancellationToken ct = default)
     {
-        var paths = rawPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        var paths = rawPaths
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Select(p =>
+            {
+                var trimmed = p.Trim().Trim('"');
+                return (File.Exists(trimmed) || Directory.Exists(trimmed)) ? Path.GetFullPath(trimmed) : trimmed;
+            })
+            .ToList();
         if (paths.Count == 0)
         {
             return;
@@ -549,8 +622,15 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         if (paths.Count == 1 && IsPlaylistFile(paths[0]))
         {
+            _scanCts?.Cancel();
+            _probeCts?.Cancel();
+            CurrentFolderPath = string.Empty;
+            _folderWatcher.UnwatchAll();
             Playlist.LoadPlaylist(paths[0]);
+            RecordRecentPlaylist(paths[0]);
             ThumbnailGridRefreshRequested?.Invoke();
+            StatusText = Playlist.ItemCountText;
+            ShowOsd($"Playlist loaded: {Path.GetFileName(paths[0])} ({Playlist.Model.Count})");
             StartPlaylistMetadataPipeline(folderPath: null);
             if (autoplayFirst && Playlist.Model.Count > 0)
             {
@@ -640,6 +720,27 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         await PlayItemAsync(item).ConfigureAwait(true);
     }
 
+    /// <summary>Opens <paramref name="folderPath"/> with parent-folder nested subfolder grouping enabled.</summary>
+    public async Task OpenParentFolderWithSubfoldersAsync(string folderPath, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
+        {
+            return;
+        }
+
+        _suppressGroupingRescan = true;
+        try
+        {
+            Playlist.GroupByParentFolder = true;
+        }
+        finally
+        {
+            _suppressGroupingRescan = false;
+        }
+
+        await OpenFolderAsync(folderPath, autoplayFirst: false, ct: ct).ConfigureAwait(true);
+    }
+
     /// <summary>Scans a folder incrementally without calling ffprobe eagerly.</summary>
     public async Task OpenFolderAsync(
         string folderPath,
@@ -652,6 +753,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return;
         }
 
+        bool includeSubfolders = Playlist.GroupByParentFolder;
         _scanCts?.Cancel();
         _scanCts?.Dispose();
         _scanCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -659,7 +761,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         _probeCts?.Cancel();
         CurrentFolderPath = folderPath;
-        _folderWatcher.WatchSingleFolder(folderPath, includeSubdirectories: false);
+        _folderWatcher.WatchSingleFolder(folderPath, includeSubdirectories: includeSubfolders);
         IsScanning = true;
         StatusText = $"Scanning {folderPath}...";
 
@@ -680,14 +782,14 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                 },
                 progress: null,
                 ct: scanCt,
-                recursive: false).ConfigureAwait(true);
+                recursive: includeSubfolders).ConfigureAwait(true);
 
             if (scanCt.IsCancellationRequested)
             {
                 return;
             }
 
-            Playlist.SetItems(allItems);
+            Playlist.SetFolderItems(folderPath, allItems);
             ThumbnailGridRefreshRequested?.Invoke();
             StatusText = Playlist.ItemCountText;
 
@@ -696,6 +798,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             if (!string.IsNullOrWhiteSpace(selectedFileToPlay))
             {
                 var idx = Playlist.FindIndexByPath(selectedFileToPlay);
+                if (idx < 0 && File.Exists(selectedFileToPlay) && SupportedExtensions.IsSupported(selectedFileToPlay))
+                {
+                    Playlist.AddItems([DisplayFormatHelper.CreatePlaylistItem(selectedFileToPlay)]);
+                    idx = Playlist.FindIndexByPath(selectedFileToPlay);
+                }
+
                 if (idx >= 0)
                 {
                     Playlist.PlayAt(idx);
@@ -742,11 +850,13 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         _pendingResumePositionSeconds = null;
-        CurrentMediaItem = item;
-        Playlist.SyncCurrentItem(item.FilePath);
         IsThumbnailGridVisible = false;
 
-        if (item.IsImage)
+        bool treatAsPhoto = item.IsImage ||
+                            (string.Equals(Path.GetExtension(item.FilePath), ".gif", StringComparison.OrdinalIgnoreCase) &&
+                             MediaProbeService.LooksLikeWebP(item.FilePath));
+
+        if (item.IsDocument)
         {
             if (Playback.HasActiveMedia)
             {
@@ -754,7 +864,37 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             }
 
             ClearOverlaySafely();
+            if (IsPhotoMode)
+            {
+                IsPhotoMode = false;
+                PhotoCleared?.Invoke();
+            }
+
+            IsPdfMode = true;
+            CurrentMediaItem = item;
+            Playlist.SyncCurrentItem(item.FilePath);
+            PdfLoadRequested?.Invoke(item.FilePath);
+            StatusText = item.FileName;
+            return;
+        }
+
+        if (treatAsPhoto)
+        {
+            if (Playback.HasActiveMedia)
+            {
+                Playback.Stop();
+            }
+
+            ClearOverlaySafely();
+            if (IsPdfMode)
+            {
+                IsPdfMode = false;
+                PdfCleared?.Invoke();
+            }
+
             IsPhotoMode = true;
+            CurrentMediaItem = item;
+            Playlist.SyncCurrentItem(item.FilePath);
             var siblingImages = Playlist.Model.Items
                 .Where(x => x.IsImage)
                 .Select(x => x.FilePath)
@@ -768,6 +908,50 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         {
             IsPhotoMode = false;
             PhotoCleared?.Invoke();
+        }
+
+        if (IsPdfMode)
+        {
+            IsPdfMode = false;
+            PdfCleared?.Invoke();
+        }
+
+        CurrentMediaItem = item;
+        Playlist.SyncCurrentItem(item.FilePath);
+
+        string playableTarget = item.FilePath;
+        if (SupportedExtensions.IsLoopingAnimation(item.FilePath) &&
+            string.Equals(Path.GetExtension(item.FilePath), ".gifv", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                playableTarget = await ResolveGifvPlayableTargetAsync(item.FilePath, itemCt).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                playableTarget = item.FilePath;
+            }
+        }
+        else if (Uri.TryCreate(item.FilePath, UriKind.Absolute, out Uri? streamUri) &&
+                 (streamUri.Scheme == Uri.UriSchemeHttp || streamUri.Scheme == Uri.UriSchemeHttps) &&
+                 string.Equals(Path.GetExtension(streamUri.AbsolutePath), ".gifv", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                playableTarget = await GifvSourceResolver.ResolveStreamUrlAsync(item.FilePath, itemCt).ConfigureAwait(true);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                playableTarget = item.FilePath;
+            }
         }
 
         try
@@ -801,7 +985,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return;
         }
 
-        Playback.LoadMedia(item.FilePath);
+        bool shouldLoop = SupportedExtensions.IsLoopingAnimation(item.FilePath) ||
+                          SupportedExtensions.IsLoopingAnimation(playableTarget);
+        Playback.LoadMedia(playableTarget, forceLoop: shouldLoop);
         StatusText = item.FileName;
 
         if (keepTranslationAcrossVideos && ReferenceEquals(CurrentMediaItem, item))
@@ -811,6 +997,17 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                 : TimeSpan.Zero;
             await StartLiveTranslationForCurrentMediaAsync(initialPos).ConfigureAwait(true);
         }
+    }
+
+    private static Task<string> ResolveGifvPlayableTargetAsync(string filePathOrUrl, CancellationToken ct)
+    {
+        if (File.Exists(filePathOrUrl))
+        {
+            var localResolution = GifvSourceResolver.ResolveLocalFile(filePathOrUrl);
+            return Task.FromResult(localResolution.PlayableSource);
+        }
+
+        return GifvSourceResolver.ResolveStreamUrlAsync(filePathOrUrl, ct);
     }
 
     private Task AwaitPendingPlayAsync()
@@ -843,6 +1040,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             PhotoCleared?.Invoke();
         }
 
+        if (IsPdfMode)
+        {
+            IsPdfMode = false;
+            PdfCleared?.Invoke();
+        }
+
         CurrentMediaItem = null;
         StatusText = "Stopped";
     }
@@ -863,7 +1066,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     private async Task StartLiveTranslationForCurrentMediaAsync(TimeSpan initialPosition)
     {
-        if (CurrentMediaItem is null || CurrentMediaItem.IsImage)
+        if (CurrentMediaItem is null || CurrentMediaItem.IsImage || CurrentMediaItem.IsDocument)
         {
             LiveTranslationStatusText = "Video required";
             ShowOsd("Open a video to start live translation");
@@ -1124,7 +1327,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         var pos = Playback.Position;
         var duration = Playback.Duration > 0 ? Playback.Duration : item.Duration ?? 0d;
-        if (duration > 10.0 && pos >= duration - 5.0)
+        if ((duration > 10.0 && pos >= duration - 5.0) ||
+            (duration > 0 && pos >= duration - 0.75))
         {
             return (item.FilePath, 0d, duration);
         }
@@ -1166,6 +1370,16 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             ShowOsd(msg);
         };
         Playlist.SortMetadataNeeded += _ => StartPlaylistMetadataPipeline(folderPath: null);
+        Playlist.PropertyChanged += (_, e) =>
+        {
+            if (!_suppressGroupingRescan &&
+                e.PropertyName == nameof(PlaylistViewModel.GroupByParentFolder) &&
+                !string.IsNullOrWhiteSpace(CurrentFolderPath) &&
+                Directory.Exists(CurrentFolderPath))
+            {
+                _ = ReloadCurrentFolderForParentGroupingAsync(CurrentFolderPath);
+            }
+        };
 
         Playback.PropertyChanged += (_, e) =>
         {
@@ -1185,7 +1399,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         {
             _ = aid;
             if (IsLiveTranslationEnabled &&
-                CurrentMediaItem is { IsImage: false } &&
+                CurrentMediaItem is { IsImage: false, IsDocument: false } &&
                 _translationSession is not null)
             {
                 var nextStream = Playback.GetActiveAudioStreamIndex();
@@ -1199,7 +1413,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         Playback.VideoSizeChanged += (width, height) =>
         {
-            if (CurrentMediaItem is { IsImage: false } current && width > 0 && height > 0)
+            if (CurrentMediaItem is { IsImage: false, IsDocument: false } current && width > 0 && height > 0)
             {
                 current.PixelWidth = width;
                 current.PixelHeight = height;
@@ -1234,7 +1448,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             }
 
             if (IsLiveTranslationEnabled &&
-                CurrentMediaItem is { IsImage: false } &&
+                CurrentMediaItem is { IsImage: false, IsDocument: false } &&
                 _translationSession is not null)
             {
                 var loadedStream = Playback.GetActiveAudioStreamIndex();
@@ -1255,7 +1469,10 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             }
 
             var folder = Path.GetDirectoryName(addedPath);
-            if (!string.Equals(folder, CurrentFolderPath, StringComparison.OrdinalIgnoreCase))
+            var matchesFolder = Playlist.GroupByParentFolder
+                ? PlaylistModel.IsSameOrDescendantFolder(folder, CurrentFolderPath)
+                : string.Equals(folder, CurrentFolderPath, StringComparison.OrdinalIgnoreCase);
+            if (!matchesFolder)
             {
                 return;
             }
@@ -1272,6 +1489,72 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
             UiDispatcher.Post(_uiDispatch, AppendOnUi);
         };
+    }
+
+    private async Task ReloadCurrentFolderForParentGroupingAsync(string folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath) || _disposed != 0)
+        {
+            return;
+        }
+
+        var includeSubfolders = Playlist.GroupByParentFolder;
+        var activeItem = CurrentMediaItem;
+        _scanCts?.Cancel();
+        _scanCts?.Dispose();
+        _scanCts = new CancellationTokenSource();
+        var scanCt = _scanCts.Token;
+
+        _folderWatcher.WatchSingleFolder(folderPath, includeSubdirectories: includeSubfolders);
+        IsScanning = true;
+
+        try
+        {
+            var allItems = new List<PlaylistItem>();
+            await _scannerService.ScanPathsAsync(
+                [folderPath],
+                batchSize: 120,
+                onBatch: (batchPaths, _) =>
+                {
+                    foreach (var p in batchPaths)
+                    {
+                        allItems.Add(DisplayFormatHelper.CreatePlaylistItem(p));
+                    }
+
+                    return Task.CompletedTask;
+                },
+                progress: null,
+                ct: scanCt,
+                recursive: includeSubfolders).ConfigureAwait(true);
+
+            if (scanCt.IsCancellationRequested || _disposed != 0)
+            {
+                return;
+            }
+
+            if (activeItem is not null &&
+                !allItems.Any(i => string.Equals(i.FilePath, activeItem.FilePath, StringComparison.OrdinalIgnoreCase)))
+            {
+                allItems.Add(activeItem);
+            }
+
+            Playlist.SetFolderItems(folderPath, allItems);
+            if (activeItem is not null)
+            {
+                Playlist.SyncCurrentItem(activeItem.FilePath);
+            }
+
+            ThumbnailGridRefreshRequested?.Invoke();
+            StatusText = Playlist.ItemCountText;
+            StartPlaylistMetadataPipeline(folderPath);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            IsScanning = false;
+        }
     }
 
     private void StartPlaylistMetadataPipeline(string? folderPath)
@@ -1352,14 +1635,14 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     }
 
     private static bool NeedsMetadataForPlaylist(PlaylistItem item) =>
-        (!item.IsImage && item.Duration is not > 0) ||
-        ((item.IsImage || item.IsVideo) && (item.PixelWidth is not > 0 || item.PixelHeight is not > 0));
+        (!item.IsImage && !item.IsDocument && item.Duration is not > 0) ||
+        ((item.IsImage || item.IsVideo || item.IsDocument) && (item.PixelWidth is not > 0 || item.PixelHeight is not > 0));
 
     private void SyncActiveDurationMetadata()
     {
         var current = CurrentMediaItem;
         var dur = Playback.Duration;
-        if (current is null || current.IsImage || !double.IsFinite(dur) || dur <= 0)
+        if (current is null || current.IsImage || current.IsDocument || !double.IsFinite(dur) || dur <= 0)
         {
             return;
         }
@@ -1406,6 +1689,15 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return 0;
+        }
+    }
+
+    private void ExecuteOpenFiles()
+    {
+        var chosen = _filePicker();
+        if (chosen is { Count: > 0 })
+        {
+            _ = OpenPathsAsync(chosen, autoplayFirst: true);
         }
     }
 
@@ -1475,7 +1767,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
              sourceLangChanged || targetLangChanged || inputModeChanged || secondaryBackendChanged || pivotModeChanged ||
              endpointChanged || llmModelChanged || llmKeyChanged) &&
             IsLiveTranslationEnabled &&
-            CurrentMediaItem is { IsImage: false })
+            CurrentMediaItem is { IsImage: false, IsDocument: false })
         {
             _ = RestartLiveTranslationAsync();
             return;
@@ -1598,6 +1890,13 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     public Task<IReadOnlyList<MediaEntryRecord>> GetRecentlyPlayedAsync(int limit = 15, CancellationToken ct = default) =>
         _libraryStore.GetRecentlyPlayedAsync(Math.Max(1, limit), ct);
 
+    /// <summary>Returns recently saved or opened playlist files that still exist on disk.</summary>
+    public IReadOnlyList<string> GetRecentPlaylists(int limit = 8) =>
+        (_configService.GetSnapshot().RecentPlaylists ?? [])
+            .Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p))
+            .Take(Math.Max(1, limit))
+            .ToList();
+
     /// <summary>Saves the current playlist items to an M3U8 file.</summary>
     public void SavePlaylist(string m3uPath)
     {
@@ -1607,7 +1906,28 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         Playlist.SavePlaylist(m3uPath);
+        RecordRecentPlaylist(m3uPath);
         ShowOsd($"Playlist saved: {Path.GetFileName(m3uPath)}");
+    }
+
+    private void RecordRecentPlaylist(string m3uPath)
+    {
+        if (string.IsNullOrWhiteSpace(m3uPath))
+        {
+            return;
+        }
+
+        string normalized = Path.GetFullPath(m3uPath.Trim());
+        _configService.Update(cfg =>
+        {
+            cfg.RecentPlaylists ??= [];
+            cfg.RecentPlaylists.RemoveAll(p => string.Equals(p, normalized, StringComparison.OrdinalIgnoreCase));
+            cfg.RecentPlaylists.Insert(0, normalized);
+            if (cfg.RecentPlaylists.Count > 10)
+            {
+                cfg.RecentPlaylists.RemoveRange(10, cfg.RecentPlaylists.Count - 10);
+            }
+        });
     }
 
     /// <summary>Shifts live translation display offset in milliseconds (<c>-5000..5000</c>).</summary>
@@ -1699,13 +2019,13 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     private async Task RestartLiveTranslationAsync()
     {
-        if (_disposed != 0 || !IsLiveTranslationEnabled || CurrentMediaItem is not { IsImage: false })
+        if (_disposed != 0 || !IsLiveTranslationEnabled || CurrentMediaItem is not { IsImage: false, IsDocument: false })
         {
             return;
         }
 
         await StopTranslationSessionAsync().ConfigureAwait(true);
-        if (_disposed == 0 && CurrentMediaItem is { IsImage: false })
+        if (_disposed == 0 && CurrentMediaItem is { IsImage: false, IsDocument: false })
         {
             await StartLiveTranslationForCurrentMediaAsync(TimeSpan.FromSeconds(Math.Max(0, Playback.Position))).ConfigureAwait(true);
         }
@@ -1750,6 +2070,17 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             Multiselect = false
         };
         return dialog.ShowDialog() == true ? dialog.FolderName : null;
+    }
+
+    private static IReadOnlyList<string> DefaultOpenFileDialog()
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Open Media, PDF, or Playlist File",
+            Filter = SupportedExtensions.OpenFileDialogFilter,
+            Multiselect = true
+        };
+        return dialog.ShowDialog() == true ? dialog.FileNames : [];
     }
 
     /// <inheritdoc />

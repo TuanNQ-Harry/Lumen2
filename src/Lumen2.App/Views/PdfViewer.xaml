@@ -1,0 +1,151 @@
+<UserControl x:Class="Lumen2.App.Views.PdfViewer"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="{StaticResource BgPrimaryBrush}"
+             ClipToBounds="True">
+
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="ThumbnailsColumn" Width="138" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Left Page Thumbnail Strip -->
+        <Border x:Name="ThumbnailPaneBorder"
+                Grid.Column="0"
+                Background="#D8141418"
+                BorderBrush="{StaticResource BorderSubtleBrush}"
+                BorderThickness="0,0,1,0"
+                Padding="6,64,6,8">
+            <ListBox x:Name="PageThumbnailListBox"
+                     SelectionChanged="PageThumbnailListBox_SelectionChanged"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel Margin="0,4">
+                            <Border Width="96"
+                                    Height="124"
+                                    CornerRadius="4"
+                                    Background="#25252E"
+                                    BorderThickness="2"
+                                    Padding="2">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="BorderBrush" Value="Transparent" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsCurrent}" Value="True">
+                                                <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <Image Source="{Binding Thumbnail}" Stretch="Uniform" />
+                            </Border>
+                            <TextBlock Text="{Binding PageLabel}"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11"
+                                       HorizontalAlignment="Center"
+                                       Margin="0,3,0,0" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </Border>
+
+        <!-- Main PDF Canvas & Overlay Controls -->
+        <Grid Grid.Column="1">
+            <ScrollViewer x:Name="PageScrollViewer"
+                          Background="Transparent"
+                          HorizontalScrollBarVisibility="Auto"
+                          VerticalScrollBarVisibility="Auto"
+                          PanningMode="Both"
+                          PreviewMouseWheel="PageScrollViewer_PreviewMouseWheel"
+                          PreviewMouseLeftButtonDown="PageScrollViewer_PreviewMouseLeftButtonDown"
+                          PreviewMouseMove="PageScrollViewer_PreviewMouseMove"
+                          PreviewMouseLeftButtonUp="PageScrollViewer_PreviewMouseLeftButtonUp">
+                <Grid HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      Margin="24,68,24,24">
+                    <Border x:Name="PagePaperBorder"
+                            Background="White"
+                            CornerRadius="2"
+                            Visibility="Collapsed">
+                        <Image x:Name="PageImage"
+                               Stretch="Fill"
+                               RenderOptions.BitmapScalingMode="HighQuality" />
+                    </Border>
+                </Grid>
+            </ScrollViewer>
+
+            <!-- Status / Error Overlay -->
+            <TextBlock x:Name="StatusOverlayText"
+                       Foreground="{StaticResource TextSecondaryBrush}"
+                       FontSize="14"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       Visibility="Collapsed" />
+
+            <!-- Top Floating PDF Toolbar -->
+            <Border VerticalAlignment="Top"
+                    HorizontalAlignment="Center"
+                    Margin="12,14,12,0"
+                    Padding="10,6"
+                    CornerRadius="8"
+                    Background="#CC1E1E24"
+                    BorderBrush="{StaticResource BorderSubtleBrush}"
+                    BorderThickness="1">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Style="{StaticResource IconButtonStyle}" Content="&#xE8A0;" ToolTip="Toggle Page Thumbnails" Click="ToggleThumbnailsButton_Click" />
+                    <Button Style="{StaticResource IconButtonStyle}" Content="&#xE892;" ToolTip="Previous Playlist Item (P)" Click="PrevFileButton_Click" Margin="2,0,0,0" />
+                    <Button Style="{StaticResource IconButtonStyle}" Content="&#xE893;" ToolTip="Next Playlist Item (N)" Click="NextFileButton_Click" Margin="2,0,8,0" />
+
+                    <TextBlock x:Name="PdfTitleText"
+                               Text=""
+                               Foreground="{StaticResource TextPrimaryBrush}"
+                               FontSize="12.5"
+                               FontWeight="Medium"
+                               VerticalAlignment="Center"
+                               MaxWidth="210"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,0,10,0" />
+
+                    <Button Style="{StaticResource IconButtonStyle}" Content="&#xE76B;" ToolTip="Previous Page (Left / PageUp)" Click="PrevPageButton_Click" />
+                    <TextBox x:Name="PageNumberTextBox"
+                             Width="38"
+                             Height="24"
+                             VerticalContentAlignment="Center"
+                             HorizontalContentAlignment="Center"
+                             Background="#141418"
+                             Foreground="{StaticResource TextPrimaryBrush}"
+                             BorderBrush="{StaticResource BorderSubtleBrush}"
+                             BorderThickness="1"
+                             FontSize="12"
+                             KeyDown="PageNumberTextBox_KeyDown"
+                             LostFocus="PageNumberTextBox_LostFocus" />
+                    <TextBlock x:Name="TotalPagesText"
+                               Text=" / 0"
+                               Foreground="{StaticResource TextSecondaryBrush}"
+                               FontSize="12"
+                               VerticalAlignment="Center"
+                               Margin="4,0,4,0" />
+                    <Button Style="{StaticResource IconButtonStyle}" Content="&#xE76C;" ToolTip="Next Page (Right / PageDown)" Click="NextPageButton_Click" Margin="0,0,8,0" />
+
+                    <Button Style="{StaticResource IconButtonStyle}" Content="&#xE71F;" ToolTip="Zoom Out" Click="ZoomOutButton_Click" />
+                    <TextBlock x:Name="ZoomPercentText"
+                               Text="100%"
+                               Foreground="{StaticResource TextSecondaryBrush}"
+                               FontSize="12"
+                               VerticalAlignment="Center"
+                               MinWidth="44"
+                               TextAlignment="Center" />
+                    <Button Style="{StaticResource IconButtonStyle}" Content="&#xE8A3;" ToolTip="Zoom In" Click="ZoomInButton_Click" />
+                    <Button Style="{StaticResource IconButtonStyle}" Content="Fit W" FontFamily="Segoe UI" FontSize="11" ToolTip="Fit Width" Click="FitWidthButton_Click" Margin="4,0,0,0" />
+                    <Button Style="{StaticResource IconButtonStyle}" Content="&#xE740;" ToolTip="Fit Page" Click="FitPageButton_Click" />
+                    <Button Style="{StaticResource IconButtonStyle}" Content="1:1" FontFamily="Segoe UI" FontSize="11" ToolTip="Actual Size (100%)" Click="ActualSizeButton_Click" />
+                    <Button Style="{StaticResource IconButtonStyle}" Content="&#xE7AD;" ToolTip="Rotate 90° (R)" Click="RotateButton_Click" />
+                </StackPanel>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>

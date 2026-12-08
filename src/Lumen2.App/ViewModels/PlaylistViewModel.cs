@@ -38,6 +38,13 @@ public enum PlaylistMediaFilter
     Unwatched = 3
 }
 
+/// <summary>Labeled selectable group-sorting option (<see cref="Mode"/> = <see langword="null"/> follows file sort).</summary>
+public sealed record GroupSortOption(string Label, SortMode? Mode)
+{
+    /// <inheritdoc />
+    public override string ToString() => Label;
+}
+
 /// <summary>Manages playlist items, sorting, folder grouping, 9-slot quick-move, and undo history.</summary>
 public sealed class PlaylistViewModel : ViewModelBase
 {
@@ -57,9 +64,11 @@ public sealed class PlaylistViewModel : ViewModelBase
     private PlaylistItemViewModel? _selectedItem;
     private string _searchText = string.Empty;
     private SortMode _sortMode;
+    private SortMode? _groupSortMode;
     private RepeatMode _repeatMode = RepeatMode.All;
     private bool _isShuffled;
     private bool _groupByFolder;
+    private bool _groupByParentFolder;
     private PlaylistMediaFilter _mediaFilter = PlaylistMediaFilter.All;
 
     private sealed record UndoMoveRecord(
@@ -74,7 +83,11 @@ public sealed class PlaylistViewModel : ViewModelBase
         bool IsExpanded,
         PlaylistItem? Item,
         int VisibleIndex,
-        double WatchProgress);
+        double WatchProgress,
+        int GroupDepth = 0,
+        string? DisplayTitleOverride = null,
+        string? CollapseKey = null,
+        long GroupTotalSizeBytes = 0);
 
     /// <summary>Creates a new PlaylistViewModel wired to Lumen2 services.</summary>
     public PlaylistViewModel(
@@ -100,17 +113,22 @@ public sealed class PlaylistViewModel : ViewModelBase
 
         var snapshot = _configService.GetSnapshot();
         _sortMode = snapshot.LastSortMode;
+        _groupSortMode = snapshot.LastGroupSortMode;
         _isShuffled = snapshot.PlaylistShuffle;
         _repeatMode = Enum.IsDefined(typeof(RepeatMode), snapshot.PlaylistRepeatMode)
             ? (RepeatMode)snapshot.PlaylistRepeatMode
             : RepeatMode.All;
         _groupByFolder = snapshot.PlaylistGroupByFolder;
+        _groupByParentFolder = snapshot.PlaylistGroupByParentFolder;
         _playlist.GroupByFolder = _groupByFolder;
+        _playlist.GroupByParentFolder = _groupByParentFolder;
+        _playlist.SetGroupSortMode(_groupSortMode);
         _playlist.SetSortMode(_sortMode);
 
         ToggleShuffleCommand = new RelayCommand(() => IsShuffled = !IsShuffled);
         CycleRepeatCommand = new RelayCommand(CycleRepeat);
         ToggleGroupByFolderCommand = new RelayCommand(() => GroupByFolder = !GroupByFolder);
+        ToggleGroupByParentFolderCommand = new RelayCommand(() => GroupByParentFolder = !GroupByParentFolder);
         ClearPlaylistCommand = new RelayCommand(ClearAll);
         UndoMoveCommand = new RelayCommand(() => ExecuteUndo(), () => CanUndo);
         RemoveSelectedCommand = new RelayCommand(RemoveSelected);
@@ -169,7 +187,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         }
     }
 
-    /// <summary>Active sort mode.</summary>
+    /// <summary>Active file sort mode.</summary>
     public SortMode SortMode
     {
         get => _sortMode;
@@ -188,6 +206,44 @@ public sealed class PlaylistViewModel : ViewModelBase
             }
         }
     }
+
+    /// <summary>Optional group header sort mode (<see langword="null"/> follows <see cref="SortMode"/>).</summary>
+    public SortMode? GroupSortMode
+    {
+        get => _groupSortMode;
+        set
+        {
+            if (SetField(ref _groupSortMode, value))
+            {
+                _playlist.SetGroupSortMode(value);
+                _configService.Update(cfg => cfg.LastGroupSortMode = value);
+                OnPropertyChanged(nameof(SelectedGroupSortOption));
+                if (value is SortMode.DurationAsc or SortMode.DurationDesc or SortMode.ResolutionAsc or SortMode.ResolutionDesc)
+                {
+                    SortMetadataNeeded?.Invoke(value.Value);
+                }
+
+                RefreshPlaylistItems();
+            }
+        }
+    }
+
+    /// <summary>Available options for ordering folder and parent-folder headers independently from file sorting.</summary>
+    public IReadOnlyList<GroupSortOption> GroupSortOptions { get; } =
+    [
+        new("Same as File", null),
+        .. Enum.GetValues<SortMode>().Select(m => new GroupSortOption(m.ToString(), m))
+    ];
+
+    /// <summary>Selected UI option wrapper corresponding to <see cref="GroupSortMode"/>.</summary>
+    public GroupSortOption SelectedGroupSortOption
+    {
+        get => GroupSortOptions.FirstOrDefault(o => o.Mode == _groupSortMode) ?? GroupSortOptions[0];
+        set => GroupSortMode = value?.Mode;
+    }
+
+    /// <summary>True when either folder grouping or parent-folder grouping is active.</summary>
+    public bool IsGrouped => _groupByFolder || _groupByParentFolder;
 
     /// <summary>Repeat behavior at end of playlist.</summary>
     public RepeatMode RepeatMode
@@ -224,7 +280,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         }
     }
 
-    /// <summary>True when items are visually grouped by parent folder.</summary>
+    /// <summary>True when items are visually grouped by containing folder.</summary>
     public bool GroupByFolder
     {
         get => _groupByFolder;
@@ -234,6 +290,23 @@ public sealed class PlaylistViewModel : ViewModelBase
             {
                 _playlist.GroupByFolder = value;
                 _configService.Update(c => c.PlaylistGroupByFolder = value);
+                OnPropertyChanged(nameof(IsGrouped));
+                RefreshPlaylistItems();
+            }
+        }
+    }
+
+    /// <summary>True when items are grouped under parent folders showing subfolders and nested files.</summary>
+    public bool GroupByParentFolder
+    {
+        get => _groupByParentFolder;
+        set
+        {
+            if (SetField(ref _groupByParentFolder, value))
+            {
+                _playlist.GroupByParentFolder = value;
+                _configService.Update(c => c.PlaylistGroupByParentFolder = value);
+                OnPropertyChanged(nameof(IsGrouped));
                 RefreshPlaylistItems();
             }
         }
@@ -292,6 +365,9 @@ public sealed class PlaylistViewModel : ViewModelBase
     /// <summary>Toggles folder grouping.</summary>
     public ICommand ToggleGroupByFolderCommand { get; }
 
+    /// <summary>Toggles parent-folder grouping with subfolders and nested files.</summary>
+    public ICommand ToggleGroupByParentFolderCommand { get; }
+
     /// <summary>Clears all items from the playlist.</summary>
     public ICommand ClearPlaylistCommand { get; }
 
@@ -324,6 +400,14 @@ public sealed class PlaylistViewModel : ViewModelBase
     public void SetItems(IEnumerable<PlaylistItem> items)
     {
         _playlist.SetItems(items);
+        _playlist.SetSortMode(_sortMode);
+        RefreshPlaylistItems();
+    }
+
+    /// <summary>Replaces playlist items scanned from <paramref name="rootFolderPath"/>, retaining parent-folder grouping context.</summary>
+    public void SetFolderItems(string rootFolderPath, IEnumerable<PlaylistItem> items)
+    {
+        _playlist.SetFolderItems(rootFolderPath, items);
         _playlist.SetSortMode(_sortMode);
         RefreshPlaylistItems();
     }
@@ -929,8 +1013,8 @@ public sealed class PlaylistViewModel : ViewModelBase
             }
         }
 
-        var rows = new List<DisplayRowDescriptor>(filtered.Count + 8);
-        if (!_groupByFolder)
+        var rows = new List<DisplayRowDescriptor>(filtered.Count + 16);
+        if (!_groupByFolder && !_groupByParentFolder)
         {
             for (var i = 0; i < filtered.Count; i++)
             {
@@ -942,17 +1026,106 @@ public sealed class PlaylistViewModel : ViewModelBase
             return rows;
         }
 
-        var groups = filtered
-            .GroupBy(i => i.FolderPath, StringComparer.OrdinalIgnoreCase)
-            .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
-
+        // Preserve PlaylistModel's SortMode-ordered groups and items rather than re-sorting alphabetically by folder path.
         var rowIdx = 0;
+        if (_groupByParentFolder)
+        {
+            var parentGroups = filtered.GroupBy(_playlist.ResolveParentGroupKey, StringComparer.OrdinalIgnoreCase);
+            foreach (var parentGroup in parentGroups)
+            {
+                ct.ThrowIfCancellationRequested();
+                var parentKey = parentGroup.Key;
+                var parentCollapseKey = $"parent|{parentKey}";
+                var parentExpanded = !_collapsedGroups.Contains(parentCollapseKey);
+                var parentList = parentGroup.ToList();
+                var parentTotalBytes = SumItemSizes(parentList);
+                rows.Add(new DisplayRowDescriptor(
+                    true,
+                    parentKey,
+                    parentList.Count,
+                    parentExpanded,
+                    null,
+                    rowIdx++,
+                    0,
+                    GroupDepth: 0,
+                    CollapseKey: parentCollapseKey,
+                    GroupTotalSizeBytes: parentTotalBytes));
+
+                if (!parentExpanded)
+                {
+                    continue;
+                }
+
+                var subGroups = parentList.GroupBy(i => i.FolderPath, StringComparer.OrdinalIgnoreCase);
+                foreach (var subGroup in subGroups)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var subList = subGroup.ToList();
+                    if (string.Equals(subGroup.Key, parentKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        foreach (var item in subList)
+                        {
+                            _watchProgressByPath.TryGetValue(item.FilePath, out var progress);
+                            rows.Add(new DisplayRowDescriptor(false, subGroup.Key, subList.Count, true, item, rowIdx++, progress, GroupDepth: 1));
+                        }
+
+                        continue;
+                    }
+
+                    var subCollapseKey = $"folder|{subGroup.Key}";
+                    var subExpanded = !_collapsedGroups.Contains(subCollapseKey);
+                    var subTotalBytes = SumItemSizes(subList);
+                    var relTitle = PlaylistModel.IsSameOrDescendantFolder(subGroup.Key, parentKey)
+                        ? Path.GetRelativePath(parentKey, subGroup.Key)
+                        : null;
+                    rows.Add(new DisplayRowDescriptor(
+                        true,
+                        subGroup.Key,
+                        subList.Count,
+                        subExpanded,
+                        null,
+                        rowIdx++,
+                        0,
+                        GroupDepth: 1,
+                        DisplayTitleOverride: relTitle,
+                        CollapseKey: subCollapseKey,
+                        GroupTotalSizeBytes: subTotalBytes));
+
+                    if (!subExpanded)
+                    {
+                        continue;
+                    }
+
+                    foreach (var item in subList)
+                    {
+                        _watchProgressByPath.TryGetValue(item.FilePath, out var progress);
+                        rows.Add(new DisplayRowDescriptor(false, subGroup.Key, subList.Count, true, item, rowIdx++, progress, GroupDepth: 2));
+                    }
+                }
+            }
+
+            return rows;
+        }
+
+        var groups = filtered.GroupBy(i => i.FolderPath, StringComparer.OrdinalIgnoreCase);
         foreach (var group in groups)
         {
             ct.ThrowIfCancellationRequested();
-            var expanded = !_collapsedGroups.Contains(group.Key);
+            var collapseKey = $"folder|{group.Key}";
+            var expanded = !_collapsedGroups.Contains(collapseKey);
             var groupList = group.ToList();
-            rows.Add(new DisplayRowDescriptor(true, group.Key, groupList.Count, expanded, null, rowIdx++, 0));
+            var groupTotalBytes = SumItemSizes(groupList);
+            rows.Add(new DisplayRowDescriptor(
+                true,
+                group.Key,
+                groupList.Count,
+                expanded,
+                null,
+                rowIdx++,
+                0,
+                GroupDepth: 0,
+                CollapseKey: collapseKey,
+                GroupTotalSizeBytes: groupTotalBytes));
 
             if (!expanded)
             {
@@ -962,11 +1135,25 @@ public sealed class PlaylistViewModel : ViewModelBase
             foreach (var item in groupList)
             {
                 _watchProgressByPath.TryGetValue(item.FilePath, out var progress);
-                rows.Add(new DisplayRowDescriptor(false, group.Key, groupList.Count, true, item, rowIdx++, progress));
+                rows.Add(new DisplayRowDescriptor(false, group.Key, groupList.Count, true, item, rowIdx++, progress, GroupDepth: 0));
             }
         }
 
         return rows;
+    }
+
+    private static long SumItemSizes(IReadOnlyList<PlaylistItem> items)
+    {
+        long total = 0;
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (items[i].FileSize > 0)
+            {
+                total += items[i].FileSize;
+            }
+        }
+
+        return total;
     }
 
     private void ApplyDescriptors(List<DisplayRowDescriptor> descriptors)
@@ -978,11 +1165,15 @@ public sealed class PlaylistViewModel : ViewModelBase
         {
             if (desc.IsGroupHeader)
             {
+                var toggleKey = desc.CollapseKey ?? desc.GroupFolderPath;
                 Items.Add(new PlaylistItemViewModel(
                     desc.GroupFolderPath,
                     desc.GroupItemCount,
                     desc.IsExpanded,
-                    ToggleGroupExpansion));
+                    _ => ToggleGroupExpansion(toggleKey),
+                    desc.GroupDepth,
+                    desc.DisplayTitleOverride,
+                    desc.GroupTotalSizeBytes));
                 continue;
             }
 
@@ -991,7 +1182,7 @@ public sealed class PlaylistViewModel : ViewModelBase
                 continue;
             }
 
-            var vm = new PlaylistItemViewModel(desc.Item, desc.VisibleIndex, desc.WatchProgress)
+            var vm = new PlaylistItemViewModel(desc.Item, desc.VisibleIndex, desc.WatchProgress, desc.GroupDepth)
             {
                 IsPlaying = !string.IsNullOrWhiteSpace(currentPath) &&
                             string.Equals(desc.Item.FilePath, currentPath, StringComparison.OrdinalIgnoreCase)
@@ -1013,11 +1204,11 @@ public sealed class PlaylistViewModel : ViewModelBase
         }
     }
 
-    private void ToggleGroupExpansion(string folderPath)
+    private void ToggleGroupExpansion(string collapseKey)
     {
-        if (!_collapsedGroups.Add(folderPath))
+        if (!_collapsedGroups.Add(collapseKey))
         {
-            _collapsedGroups.Remove(folderPath);
+            _collapsedGroups.Remove(collapseKey);
         }
 
         RefreshPlaylistItems();

@@ -32,7 +32,10 @@ public partial class MainWindow : Window
     private WindowState _preFullscreenState = WindowState.Normal;
     private WindowStyle _preFullscreenStyle = WindowStyle.SingleBorderWindow;
     private ResizeMode _preFullscreenResizeMode = ResizeMode.CanResize;
+    private Rect _preFullscreenBounds = new(100, 100, 1280, 720);
     private Rect _preMiniBounds = new(100, 100, 1280, 720);
+    private double _savedSidebarWidth = 210;
+    private double _savedPlaylistWidth = 300;
     private Window? _floatingFullscreenBar;
     private System.Windows.Threading.DispatcherTimer? _fullscreenHideTimer;
     private DateTime _lastPreviewUtc = DateTime.MinValue;
@@ -61,7 +64,7 @@ public partial class MainWindow : Window
         DataContext = _vm;
         InitializeComponent();
 
-        _keyboardHandler = new KeyboardInputHandler(_vm, () => PhotoViewerControl);
+        _keyboardHandler = new KeyboardInputHandler(_vm, () => PhotoViewerControl, () => PdfViewerControl);
         _contextMenuHandler = new ContextMenuHandler(_vm);
         _interopHandler = new WindowInteropHandler(_vm, paths => _ = _dragDropHandler!.HandleDroppedPathsSafeAsync(paths));
         _dragDropHandler = new DragDropHandler(_vm, () => _interopHandler.IsRecentNativeDrop());
@@ -75,6 +78,7 @@ public partial class MainWindow : Window
         };
         VideoHost.MouseWheelScrolled += OnVideoSurfaceWheel;
         VideoHost.PointerMoved += OnFullscreenPointerActivity;
+        VideoHost.DoubleClicked += () => _vm.ToggleFullscreenCommand.Execute(null);
         PreviewMouseMove += (_, _) => OnFullscreenPointerActivity();
         VideoHost.XButtonPressed += button =>
         {
@@ -124,15 +128,9 @@ public partial class MainWindow : Window
             }
         }
 
-        if (cfg.FolderTreeWidth >= 100)
-        {
-            SidebarColumn.Width = new GridLength(cfg.FolderTreeWidth);
-        }
-
-        if (cfg.PlaylistWidth >= 140)
-        {
-            PlaylistColumn.Width = new GridLength(cfg.PlaylistWidth);
-        }
+        _savedSidebarWidth = cfg.FolderTreeWidth >= 100 ? cfg.FolderTreeWidth : 210;
+        _savedPlaylistWidth = cfg.PlaylistWidth >= 140 ? cfg.PlaylistWidth : 300;
+        SyncDrawerColumnWidths();
     }
 
     private void WireEvents()
@@ -158,12 +156,17 @@ public partial class MainWindow : Window
             }
         };
 
+        PdfViewerControl.PreviousFileRequested += () => _vm.PlayPrevious();
+        PdfViewerControl.NextFileRequested += () => _vm.PlayNext();
+
         _vm.PhotoLoadRequested += (path, siblings) =>
         {
             PhotoViewerControl.SetImageStrip(siblings, path);
             PhotoViewerControl.LoadImage(path);
         };
         _vm.PhotoCleared += () => PhotoViewerControl.Clear();
+        _vm.PdfLoadRequested += path => PdfViewerControl.LoadPdf(path);
+        _vm.PdfCleared += () => PdfViewerControl.Clear();
         _vm.ThumbnailGridRefreshRequested += () =>
             ThumbnailGridControl.SetItems(_vm.Playlist.Model.Items, _vm.CurrentMediaItem?.FilePath);
         _vm.PlayingPathChanged += path =>
@@ -186,8 +189,10 @@ public partial class MainWindow : Window
 
         _vm.FullscreenChanged += ApplyFullscreenState;
         _vm.MiniPlayerChanged += ApplyMiniPlayerState;
+        _vm.PropertyChanged += OnMainViewModelPropertyChanged;
         _vm.SettingsRequested += OpenSettingsDialog;
         _vm.ShortcutsRequested += OpenShortcutsDialog;
+        _vm.LoadPlaylistRequested += OpenLoadPlaylistDialog;
         _vm.SavePlaylistRequested += OpenSavePlaylistDialog;
         _vm.MediaInfoRequested += OpenMediaInfoDialog;
         _vm.OpenUrlRequested += OpenUrlDialog;
@@ -197,10 +202,11 @@ public partial class MainWindow : Window
             System.Windows.Threading.DispatcherPriority.Background,
             (_, _) =>
             {
-                if (_vm.IsFullscreen && _floatingFullscreenBar is { IsVisible: true, IsMouseOver: false })
+                if (_vm.IsFullscreen && _floatingFullscreenBar is not { IsMouseOver: true })
                 {
                     _fullscreenHideTimer?.Stop();
                     HideFloatingFullscreenControls();
+                    HideCursorInFullscreen();
                 }
             },
             Dispatcher);
@@ -209,6 +215,20 @@ public partial class MainWindow : Window
         VideoHostBorder.IsVisibleChanged += (_, _) =>
         {
             if (VideoHostBorder.IsVisible)
+            {
+                EnsureVideoHostInitialized();
+            }
+        };
+        VideoHost.Loaded += (_, _) =>
+        {
+            if (VideoHostBorder.IsVisible)
+            {
+                EnsureVideoHostInitialized();
+            }
+        };
+        VideoHost.SizeChanged += (_, _) =>
+        {
+            if (!_vm.Playback.IsInitialized && VideoHostBorder.IsVisible)
             {
                 EnsureVideoHostInitialized();
             }
@@ -236,21 +256,134 @@ public partial class MainWindow : Window
             _preFullscreenState = WindowState;
             _preFullscreenStyle = WindowStyle;
             _preFullscreenResizeMode = ResizeMode;
+            _preFullscreenBounds = CaptureRestoreBounds();
 
+            SyncDrawerColumnWidths();
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
-            WindowState = WindowState.Maximized;
+            if (WindowState != WindowState.Normal)
+            {
+                WindowState = WindowState.Normal;
+            }
+
+            // Cover full monitor pixels (including Windows taskbar) via RcMonitor + SetWindowPos instead of Maximized rcWork.
+            var monitorBounds = WindowInteropHandler.GetMonitorBounds(this);
+            Left = monitorBounds.Left;
+            Top = monitorBounds.Top;
+            Width = monitorBounds.Width;
+            Height = monitorBounds.Height;
+            WindowInteropHandler.ApplyMonitorFullscreenBounds(this);
+            if (IsLoaded)
+            {
+                Activate();
+            }
+
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (_vm.IsFullscreen && !_windowCleanedUp)
+                {
+                    WindowInteropHandler.ApplyMonitorFullscreenBounds(this);
+                }
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
+
             ShowFloatingFullscreenControls();
             ResetFullscreenHideTimer();
         }
         else
         {
             _fullscreenHideTimer?.Stop();
+            RestoreCursor();
             HideFloatingFullscreenControls();
             ResizeMode = _preFullscreenResizeMode;
             WindowStyle = _preFullscreenStyle;
-            WindowState = _preFullscreenState;
+
+            if (_preFullscreenState == WindowState.Maximized)
+            {
+                WindowState = WindowState.Normal;
+                ApplyWindowBoundsIfValid(_preFullscreenBounds);
+                WindowState = WindowState.Maximized;
+            }
+            else
+            {
+                WindowState = _preFullscreenState;
+                ApplyWindowBoundsIfValid(_preFullscreenBounds);
+            }
+
+            SyncDrawerColumnWidths();
         }
+    }
+
+    private void OnMainViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(MainViewModel.IsSidebarVisible)
+            or nameof(MainViewModel.IsPlaylistVisible)
+            or nameof(MainViewModel.IsFullscreen))
+        {
+            SyncDrawerColumnWidths();
+        }
+    }
+
+    private void SyncDrawerColumnWidths()
+    {
+        if (_vm.IsSidebarVisible)
+        {
+            SidebarColumn.Width = new GridLength(Math.Max(100, _savedSidebarWidth));
+        }
+        else
+        {
+            if (SidebarColumn.ActualWidth > 40)
+            {
+                _savedSidebarWidth = SidebarColumn.ActualWidth;
+            }
+
+            SidebarColumn.Width = new GridLength(0);
+        }
+
+        if (_vm.IsPlaylistVisible)
+        {
+            PlaylistColumn.Width = new GridLength(Math.Max(140, _savedPlaylistWidth));
+        }
+        else
+        {
+            if (PlaylistColumn.ActualWidth > 40)
+            {
+                _savedPlaylistWidth = PlaylistColumn.ActualWidth;
+            }
+
+            PlaylistColumn.Width = new GridLength(0);
+        }
+    }
+
+    private Rect CaptureRestoreBounds()
+    {
+        if (WindowState == WindowState.Maximized &&
+            RestoreBounds is { Width: > 0, Height: > 0 } restore &&
+            double.IsFinite(restore.Left) &&
+            double.IsFinite(restore.Top))
+        {
+            return restore;
+        }
+
+        double width = Width > 0 && double.IsFinite(Width) ? Width : ActualWidth;
+        double height = Height > 0 && double.IsFinite(Height) ? Height : ActualHeight;
+        double left = double.IsFinite(Left) ? Left : 100;
+        double top = double.IsFinite(Top) ? Top : 100;
+        return new Rect(left, top, Math.Max(640, width), Math.Max(400, height));
+    }
+
+    private void ApplyWindowBoundsIfValid(Rect bounds)
+    {
+        if (bounds is not { Width: > 0, Height: > 0 } ||
+            !double.IsFinite(bounds.Left) ||
+            !double.IsFinite(bounds.Top))
+        {
+            return;
+        }
+
+        Left = bounds.Left;
+        Top = bounds.Top;
+        Width = bounds.Width;
+        Height = bounds.Height;
     }
 
     private void ApplyMiniPlayerState(bool enable)
@@ -275,14 +408,19 @@ public partial class MainWindow : Window
 
     private void ShowFloatingFullscreenControls()
     {
+        if (PresentationSource.FromVisual(this) is null)
+        {
+            return;
+        }
+
         if (_floatingFullscreenBar is null)
         {
             _floatingFullscreenBar = BuildFloatingControlWindow();
         }
 
-        var workArea = WindowInteropHandler.GetMonitorWorkArea(this);
-        _floatingFullscreenBar.Left = workArea.Left + (workArea.Width - _floatingFullscreenBar.Width) / 2.0;
-        _floatingFullscreenBar.Top = workArea.Bottom - _floatingFullscreenBar.Height - 28;
+        var monitorBounds = WindowInteropHandler.GetMonitorBounds(this);
+        _floatingFullscreenBar.Left = monitorBounds.Left + (monitorBounds.Width - _floatingFullscreenBar.Width) / 2.0;
+        _floatingFullscreenBar.Top = monitorBounds.Bottom - _floatingFullscreenBar.Height - 28;
         if (!_floatingFullscreenBar.IsVisible)
         {
             _floatingFullscreenBar.Show();
@@ -294,6 +432,23 @@ public partial class MainWindow : Window
         _floatingFullscreenBar?.Hide();
     }
 
+    private void HideCursorInFullscreen()
+    {
+        if (PresentationSource.FromVisual(this) is null)
+        {
+            return;
+        }
+
+        VideoHost.HideCursorWhenIdle = true;
+        Mouse.OverrideCursor = Cursors.None;
+    }
+
+    private void RestoreCursor()
+    {
+        VideoHost.HideCursorWhenIdle = false;
+        Mouse.OverrideCursor = null;
+    }
+
     private void OnFullscreenPointerActivity()
     {
         if (!_vm.IsFullscreen || _windowCleanedUp)
@@ -301,6 +456,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        RestoreCursor();
         ShowFloatingFullscreenControls();
         ResetFullscreenHideTimer();
     }
@@ -459,6 +615,33 @@ public partial class MainWindow : Window
         window.ShowDialog();
     }
 
+    private void OpenLoadPlaylistDialog()
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Load Saved Playlist",
+            Filter = "Playlist Files (*.m3u8;*.m3u)|*.m3u8;*.m3u|M3U8 Playlist (*.m3u8)|*.m3u8|M3U Playlist (*.m3u)|*.m3u|All Files (*.*)|*.*",
+            Multiselect = false
+        };
+
+        if (dialog.ShowDialog() == true && !string.IsNullOrWhiteSpace(dialog.FileName))
+        {
+            _ = LoadPlaylistFileAsync(dialog.FileName);
+        }
+    }
+
+    private async Task LoadPlaylistFileAsync(string m3uPath)
+    {
+        try
+        {
+            await _vm.OpenPathsAsync([m3uPath], autoplayFirst: true).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _vm.ShowOsd($"Failed to load playlist: {ex.Message}");
+        }
+    }
+
     private void OpenSavePlaylistDialog()
     {
         var dialog = new Microsoft.Win32.SaveFileDialog
@@ -518,6 +701,24 @@ public partial class MainWindow : Window
                     };
                     item.Click += (_, _) => _ = _vm.OpenPathsAsync([path]);
                     menu.Items.Add(item);
+                }
+            }
+
+            var recentPlaylists = _vm.GetRecentPlaylists();
+            if (recentPlaylists.Count > 0)
+            {
+                menu.Items.Add(new Separator());
+                menu.Items.Add(new MenuItem { Header = "Recent Playlists", IsEnabled = false });
+                foreach (var playlistPath in recentPlaylists)
+                {
+                    var p = playlistPath;
+                    var playlistItem = new MenuItem
+                    {
+                        Header = System.IO.Path.GetFileName(p),
+                        ToolTip = p
+                    };
+                    playlistItem.Click += (_, _) => _ = _vm.OpenPathsAsync([p]);
+                    menu.Items.Add(playlistItem);
                 }
             }
 
@@ -590,8 +791,8 @@ public partial class MainWindow : Window
                 cfg.WindowTop = Top;
                 cfg.WindowWidth = Width;
                 cfg.WindowHeight = Height;
-                cfg.FolderTreeWidth = SidebarColumn.ActualWidth > 40 ? SidebarColumn.ActualWidth : cfg.FolderTreeWidth;
-                cfg.PlaylistWidth = PlaylistColumn.ActualWidth > 40 ? PlaylistColumn.ActualWidth : cfg.PlaylistWidth;
+                cfg.FolderTreeWidth = _vm.IsSidebarVisible && SidebarColumn.ActualWidth > 40 ? SidebarColumn.ActualWidth : _savedSidebarWidth;
+                cfg.PlaylistWidth = _vm.IsPlaylistVisible && PlaylistColumn.ActualWidth > 40 ? PlaylistColumn.ActualWidth : _savedPlaylistWidth;
             });
         }
 
@@ -613,12 +814,22 @@ public partial class MainWindow : Window
         }
 
         _windowCleanedUp = true;
+        RestoreCursor();
         _fullscreenHideTimer?.Stop();
         _fullscreenHideTimer = null;
         _floatingFullscreenBar?.Close();
         _floatingFullscreenBar = null;
         _interopHandler.Dispose();
         _vm.Dispose();
+    }
+
+    private void StageGrid_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount == 2 && (_vm.IsVideoSurfaceVisible || _vm.IsIdleMode))
+        {
+            _vm.ToggleFullscreenCommand.Execute(null);
+            e.Handled = true;
+        }
     }
 
     private void StageGrid_MouseRightButtonUp(object sender, MouseButtonEventArgs e)

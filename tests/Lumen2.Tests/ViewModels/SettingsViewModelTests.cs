@@ -267,7 +267,7 @@ public sealed class SettingsViewModelTests
             var fakeExe = @"C:\Program Files\Lumen2\Lumen2.App.exe";
             FileAssociationHelper.RegisterApplicationEntryCore(fakeExe, classesRoot);
 
-            foreach (var ext in SupportedExtensions.All)
+            foreach (var ext in SupportedExtensions.All.Concat(SupportedExtensions.Playlist))
             {
                 FileAssociationHelper.RegisterExtensionCore(
                     ext,
@@ -277,14 +277,19 @@ public sealed class SettingsViewModelTests
             }
 
             FileAssociationHelper.GetProgIdForExtension(".gif").Should().Be("Lumen2.MediaPlayer.Video");
+            FileAssociationHelper.GetProgIdForExtension(".gifv").Should().Be("Lumen2.MediaPlayer.Video");
             FileAssociationHelper.GetProgIdForExtension(".mp3").Should().Be("Lumen2.MediaPlayer.Audio");
             FileAssociationHelper.GetProgIdForExtension(".png").Should().Be("Lumen2.MediaPlayer.Image");
+            FileAssociationHelper.GetProgIdForExtension(".pdf").Should().Be("Lumen2.MediaPlayer.Document");
+            FileAssociationHelper.GetProgIdForExtension(".m3u").Should().Be("Lumen2.MediaPlayer.Playlist");
+            FileAssociationHelper.GetProgIdForExtension(".m3u8").Should().Be("Lumen2.MediaPlayer.Playlist");
 
             using (var appSupported = classesRoot.OpenSubKey(@"Applications\Lumen2.App.exe\SupportedTypes"))
             {
                 appSupported.Should().NotBeNull();
                 appSupported!.GetValue(".mp4").Should().Be("");
                 appSupported.GetValue(".heic").Should().Be("");
+                appSupported.GetValue(".m3u8").Should().Be("");
             }
 
             using (var mp4Class = classesRoot.OpenSubKey(".mp4"))

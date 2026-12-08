@@ -36,6 +36,15 @@
                                   ToolTip="Toggle Folder Sidebar (B)"
                                   IsChecked="{Binding IsSidebarVisible, Mode=TwoWay}"
                                   Margin="0,0,4,0" />
+                    <Button Command="{Binding OpenFileCommand}"
+                            ToolTip="Open Media or PDF Files (Ctrl+Shift+O)"
+                            Padding="10,5"
+                            Margin="0,0,6,0">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE8E5;" FontFamily="{StaticResource IconFont}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <TextBlock Text="Open File" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                     <Button Command="{Binding OpenFolderCommand}"
                             ToolTip="Open Media Folder (Ctrl+O)"
                             Padding="10,5"
@@ -52,6 +61,15 @@
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="&#xE774;" FontFamily="{StaticResource IconFont}" VerticalAlignment="Center" Margin="0,0,6,0" />
                             <TextBlock Text="Open URL" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button Command="{Binding LoadPlaylistCommand}"
+                            ToolTip="Load Saved Playlist (.m3u8 / .m3u) (Ctrl+Shift+L)"
+                            Padding="10,5"
+                            Margin="0,0,6,0">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE8FD;" FontFamily="{StaticResource IconFont}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <TextBlock Text="Load Playlist" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
                     <Button Click="RecentButton_Click"
@@ -76,6 +94,16 @@
                 </StackPanel>
 
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <ToggleButton Command="{Binding ToggleFullscreenCommand}"
+                                  IsChecked="{Binding IsFullscreen, Mode=OneWay}"
+                                  ToolTip="Toggle Fullscreen (F / F11 / Double-click video)"
+                                  Padding="10,5"
+                                  Margin="0,0,6,0">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="&#xE740;" FontFamily="{StaticResource IconFont}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <TextBlock Text="Fullscreen" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </ToggleButton>
                     <Button Style="{StaticResource IconButtonStyle}"
                             Content="&#xE897;"
                             ToolTip="Keyboard &amp; Mouse Shortcuts (F1 / ?)"
@@ -135,6 +163,7 @@
             <Grid x:Name="StageGrid"
                   Grid.Column="2"
                   Background="{StaticResource BgPrimaryBrush}"
+                  MouseLeftButtonDown="StageGrid_MouseLeftButtonDown"
                   MouseRightButtonUp="StageGrid_MouseRightButtonUp">
 
                 <!-- Idle Welcome Overlay -->
@@ -153,19 +182,27 @@
                                Foreground="{StaticResource TextPrimaryBrush}"
                                HorizontalAlignment="Center"
                                Margin="0,0,0,6" />
-                    <TextBlock Text="Drop video, audio, or image files here &#x2022; Press T during playback for Live Translation"
+                    <TextBlock Text="Drop video, audio, image, GIF/GIFV, or PDF files here &#x2022; Press T during playback for Live Translation"
                                FontSize="12.5"
                                Foreground="{StaticResource TextSecondaryBrush}"
                                HorizontalAlignment="Center"
                                Margin="0,0,0,18" />
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
                         <Button Style="{StaticResource AccentButtonStyle}"
-                                Content="Open Folder"
+                                Content="Open File"
+                                Command="{Binding OpenFileCommand}"
+                                Padding="16,8"
+                                Margin="0,0,10,0" />
+                        <Button Content="Open Folder"
                                 Command="{Binding OpenFolderCommand}"
                                 Padding="16,8"
                                 Margin="0,0,10,0" />
                         <Button Content="Open URL"
                                 Command="{Binding OpenUrlCommand}"
+                                Padding="16,8"
+                                Margin="0,0,10,0" />
+                        <Button Content="Load Playlist"
+                                Command="{Binding LoadPlaylistCommand}"
                                 Padding="16,8" />
                     </StackPanel>
                 </StackPanel>
@@ -180,6 +217,10 @@
                 <!-- Pure WPF Photo Viewer -->
                 <views:PhotoViewer x:Name="PhotoViewerControl"
                                    Visibility="{Binding IsPhotoMode, Converter={StaticResource BoolToVisibilityConverter}}" />
+
+                <!-- Pure WPF PDF Viewer -->
+                <views:PdfViewer x:Name="PdfViewerControl"
+                                 Visibility="{Binding IsPdfMode, Converter={StaticResource BoolToVisibilityConverter}}" />
 
                 <!-- Pure WPF Thumbnail Grid Browser -->
                 <views:ThumbnailGridView x:Name="ThumbnailGridControl"
@@ -247,6 +288,14 @@
                                                   Content="&#xE8F1;"
                                                   ToolTip="Group by Folder"
                                                   IsChecked="{Binding Playlist.GroupByFolder, Mode=TwoWay}" />
+                                    <ToggleButton Style="{StaticResource IconToggleButtonStyle}"
+                                                  Content="&#xE81E;"
+                                                  ToolTip="Group by Parent Folder (Show Subfolders &amp; Nested Files)"
+                                                  IsChecked="{Binding Playlist.GroupByParentFolder, Mode=TwoWay}" />
+                                    <Button Style="{StaticResource IconButtonStyle}"
+                                            Content="&#xE8E5;"
+                                            ToolTip="Load Saved Playlist (.m3u8 / .m3u) (Ctrl+Shift+L)"
+                                            Command="{Binding LoadPlaylistCommand}" />
                                     <Button Style="{StaticResource IconButtonStyle}"
                                             Content="&#xE74E;"
                                             ToolTip="Save Playlist (.m3u8) (Ctrl+S)"
@@ -267,7 +316,9 @@
                                            VerticalAlignment="Center" />
                             </DockPanel>
 
-                            <Grid Margin="0,0,0,6">
+                            <!-- Ungrouped: Search + Single File Sort Row -->
+                            <Grid Margin="0,0,0,6"
+                                  Visibility="{Binding Playlist.IsGrouped, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Invert}">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
@@ -280,8 +331,45 @@
                                           Width="112"
                                           ItemsSource="{Binding Playlist.SortModes}"
                                           SelectedItem="{Binding Playlist.SortMode, Mode=TwoWay}"
-                                          ToolTip="Sort order" />
+                                          ToolTip="File sort order" />
                             </Grid>
+
+                            <!-- Grouped: Full Search + Independent Group & File Sort Controls -->
+                            <StackPanel Visibility="{Binding Playlist.IsGrouped, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <TextBox Text="{Binding Playlist.SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                         ToolTip="Filter playlist by filename or path"
+                                         Margin="0,0,0,5" />
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <DockPanel Grid.Column="0" LastChildFill="True" Margin="0,0,4,0">
+                                        <TextBlock DockPanel.Dock="Left"
+                                                   Text="Group:"
+                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                   FontSize="11"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0,0,4,0" />
+                                        <ComboBox ItemsSource="{Binding Playlist.GroupSortOptions}"
+                                                  SelectedItem="{Binding Playlist.SelectedGroupSortOption, Mode=TwoWay}"
+                                                  FontSize="11.5"
+                                                  ToolTip="Sort folders &amp; parent groups independently from files" />
+                                    </DockPanel>
+                                    <DockPanel Grid.Column="1" LastChildFill="True" Margin="4,0,0,0">
+                                        <TextBlock DockPanel.Dock="Left"
+                                                   Text="File:"
+                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                   FontSize="11"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0,0,4,0" />
+                                        <ComboBox ItemsSource="{Binding Playlist.SortModes}"
+                                                  SelectedItem="{Binding Playlist.SortMode, Mode=TwoWay}"
+                                                  FontSize="11.5"
+                                                  ToolTip="Sort files inside each folder" />
+                                    </DockPanel>
+                                </Grid>
+                            </StackPanel>
 
                             <UniformGrid Columns="4">
                                 <ToggleButton Content="All"
@@ -349,9 +437,11 @@
                                     <!-- Folder Group Header Row -->
                                     <Button Command="{Binding ToggleExpandCommand}"
                                             Visibility="{Binding IsGroupHeader, Converter={StaticResource BoolToVisibilityConverter}}"
+                                            ToolTip="{Binding GroupSummaryTooltip}"
                                             Background="{StaticResource BgTertiaryBrush}"
                                             BorderThickness="0"
                                             HorizontalContentAlignment="Stretch"
+                                            Margin="{Binding RowIndentMargin}"
                                             Padding="8,5">
                                         <DockPanel LastChildFill="True">
                                             <TextBlock DockPanel.Dock="Left"
@@ -365,6 +455,7 @@
                                                        Text="{Binding GroupCountText}"
                                                        Foreground="{StaticResource TextSecondaryBrush}"
                                                        FontSize="11"
+                                                       Margin="8,0,0,0"
                                                        VerticalAlignment="Center" />
                                             <TextBlock Text="{Binding GroupTitle}"
                                                        FontWeight="SemiBold"
@@ -377,6 +468,7 @@
                                     <!-- Normal Media Item Row -->
                                     <Border Background="{Binding IsPlaying, Converter={StaticResource PlayingRowBrushConverter}}"
                                             CornerRadius="4"
+                                            Margin="{Binding RowIndentMargin}"
                                             Padding="6,5"
                                             Visibility="{Binding IsGroupHeader, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Invert}">
                                         <Grid>

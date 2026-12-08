@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Windows;
 using System.Windows.Input;
 using Lumen2.App.Helpers;
 using Lumen2.Core.Models;
@@ -15,11 +16,12 @@ public sealed class PlaylistItemViewModel : ViewModelBase
     private double _watchProgress;
 
     /// <summary>Creates a media item row ViewModel.</summary>
-    public PlaylistItemViewModel(PlaylistItem item, int index, double watchProgress = 0d)
+    public PlaylistItemViewModel(PlaylistItem item, int index, double watchProgress = 0d, int groupDepth = 0)
     {
         ArgumentNullException.ThrowIfNull(item);
         Item = item;
         VisibleIndex = index;
+        GroupDepth = Math.Max(0, groupDepth);
         _watchProgress = Math.Clamp(watchProgress, 0d, 1d);
         DurationText = FormatPlaylistDuration(item);
         ResolutionText = DisplayFormatHelper.FormatResolution(item.PixelWidth, item.PixelHeight);
@@ -31,14 +33,27 @@ public sealed class PlaylistItemViewModel : ViewModelBase
         string groupFolderPath,
         int itemCount,
         bool isExpanded,
-        Action<string> toggleExpandAction)
+        Action<string> toggleExpandAction,
+        int groupDepth = 0,
+        string? displayTitleOverride = null,
+        long totalSizeBytes = 0)
     {
         ArgumentNullException.ThrowIfNull(toggleExpandAction);
         IsGroupHeader = true;
         GroupFolderPath = groupFolderPath;
+        GroupDepth = Math.Max(0, groupDepth);
+        GroupTotalSizeBytes = Math.Max(0L, totalSizeBytes);
         var folderName = Path.GetFileName(groupFolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-        GroupTitle = string.IsNullOrWhiteSpace(folderName) ? groupFolderPath : folderName;
-        GroupCountText = string.Create(CultureInfo.InvariantCulture, $"({itemCount})");
+        GroupTitle = !string.IsNullOrWhiteSpace(displayTitleOverride)
+            ? displayTitleOverride
+            : (string.IsNullOrWhiteSpace(folderName) ? groupFolderPath : folderName);
+        GroupSizeText = Lumen2.Core.FormatHelpers.FormatSize(GroupTotalSizeBytes);
+        GroupCountText = string.IsNullOrEmpty(GroupSizeText)
+            ? string.Create(CultureInfo.InvariantCulture, $"({itemCount})")
+            : string.Create(CultureInfo.InvariantCulture, $"({itemCount}) \u2022 {GroupSizeText}");
+        GroupSummaryTooltip = string.IsNullOrEmpty(GroupSizeText)
+            ? string.Create(CultureInfo.InvariantCulture, $"{groupFolderPath} ({itemCount})")
+            : string.Create(CultureInfo.InvariantCulture, $"{groupFolderPath}\n{itemCount} items \u2022 {GroupSizeText}");
         _isExpanded = isExpanded;
         ToggleExpandCommand = new RelayCommand(() => toggleExpandAction(GroupFolderPath));
     }
@@ -55,11 +70,26 @@ public sealed class PlaylistItemViewModel : ViewModelBase
     /// <summary>Short folder name shown on a group header.</summary>
     public string GroupTitle { get; } = string.Empty;
 
-    /// <summary>Formatted item count shown on a group header.</summary>
+    /// <summary>Formatted item count and total size shown on a group header.</summary>
     public string GroupCountText { get; } = string.Empty;
+
+    /// <summary>Combined byte size across all items belonging to a group header.</summary>
+    public long GroupTotalSizeBytes { get; }
+
+    /// <summary>Formatted total size shown on a group header when non-zero.</summary>
+    public string GroupSizeText { get; } = string.Empty;
+
+    /// <summary>Detailed tooltip showing folder path, item count, and total size.</summary>
+    public string GroupSummaryTooltip { get; } = string.Empty;
 
     /// <summary>Command toggling group expansion on header rows.</summary>
     public ICommand? ToggleExpandCommand { get; }
+
+    /// <summary>Nesting level for grouped rows (<c>0</c> = flat / parent header, <c>1</c> = subfolder, <c>2</c> = nested file).</summary>
+    public int GroupDepth { get; }
+
+    /// <summary>Left-indentation margin reflecting <see cref="GroupDepth"/> in the playlist view.</summary>
+    public Thickness RowIndentMargin => new(GroupDepth * 12, 0, 0, 0);
 
     /// <summary>0-based visible row index.</summary>
     public int VisibleIndex { get; }
@@ -129,7 +159,7 @@ public sealed class PlaylistItemViewModel : ViewModelBase
     }
 
     private static string FormatPlaylistDuration(PlaylistItem item) =>
-        !item.IsImage && item.Duration is > 0
+        !item.IsImage && !item.IsDocument && item.Duration is > 0
             ? DisplayFormatHelper.FormatDuration(item.Duration)
             : string.Empty;
 }

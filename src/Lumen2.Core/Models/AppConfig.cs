@@ -14,6 +14,7 @@ public sealed class AppConfig
 
     // Sort/group
     public SortMode LastSortMode { get; set; } = SortMode.NameAsc;
+    public SortMode? LastGroupSortMode { get; set; } = null;
 
     // GPU
     public string GpuAdapter { get; set; } = "Auto";
@@ -50,6 +51,8 @@ public sealed class AppConfig
     public bool PlaylistShuffle { get; set; } = false;
     public int PlaylistRepeatMode { get; set; } = 1; // 0 = None, 1 = All, 2 = One
     public bool PlaylistGroupByFolder { get; set; } = false;
+    public bool PlaylistGroupByParentFolder { get; set; } = false;
+    public List<string> RecentPlaylists { get; set; } = [];
 
     // Live audio processing
     public bool DialogueNormalize { get; set; } = false;
@@ -85,6 +88,7 @@ public sealed class AppConfig
         }
 
         clone.FavoriteFolders = favoritesCopy;
+        clone.RecentPlaylists = RecentPlaylists is { Count: > 0 } ? [.. RecentPlaylists] : [];
         return clone;
     }
 }

@@ -244,4 +244,108 @@ public sealed class PlaylistViewModelTests
         vm2.RepeatMode.Should().Be(RepeatMode.One);
         vm2.GroupByFolder.Should().BeTrue();
     }
+
+    [Fact]
+    public void GroupByFolder_AndGroupByParentFolder_RespectSortModeAndRenderNestedHierarchy()
+    {
+        using var scope = new TempTestScope();
+        var configPath = Path.Combine(scope.RootDir, "group_sort_config.json");
+        var config = new ConfigService(configPath);
+        var vm = new PlaylistViewModel(config, new FileOperationService(), new PlaylistIoService());
+
+        var smallDir = scope.CreateSubDir("SmallDir");
+        var hugeDir = scope.CreateSubDir("HugeDir");
+        var smallClip = new PlaylistItem(Path.Combine(smallDir, "tiny.mp4"), 100);
+        var hugeSmall = new PlaylistItem(Path.Combine(hugeDir, "part_a.mp4"), 500);
+        var hugeBig = new PlaylistItem(Path.Combine(hugeDir, "part_z.mp4"), 900);
+
+        vm.SetItems([smallClip, hugeSmall, hugeBig]);
+        vm.GroupByFolder = true;
+        vm.SortMode = SortMode.SizeDesc;
+
+        // Folder header ordering AND file ordering within folder must honor SizeDesc (not path alphabetical).
+        var headers = vm.Items.Where(r => r.IsGroupHeader).ToList();
+        headers.Select(h => h.GroupTitle).Should().Equal("HugeDir", "SmallDir");
+        vm.Items.Where(r => !r.IsGroupHeader).Select(r => r.FileName)
+            .Should().Equal("part_z.mp4", "part_a.mp4", "tiny.mp4");
+
+        // Parent folder mode with root + nested subfolders under one parent folder
+        var parentRoot = scope.CreateSubDir("ShowRoot");
+        var subAlphaDeep = Path.Combine(parentRoot, "Alpha", "Arc1");
+        var subBeta = Path.Combine(parentRoot, "Beta");
+        Directory.CreateDirectory(subAlphaDeep);
+        Directory.CreateDirectory(subBeta);
+
+        vm.SetFolderItems(parentRoot,
+        [
+            new(Path.Combine(parentRoot, "intro.mp4"), 100),
+            new(Path.Combine(subBeta, "beta.mp4"), 400),
+            new(Path.Combine(subAlphaDeep, "alpha.mp4"), 800)
+        ]);
+        vm.GroupByParentFolder = true;
+        vm.SortMode = SortMode.SizeDesc;
+
+        var parentHeaders = vm.Items.Where(r => r.IsGroupHeader).ToList();
+        parentHeaders.Select(h => h.GroupTitle).Should().Equal("ShowRoot", Path.Combine("Alpha", "Arc1"), "Beta");
+        parentHeaders[0].GroupDepth.Should().Be(0);
+        parentHeaders[1].GroupDepth.Should().Be(1);
+
+        // Collapsing top parent header hides nested subfolder headers and all nested files.
+        parentHeaders[0].ToggleExpandCommand!.Execute(null);
+        vm.Items.Should().ContainSingle().Which.IsGroupHeader.Should().BeTrue();
+
+        // GroupByParentFolder preference persists cleanly.
+        var reloadedVm = new PlaylistViewModel(new ConfigService(configPath), new FileOperationService(), new PlaylistIoService());
+        reloadedVm.GroupByParentFolder.Should().BeTrue();
+    }
+
+    [Fact]
+    public void GroupHeaders_DisplayCombinedTotalSize_AndSortGroupsIndependentlyFromFiles()
+    {
+        using var scope = new TempTestScope();
+        var configPath = Path.Combine(scope.RootDir, "dual_sort_config.json");
+        var config = new ConfigService(configPath);
+        var vm = new PlaylistViewModel(config, new FileOperationService(), new PlaylistIoService());
+
+        var rootDir = scope.CreateSubDir("BigParent");
+        var lightSub = Path.Combine(rootDir, "AlphaLight");
+        var heavySub = Path.Combine(rootDir, "ZetaHeavy");
+        Directory.CreateDirectory(lightSub);
+        Directory.CreateDirectory(heavySub);
+
+        vm.SetFolderItems(rootDir,
+        [
+            new(Path.Combine(lightSub, "c2.mp4"), 1024),
+            new(Path.Combine(lightSub, "c1.mp4"), 2048),       // lightSub = 3.0 KB total
+            new(Path.Combine(heavySub, "part10.mp4"), 10240),
+            new(Path.Combine(heavySub, "part2.mp4"), 20480)    // heavySub = 30.0 KB total
+        ]);
+        vm.GroupByParentFolder = true;
+        vm.IsGrouped.Should().BeTrue();
+
+        // Sort folders by largest total size while keeping files inside each folder sorted naturally by name!
+        vm.GroupSortMode = SortMode.SizeDesc;
+        vm.SortMode = SortMode.NameAsc;
+
+        var headers = vm.Items.Where(r => r.IsGroupHeader).ToList();
+        headers.Select(h => h.GroupTitle).Should().Equal("BigParent", "ZetaHeavy", "AlphaLight");
+
+        headers[0].GroupTotalSizeBytes.Should().Be(33792);
+        headers[0].GroupCountText.Should().Be("(4) \u2022 33.0 KB");
+
+        headers[1].GroupTotalSizeBytes.Should().Be(30720);
+        headers[1].GroupCountText.Should().Be("(2) \u2022 30.0 KB");
+
+        headers[2].GroupTotalSizeBytes.Should().Be(3072);
+        headers[2].GroupCountText.Should().Be("(2) \u2022 3.0 KB");
+
+        vm.Items.Where(r => !r.IsGroupHeader).Select(r => r.FileName)
+            .Should().Equal("part2.mp4", "part10.mp4", "c1.mp4", "c2.mp4");
+
+        // Verify persistence across ViewModel reload
+        var reloaded = new PlaylistViewModel(new ConfigService(configPath), new FileOperationService(), new PlaylistIoService());
+        reloaded.GroupSortMode.Should().Be(SortMode.SizeDesc);
+        reloaded.SortMode.Should().Be(SortMode.NameAsc);
+        reloaded.SelectedGroupSortOption.Mode.Should().Be(SortMode.SizeDesc);
+    }
 }

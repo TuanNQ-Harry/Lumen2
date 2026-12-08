@@ -154,6 +154,7 @@ public sealed class MediaTypeGlyphConverter : IValueConverter
             MediaType.Video => "\uE714",
             MediaType.Image => "\uEB9F",
             MediaType.Audio => "\uE8D6",
+            MediaType.Document => "\uEA90",
             _ => "\uE8A5"
         };
 

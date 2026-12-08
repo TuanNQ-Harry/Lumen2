@@ -7,9 +7,12 @@ namespace Lumen2.App.Views;
 /// <summary>Hosts a native Win32 child HWND used as the render surface for libmpv, accepting file drops cleanly.</summary>
 public sealed class VideoHwndHost : HwndHost
 {
+    private const int WmSetCursor = 0x0020;
     private const int WmMouseMove = 0x0200;
+    private const int WmLButtonDblClk = 0x0203;
     private const int WmMouseWheel = 0x020A;
     private const int WmXButtonDown = 0x020B;
+    private const int HtClient = 1;
     private const int MkControl = 0x0008;
     private const int WsChild = 0x40000000;
     private const int WsVisible = 0x10000000;
@@ -27,6 +30,9 @@ public sealed class VideoHwndHost : HwndHost
     /// <summary>Native child window handle once built.</summary>
     public IntPtr VideoHwnd => _hwndHost;
 
+    /// <summary>True when cursor drawing over the child video HWND should be suppressed while fullscreen controls are hidden.</summary>
+    public bool HideCursorWhenIdle { get; set; }
+
     /// <summary>True when an OLE IDropTarget was registered on the native child HWND.</summary>
     internal bool HasRegisteredOleDropTarget => _oleRegistered;
 
@@ -35,6 +41,9 @@ public sealed class VideoHwndHost : HwndHost
 
     /// <summary>Raised when the pointer genuinely moves across the native video surface.</summary>
     public event Action? PointerMoved;
+
+    /// <summary>Raised when the user double-clicks the native video surface.</summary>
+    public event Action? DoubleClicked;
 
     /// <summary>Raised when the mouse wheel scrolls over the native video surface: (wheelDelta, isControlHeld).</summary>
     public event Action<int, bool>? MouseWheelScrolled;
@@ -62,6 +71,10 @@ public sealed class VideoHwndHost : HwndHost
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DestroyWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern IntPtr SetCursor(IntPtr hCursor);
 
     /// <inheritdoc />
     protected override HandleRef BuildWindowCore(HandleRef hwndParent)
@@ -119,6 +132,20 @@ public sealed class VideoHwndHost : HwndHost
                     _ = Dispatcher.BeginInvoke(() => PointerMoved?.Invoke());
                 }
             }
+        }
+        else if (msg == WmSetCursor &&
+                 HideCursorWhenIdle &&
+                 unchecked((short)(lParam.ToInt64() & 0xFFFF)) == HtClient)
+        {
+            SetCursor(IntPtr.Zero);
+            handled = true;
+            return (IntPtr)1;
+        }
+        else if (msg == WmLButtonDblClk)
+        {
+            _ = Dispatcher.BeginInvoke(() => DoubleClicked?.Invoke());
+            handled = true;
+            return IntPtr.Zero;
         }
         else if (msg == WmMouseWheel)
         {

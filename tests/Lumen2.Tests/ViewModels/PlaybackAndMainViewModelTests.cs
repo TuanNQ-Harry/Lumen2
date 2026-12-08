@@ -674,6 +674,222 @@ public sealed class PlaybackAndMainViewModelTests
         }
     }
 
+    [Fact]
+    public async Task GifPendingLoad_PhotoToGifTransition_GifvHtml_WebpInGif_AndPdfMode_BehaveReliably()
+    {
+        using var scope = new TempTestScope();
+        var config = new Lumen2.Services.ConfigService(Path.Combine(scope.RootDir, "pending_cfg.json"));
+        var uninitEngine = new FakePlaybackEngine();
+        var uninitPlayback = new Lumen2.App.ViewModels.PlaybackViewModel(uninitEngine, config);
+
+        // Calling LoadMedia before engine initialization (e.g. before VideoHwnd exists) must queue and flush cleanly.
+        string queuedGif = scope.CreateDummyFile("queued.gif", 64);
+        uninitPlayback.LoadMedia(queuedGif);
+        uninitEngine.LastLoadedPath.Should().BeNull();
+        uninitPlayback.IsGifLooping.Should().BeTrue();
+        uninitPlayback.Initialize(12345, headless: true);
+        uninitEngine.LoopFile.Should().BeTrue();
+        uninitEngine.LastLoadedPath.Should().Be(queuedGif);
+
+        var (mainVm, engine, _, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            string photoPath = scope.CreateDummyFile("shot.png", 64);
+            string gifPath = scope.CreateDummyFile("dance.gif", 64);
+            string htmlGifvPath = Path.Combine(scope.RootDir, "clip.gifv");
+            File.WriteAllText(
+                htmlGifvPath,
+                "<!doctype html><html><head><meta property=\"og:video\" content=\"https://i.imgur.com/Resolved1.mp4\"></head></html>");
+
+            string webpAsGifPath = Path.Combine(scope.RootDir, "misnamed.gif");
+            byte[] webpHeader = new byte[30];
+            "RIFF"u8.CopyTo(webpHeader.AsSpan(0, 4));
+            "WEBP"u8.CopyTo(webpHeader.AsSpan(8, 4));
+            "VP8X"u8.CopyTo(webpHeader.AsSpan(12, 4));
+            webpHeader[20] = 0x02;
+            File.WriteAllBytes(webpAsGifPath, webpHeader);
+
+            string pdfPath = Path.Combine(scope.RootDir, "slides.pdf");
+            File.WriteAllText(pdfPath, "%PDF-1.4\n%%EOF\n");
+
+            var photoItem = new PlaylistItem(photoPath, 64);
+            var gifItem = new PlaylistItem(gifPath, 64);
+            var gifvItem = new PlaylistItem(htmlGifvPath, 128);
+            var misnamedItem = new PlaylistItem(webpAsGifPath, 30);
+            var pdfItem = new PlaylistItem(pdfPath, 32);
+
+            mainVm.Playlist.SetItems([photoItem, gifItem, gifvItem, misnamedItem, pdfItem]);
+
+            // Start in photo mode and verify PlayingPathChanged already sees IsVideoSurfaceVisible == true when switching to GIF.
+            await mainVm.PlayItemAsync(photoItem);
+            mainVm.IsPhotoMode.Should().BeTrue();
+            mainVm.IsThumbnailGridVisible = true;
+
+            bool? surfaceVisibleDuringPathChanged = null;
+            mainVm.PlayingPathChanged += path =>
+            {
+                if (string.Equals(path, gifPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    surfaceVisibleDuringPathChanged = mainVm.IsVideoSurfaceVisible;
+                }
+            };
+
+            await mainVm.PlayItemAsync(gifItem);
+            surfaceVisibleDuringPathChanged.Should().BeTrue();
+            mainVm.IsPhotoMode.Should().BeFalse();
+            mainVm.IsThumbnailGridVisible.Should().BeFalse();
+            mainVm.IsVideoSurfaceVisible.Should().BeTrue();
+            engine.LoopFile.Should().BeTrue();
+            engine.LastLoadedPath.Should().Be(gifPath);
+
+            // HTML .gifv wrapper must resolve to extracted MP4 while maintaining loop-file = inf.
+            await mainVm.PlayItemAsync(gifvItem);
+            mainVm.IsVideoSurfaceVisible.Should().BeTrue();
+            engine.LoopFile.Should().BeTrue();
+            mainVm.Playback.IsGifLooping.Should().BeTrue();
+            engine.LastLoadedPath.Should().Be("https://i.imgur.com/Resolved1.mp4");
+
+            // WebP-encoded file masquerading with .gif extension must route to PhotoViewer cleanly.
+            int photoRequested = 0;
+            mainVm.PhotoLoadRequested += (p, _) =>
+            {
+                if (string.Equals(p, webpAsGifPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    photoRequested++;
+                }
+            };
+            await mainVm.PlayItemAsync(misnamedItem);
+            mainVm.IsPhotoMode.Should().BeTrue();
+            photoRequested.Should().Be(1);
+
+            // PDF must enter IsPdfMode cleanly, fire PdfLoadRequested, disable live translation, and clear on stop.
+            string? loadedPdf = null;
+            int pdfClearedCount = 0;
+            mainVm.PdfLoadRequested += p => loadedPdf = p;
+            mainVm.PdfCleared += () => pdfClearedCount++;
+
+            await mainVm.PlayItemAsync(pdfItem);
+            mainVm.IsPdfMode.Should().BeTrue();
+            mainVm.IsPhotoMode.Should().BeFalse();
+            mainVm.IsVideoSurfaceVisible.Should().BeFalse();
+            mainVm.CanToggleLiveTranslation.Should().BeFalse();
+            loadedPdf.Should().Be(pdfPath);
+
+            await mainVm.StopPlaybackAsync();
+            mainVm.IsPdfMode.Should().BeFalse();
+            mainVm.IsIdleMode.Should().BeTrue();
+            pdfClearedCount.Should().Be(1);
+        }
+    }
+
+    [Fact]
+    public async Task LoadSavedPlaylist_AutoplayNextOnEof_AndFullscreenDrawerVisibility_WorkEndToEnd()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, engine, _, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            engine.Initialize();
+            string vid1 = scope.CreateDummyFile("episode1.mp4", 128);
+            string vid2 = scope.CreateDummyFile("episode2.mp4", 256);
+
+            await mainVm.OpenFolderAsync(scope.RootDir, autoplayFirst: false);
+            mainVm.CurrentFolderPath.Should().Be(scope.RootDir);
+
+            string m3uPath = Path.Combine(scope.RootDir, "saved_queue.m3u8");
+            mainVm.SavePlaylist(m3uPath);
+
+            int loadPromptCount = 0;
+            mainVm.LoadPlaylistRequested += () => loadPromptCount++;
+            mainVm.LoadPlaylistCommand.Execute(null);
+            loadPromptCount.Should().Be(1);
+
+            await mainVm.OpenPathsAsync([m3uPath], autoplayFirst: true);
+            mainVm.CurrentFolderPath.Should().BeEmpty();
+            mainVm.Playlist.Items.Should().HaveCount(2);
+            mainVm.CurrentMediaItem!.FilePath.Should().Be(vid1);
+            mainVm.Playback.IsPaused.Should().BeFalse();
+
+            // Simulate keep-open pausing right at EOF, then emitting EOF -> should autoplay vid2 unpaused.
+            engine.EmitDuration(6.0);
+            engine.EmitPosition(5.9);
+            engine.Pause();
+            engine.EmitEof();
+            await Task.Delay(50);
+
+            mainVm.CurrentMediaItem!.FilePath.Should().Be(vid2);
+            mainVm.Playback.IsPaused.Should().BeFalse();
+            engine.PlayCalls.Should().BeGreaterThanOrEqualTo(2);
+
+            // Short clip reaching EOF should reset resume position to 0 instead of saving EOF timestamp.
+            var vid1Saved = await store.GetEntryAsync(vid1);
+            vid1Saved.Should().NotBeNull();
+            vid1Saved!.LastPosition.Should().Be(0d);
+
+            // RepeatMode.All from final clip wraps cleanly back to vid1.
+            mainVm.Playlist.RepeatMode = Lumen2.App.ViewModels.RepeatMode.All;
+            engine.EmitEof();
+            await Task.Delay(50);
+            mainVm.CurrentMediaItem!.FilePath.Should().Be(vid1);
+            mainVm.Playback.IsPaused.Should().BeFalse();
+
+            // Fullscreen should collapse drawers cleanly and restore prior drawer state on exit.
+            mainVm.IsSidebarVisible = true;
+            mainVm.IsPlaylistVisible = false;
+            mainVm.IsTranscriptDrawerOpen = true;
+
+            mainVm.IsFullscreen = true;
+            mainVm.IsSidebarVisible.Should().BeFalse();
+            mainVm.IsPlaylistVisible.Should().BeFalse();
+            mainVm.IsTranscriptDrawerOpen.Should().BeFalse();
+
+            mainVm.IsFullscreen = false;
+            mainVm.IsSidebarVisible.Should().BeTrue();
+            mainVm.IsPlaylistVisible.Should().BeFalse();
+            mainVm.IsTranscriptDrawerOpen.Should().BeTrue();
+
+            // Recent playlists should track saved/loaded .m3u8 files.
+            mainVm.GetRecentPlaylists().Should().Contain(m3uPath);
+        }
+    }
+
+    [Fact]
+    public async Task ParentFolderGrouping_LoadsNestedSubfolders_PreservesActivePlayback_AndGroupsCleanly()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, engine, _, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            engine.Initialize();
+            var rootFile = scope.CreateDummyFile("root_clip.mp4", 120);
+            var sub1File = scope.CreateDummyFile(Path.Combine("Season 1", "ep1.mp4"), 300);
+            var sub2File = scope.CreateDummyFile(Path.Combine("Season 2", "Bonus", "ep2.mkv"), 600);
+
+            await mainVm.OpenFolderAsync(scope.RootDir, selectedFileToPlay: rootFile, autoplayFirst: false);
+            mainVm.Playlist.Model.Items.Select(i => i.FilePath).Should().ContainSingle().Which.Should().Be(rootFile);
+            mainVm.CurrentMediaItem!.FilePath.Should().Be(rootFile);
+
+            // Turning on GroupByParentFolder must rescan subfolders while keeping rootFile active.
+            mainVm.Playlist.GroupByParentFolder = true;
+            for (var attempt = 0; attempt < 30 && mainVm.Playlist.Model.Count < 3; attempt++)
+            {
+                await Task.Delay(25);
+            }
+
+            mainVm.Playlist.Model.Items.Select(i => i.FilePath).Should().BeEquivalentTo([rootFile, sub1File, sub2File]);
+            mainVm.CurrentMediaItem!.FilePath.Should().Be(rootFile);
+
+            // OpenParentFolderWithSubfoldersAsync enables parent grouping and scans nested files cleanly.
+            mainVm.Playlist.GroupByParentFolder = false;
+            await mainVm.OpenParentFolderWithSubfoldersAsync(scope.RootDir);
+            mainVm.Playlist.GroupByParentFolder.Should().BeTrue();
+            mainVm.Playlist.Model.Items.Select(i => i.FilePath).Should().BeEquivalentTo([rootFile, sub1File, sub2File]);
+        }
+    }
+
     private sealed class AsyncDelayTranslationFactory(
         Func<CancellationToken, Task<(Lumen2.App.Services.ILiveTranslationSession? Session, string? UnavailableReason)>> creator)
         : Lumen2.App.Services.ILiveTranslationSessionFactory

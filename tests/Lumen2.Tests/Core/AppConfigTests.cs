@@ -37,8 +37,11 @@ public sealed class AppConfigTests
         config.TranslationSpeechFilter.Should().BeTrue();
         config.SubMarginVertical.Should().Be(0);
         config.PlaylistShuffle.Should().BeFalse();
+        config.LastGroupSortMode.Should().BeNull();
         config.PlaylistRepeatMode.Should().Be(1);
         config.PlaylistGroupByFolder.Should().BeFalse();
+        config.PlaylistGroupByParentFolder.Should().BeFalse();
+        config.RecentPlaylists.Should().BeEmpty();
         config.DialogueNormalize.Should().BeFalse();
         config.TranslationEnhancedAudio.Should().BeFalse();
         config.TranslationTimingOffsetMs.Should().Be(0);
@@ -70,6 +73,7 @@ public sealed class AppConfigTests
             nameof(AppConfig.SeekSeconds),
             nameof(AppConfig.VolumeStep),
             nameof(AppConfig.LastSortMode),
+            nameof(AppConfig.LastGroupSortMode),
             nameof(AppConfig.GpuAdapter),
             nameof(AppConfig.PlaybackProfile),
             nameof(AppConfig.FavoriteFolders),
@@ -90,6 +94,8 @@ public sealed class AppConfigTests
             nameof(AppConfig.PlaylistShuffle),
             nameof(AppConfig.PlaylistRepeatMode),
             nameof(AppConfig.PlaylistGroupByFolder),
+            nameof(AppConfig.PlaylistGroupByParentFolder),
+            nameof(AppConfig.RecentPlaylists),
             nameof(AppConfig.DialogueNormalize),
             nameof(AppConfig.TranslationModel),
             nameof(AppConfig.TranslationUseVulkan),

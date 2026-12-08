@@ -14,6 +14,7 @@ public sealed class PlaylistItem
     public bool IsVideo => Type == MediaType.Video;
     public bool IsImage => Type == MediaType.Image;
     public bool IsAudio => Type == MediaType.Audio;
+    public bool IsDocument => Type == MediaType.Document;
 
     /// <summary>
     /// Duration in seconds, or null if not yet probed.

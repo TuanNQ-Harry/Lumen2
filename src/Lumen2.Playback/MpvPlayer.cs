@@ -20,6 +20,7 @@ public sealed class MpvPlayer : IDisposable
     private const ulong ObserveIdVideoWidth = 6;
     private const ulong ObserveIdVideoHeight = 7;
     private const ulong ObserveIdAid = 8;
+    private const ulong ObserveIdEofReached = 9;
 
     private const int EventThreadJoinTimeoutMs = 3000;
     private const double WaitEventTimeoutSeconds = 0.5;
@@ -32,8 +33,11 @@ public sealed class MpvPlayer : IDisposable
     private IntPtr _pendingDestroyHandle;
     private Thread? _eventThread;
     private volatile bool _running;
+    private volatile bool _loopFileEnabled;
     private int _disposed;
     private int _activeCalls;
+    private int _lastEofReached;
+    private int _eofEmittedForCurrentFile;
 
     /// <summary>Raised when mpv finishes reading headers and starts decoding a media file.</summary>
     public event Action? FileLoaded;
@@ -187,6 +191,8 @@ public sealed class MpvPlayer : IDisposable
     public void LoadFile(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        Volatile.Write(ref _lastEofReached, 0);
+        Volatile.Write(ref _eofEmittedForCurrentFile, 0);
         CommandArray("loadfile", path);
     }
 
@@ -202,6 +208,8 @@ public sealed class MpvPlayer : IDisposable
     /// <summary>Stops playback and clears the playlist so Windows file handles release immediately.</summary>
     public void Stop()
     {
+        Volatile.Write(ref _lastEofReached, 0);
+        Volatile.Write(ref _eofEmittedForCurrentFile, 0);
         IntPtr handle = AcquireHandleOrThrow();
         try
         {
@@ -405,7 +413,11 @@ public sealed class MpvPlayer : IDisposable
     }
 
     /// <summary>Enables or disables infinite looping of the current file (e.g., for GIF playback).</summary>
-    public void SetLoopFile(bool loop) => SetPropertyWithLease("loop-file", loop ? "inf" : "no");
+    public void SetLoopFile(bool loop)
+    {
+        _loopFileEnabled = loop;
+        SetPropertyWithLease("loop-file", loop ? "inf" : "no");
+    }
 
     /// <summary>Sets video rotation angle in degrees (normalized into <c>0..359</c>).</summary>
     public void SetVideoRotate(int degrees)
@@ -1113,6 +1125,7 @@ public sealed class MpvPlayer : IDisposable
         MpvNative.mpv_observe_property(handle, ObserveIdVideoWidth, "video-params/w", MpvNative.MPV_FORMAT_INT64);
         MpvNative.mpv_observe_property(handle, ObserveIdVideoHeight, "video-params/h", MpvNative.MPV_FORMAT_INT64);
         MpvNative.mpv_observe_property(handle, ObserveIdAid, "aid", MpvNative.MPV_FORMAT_INT64);
+        MpvNative.mpv_observe_property(handle, ObserveIdEofReached, "eof-reached", MpvNative.MPV_FORMAT_FLAG);
     }
 
     private static void SetOptionCore(IntPtr handle, string name, string value) =>
@@ -1159,6 +1172,8 @@ public sealed class MpvPlayer : IDisposable
                 switch ((MpvEventId)evt.EventId)
                 {
                     case MpvEventId.FileLoaded:
+                        Volatile.Write(ref _lastEofReached, 0);
+                        Volatile.Write(ref _eofEmittedForCurrentFile, 0);
                         InvokeSafely(FileLoaded);
                         break;
 
@@ -1170,6 +1185,12 @@ public sealed class MpvPlayer : IDisposable
                             var endFile = Marshal.PtrToStructure<MpvNative.MpvEventEndFile>(evt.Data);
                             reason = endFile.Reason;
                             err = endFile.Error;
+                        }
+
+                        if (reason == (int)MpvEndFileReason.Eof &&
+                            Interlocked.CompareExchange(ref _eofEmittedForCurrentFile, 1, 0) != 0)
+                        {
+                            break;
                         }
 
                         InvokeSafely(FileEnded, reason, err);
@@ -1274,6 +1295,24 @@ public sealed class MpvPlayer : IDisposable
                 if (prop.Format == MpvNative.MPV_FORMAT_INT64 && TryReadInt64(prop.Data, out long aid))
                 {
                     InvokeSafely(AudioTrackChanged, aid);
+                }
+
+                break;
+
+            case ObserveIdEofReached:
+                if (prop.Format == MpvNative.MPV_FORMAT_FLAG && TryReadFlag(prop.Data, out bool eofReached))
+                {
+                    int nextFlag = eofReached ? 1 : 0;
+                    int prevFlag = Interlocked.Exchange(ref _lastEofReached, nextFlag);
+                    // keep-open=yes holds EOF on the final frame without emitting MPV_EVENT_END_FILE;
+                    // promote the false->true edge to an Eof signal so playlists advance cleanly.
+                    if (prevFlag == 0 &&
+                        nextFlag == 1 &&
+                        !_loopFileEnabled &&
+                        Interlocked.CompareExchange(ref _eofEmittedForCurrentFile, 1, 0) == 0)
+                    {
+                        InvokeSafely(FileEnded, (int)MpvEndFileReason.Eof, 0);
+                    }
                 }
 
                 break;

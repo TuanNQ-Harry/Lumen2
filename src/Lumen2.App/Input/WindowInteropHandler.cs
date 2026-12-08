@@ -73,42 +73,110 @@ public sealed class WindowInteropHandler : IDisposable
     {
         ArgumentNullException.ThrowIfNull(window);
         var fallback = SystemParameters.WorkArea;
-        if (PresentationSource.FromVisual(window) is not HwndSource source || source.Handle == IntPtr.Zero)
+        if (!TryReadMonitorInfo(window, out var source, out var info))
         {
             return fallback;
         }
 
-        var hMonitor = MonitorFromWindow(source.Handle, MonitorDefaultToNearest);
-        if (hMonitor == IntPtr.Zero)
+        return TransformMonitorRectToDips(source, info.RcWork, fallback);
+    }
+
+    /// <summary>Returns the DPI-independent full monitor bounds (ignoring the taskbar) for the monitor hosting <paramref name="window"/>.</summary>
+    public static Rect GetMonitorBounds(Window window)
+    {
+        ArgumentNullException.ThrowIfNull(window);
+        var fallback = new Rect(0, 0, SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight);
+        if (!TryReadMonitorInfo(window, out var source, out var info))
         {
             return fallback;
         }
 
-        var info = new MonitorInfoEx { CbSize = Marshal.SizeOf<MonitorInfoEx>() };
-        if (!GetMonitorInfoW(hMonitor, ref info))
+        return TransformMonitorRectToDips(source, info.RcMonitor, fallback);
+    }
+
+    /// <summary>Retrieves the raw physical pixel bounds of the monitor hosting <paramref name="window"/> (including taskbar area).</summary>
+    public static bool TryGetMonitorBoundsPx(Window window, out int left, out int top, out int width, out int height)
+    {
+        ArgumentNullException.ThrowIfNull(window);
+        if (!TryReadMonitorInfo(window, out _, out var info))
         {
-            return fallback;
+            left = top = width = height = 0;
+            return false;
         }
 
-        var work = info.RcWork;
-        var widthPx = Math.Max(0, work.Right - work.Left);
-        var heightPx = Math.Max(0, work.Bottom - work.Top);
+        var mon = info.RcMonitor;
+        left = mon.Left;
+        top = mon.Top;
+        width = Math.Max(0, mon.Right - mon.Left);
+        height = Math.Max(0, mon.Bottom - mon.Top);
+        return width > 0 && height > 0;
+    }
+
+    /// <summary>Positions and resizes <paramref name="window"/> at exact physical monitor pixel bounds via Win32 <c>SetWindowPos</c> to cover the taskbar cleanly.</summary>
+    public static bool ApplyMonitorFullscreenBounds(Window window)
+    {
+        ArgumentNullException.ThrowIfNull(window);
+        if (!TryReadMonitorInfo(window, out var source, out var info) || source is null || source.Handle == IntPtr.Zero)
+        {
+            return false;
+        }
+
+        var mon = info.RcMonitor;
+        var widthPx = Math.Max(0, mon.Right - mon.Left);
+        var heightPx = Math.Max(0, mon.Bottom - mon.Top);
+        if (widthPx == 0 || heightPx == 0)
+        {
+            return false;
+        }
+
+        return SetWindowPos(
+            source.Handle,
+            HwndTop,
+            mon.Left,
+            mon.Top,
+            widthPx,
+            heightPx,
+            SwpFrameChanged | SwpNoOwnerZOrder | SwpShowWindow);
+    }
+
+    private static bool TryReadMonitorInfo(Window window, out HwndSource? source, out MonitorInfoEx info)
+    {
+        info = new MonitorInfoEx { CbSize = Marshal.SizeOf<MonitorInfoEx>() };
+        if (PresentationSource.FromVisual(window) is not HwndSource hwndSource || hwndSource.Handle == IntPtr.Zero)
+        {
+            source = null;
+            return false;
+        }
+
+        source = hwndSource;
+        var hMonitor = MonitorFromWindow(hwndSource.Handle, MonitorDefaultToNearest);
+        return hMonitor != IntPtr.Zero && GetMonitorInfoW(hMonitor, ref info);
+    }
+
+    private static Rect TransformMonitorRectToDips(HwndSource? source, Rect32 rect, Rect fallback)
+    {
+        var widthPx = Math.Max(0, rect.Right - rect.Left);
+        var heightPx = Math.Max(0, rect.Bottom - rect.Top);
         if (widthPx == 0 || heightPx == 0)
         {
             return fallback;
         }
 
-        if (source.CompositionTarget is { } target)
+        if (source?.CompositionTarget is { } target)
         {
-            var topLeft = target.TransformFromDevice.Transform(new Point(work.Left, work.Top));
-            var bottomRight = target.TransformFromDevice.Transform(new Point(work.Right, work.Bottom));
+            var topLeft = target.TransformFromDevice.Transform(new Point(rect.Left, rect.Top));
+            var bottomRight = target.TransformFromDevice.Transform(new Point(rect.Right, rect.Bottom));
             return new Rect(topLeft, bottomRight);
         }
 
-        return new Rect(work.Left, work.Top, widthPx, heightPx);
+        return new Rect(rect.Left, rect.Top, widthPx, heightPx);
     }
 
     private const uint MonitorDefaultToNearest = 2;
+    private const uint SwpFrameChanged = 0x0020;
+    private const uint SwpShowWindow = 0x0040;
+    private const uint SwpNoOwnerZOrder = 0x0200;
+    private static readonly IntPtr HwndTop = IntPtr.Zero;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect32
@@ -136,6 +204,18 @@ public sealed class WindowInteropHandler : IDisposable
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MonitorInfoEx lpmi);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(
+        IntPtr hWnd,
+        IntPtr hWndInsertAfter,
+        int x,
+        int y,
+        int cx,
+        int cy,
+        uint uFlags);
 
     private void OnSourceInitialized(object? sender, EventArgs e)
     {

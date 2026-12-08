@@ -5,6 +5,7 @@
 .idea/
 TestResults/
 packages/
+publish/
 
 # User-specific files
 *.user
@@ -33,3 +34,7 @@ packages/
 *.wav
 *.mp3
 *.flac
+
+# Local user playlists
+*.m3u
+*.m3u8

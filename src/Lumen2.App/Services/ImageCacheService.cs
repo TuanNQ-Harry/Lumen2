@@ -130,21 +130,36 @@ public sealed class ImageCacheService : IDisposable
                     return null;
                 }
 
-                string? sourceImagePath = mediaType switch
+                BitmapSource? bitmap = null;
+                if (mediaType == MediaType.Document)
                 {
-                    MediaType.Image => filePath,
-                    MediaType.Video => await _thumbnailService
-                        .GetThumbnailAsync(filePath, durationSeconds, CancellationToken.None)
-                        .ConfigureAwait(false),
-                    _ => null
-                };
+                    var pngBytes = await PdfDocumentHelper
+                        .RenderFilePageToPngBytesAsync(
+                            filePath,
+                            pageIndex: 0,
+                            targetWidth: (uint)Math.Clamp(decodeWidth > 0 ? decodeWidth : 240, 64, 1024))
+                        .ConfigureAwait(false);
+                    bitmap = ImageHelper.LoadBitmapFromBytes(pngBytes, decodeWidth);
+                }
+                else
+                {
+                    string? sourceImagePath = mediaType switch
+                    {
+                        MediaType.Image => filePath,
+                        MediaType.Video => await _thumbnailService
+                            .GetThumbnailAsync(filePath, durationSeconds, CancellationToken.None)
+                            .ConfigureAwait(false),
+                        _ => null
+                    };
 
-                if (string.IsNullOrWhiteSpace(sourceImagePath))
-                {
-                    return null;
+                    if (string.IsNullOrWhiteSpace(sourceImagePath))
+                    {
+                        return null;
+                    }
+
+                    bitmap = ImageHelper.LoadBitmap(sourceImagePath, decodeWidth);
                 }
 
-                var bitmap = ImageHelper.LoadBitmap(sourceImagePath, decodeWidth);
                 if (bitmap is not null)
                 {
                     Put(key, bitmap);

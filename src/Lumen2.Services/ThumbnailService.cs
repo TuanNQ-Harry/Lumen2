@@ -183,14 +183,19 @@ public sealed class ThumbnailService : IDisposable
                 return null;
             }
 
-            var args = BuildThumbnailArguments(videoPath, thumbPath, durationSeconds, width: 320);
+            if (!TryResolveFfmpegSourcePath(videoPath, out string? sourcePath))
+            {
+                return null;
+            }
+
+            var args = BuildThumbnailArguments(sourcePath, thumbPath, durationSeconds, width: 320);
             bool succeeded = await RunFfmpegToTargetAsync(ffmpeg, args, thumbPath, ThumbnailTimeout, linkedCts.Token)
                 .ConfigureAwait(false);
 
             // If dynamic seek failed on a short/unindexed container, retry once from start without -ss.
             if (!succeeded && durationSeconds is > 3.0)
             {
-                var fallbackArgs = BuildThumbnailArguments(videoPath, thumbPath, durationSeconds: null, width: 320);
+                var fallbackArgs = BuildThumbnailArguments(sourcePath, thumbPath, durationSeconds: null, width: 320);
                 succeeded = await RunFfmpegToTargetAsync(ffmpeg, fallbackArgs, thumbPath, ThumbnailTimeout, linkedCts.Token)
                     .ConfigureAwait(false);
             }
@@ -258,7 +263,12 @@ public sealed class ThumbnailService : IDisposable
                 return null;
             }
 
-            var args = BuildPreviewArguments(videoPath, framePath, timeSeconds, width: 240);
+            if (!TryResolveFfmpegSourcePath(videoPath, out string? sourcePath))
+            {
+                return null;
+            }
+
+            var args = BuildPreviewArguments(sourcePath, framePath, timeSeconds, width: 240);
             bool succeeded = await RunFfmpegToTargetAsync(ffmpeg, args, framePath, PreviewTimeout, linkedCts.Token)
                 .ConfigureAwait(false);
 
@@ -373,6 +383,19 @@ public sealed class ThumbnailService : IDisposable
         {
             // Disposal won a concurrent race while an active task was unwinding.
         }
+    }
+
+    private static bool TryResolveFfmpegSourcePath(string videoPath, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? sourcePath)
+    {
+        var resolution = GifvSourceResolver.ResolveLocalFile(videoPath);
+        if (resolution.IsHtmlWrapper && !File.Exists(resolution.PlayableSource))
+        {
+            sourcePath = null;
+            return false;
+        }
+
+        sourcePath = File.Exists(resolution.PlayableSource) ? resolution.PlayableSource : videoPath;
+        return true;
     }
 
     private static bool IsFreshCachedThumbnail(string sourcePath, string cachedThumbPath)

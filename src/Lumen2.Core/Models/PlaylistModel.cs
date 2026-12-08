@@ -8,14 +8,22 @@ public sealed class PlaylistModel
 {
     private readonly List<PlaylistItem> _items = new();
     private SortMode _sortMode = SortMode.NameAsc;
+    private SortMode? _groupSortMode;
     private bool _groupByFolder = true;
     private bool _groupByParentFolder;
+    private string? _parentRootFolder;
     private int _currentIndex = -1;
 
     /// <summary>Read-only view of items in current sort order.</summary>
     public IReadOnlyList<PlaylistItem> Items => _items;
 
     public SortMode CurrentSortMode => _sortMode;
+
+    /// <summary>Optional explicit sort mode for folder and parent-folder headers; <see langword="null"/> follows <see cref="CurrentSortMode"/>.</summary>
+    public SortMode? CurrentGroupSortMode => _groupSortMode;
+
+    /// <summary>Effective sort mode applied to folder and parent-folder groups.</summary>
+    public SortMode EffectiveGroupSortMode => _groupSortMode ?? _sortMode;
 
     public bool GroupByFolder
     {
@@ -43,6 +51,28 @@ public sealed class PlaylistModel
         }
     }
 
+    /// <summary>
+    /// Optional root folder boundary used when <see cref="GroupByParentFolder"/> scans nested subfolders under one parent directory.
+    /// </summary>
+    public string? ParentRootFolder
+    {
+        get => _parentRootFolder;
+        set
+        {
+            var normalized = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            if (string.Equals(_parentRootFolder, normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            _parentRootFolder = normalized;
+            if (_groupByParentFolder)
+            {
+                ReapplySort();
+            }
+        }
+    }
+
     public int CurrentIndex
     {
         get => _currentIndex;
@@ -57,9 +87,19 @@ public sealed class PlaylistModel
     /// <summary>
     /// Replaces all items and applies the current sort mode.
     /// </summary>
-    public void SetItems(IEnumerable<PlaylistItem> items)
+    public void SetItems(IEnumerable<PlaylistItem> items) =>
+        SetItemsCore(items, parentRootFolder: null);
+
+    /// <summary>
+    /// Replaces all items loaded from a folder scan while retaining <paramref name="parentRootFolder"/> for parent-folder grouping.
+    /// </summary>
+    public void SetFolderItems(string? parentRootFolder, IEnumerable<PlaylistItem> items) =>
+        SetItemsCore(items, parentRootFolder);
+
+    private void SetItemsCore(IEnumerable<PlaylistItem> items, string? parentRootFolder)
     {
         ArgumentNullException.ThrowIfNull(items);
+        _parentRootFolder = string.IsNullOrWhiteSpace(parentRootFolder) ? null : parentRootFolder.Trim();
         _items.Clear();
         _items.AddRange(items);
         ApplySort();
@@ -91,13 +131,26 @@ public sealed class PlaylistModel
     }
 
     /// <summary>
-    /// Changes sort mode and re-sorts while preserving the current item selection.
+    /// Changes file sort mode and re-sorts while preserving the current item selection.
     /// </summary>
     public void SetSortMode(SortMode mode)
     {
         if (_sortMode == mode) return;
         _sortMode = mode;
         ReapplySort();
+    }
+
+    /// <summary>
+    /// Changes group header sort mode independently of file sorting (<see langword="null"/> follows file sort mode).
+    /// </summary>
+    public void SetGroupSortMode(SortMode? mode)
+    {
+        if (_groupSortMode == mode) return;
+        _groupSortMode = mode;
+        if (_groupByFolder || _groupByParentFolder)
+        {
+            ReapplySort();
+        }
     }
 
     /// <summary>
@@ -282,13 +335,14 @@ public sealed class PlaylistModel
         var snapshot = _items.ToList();
         _items.Clear();
 
+        var groupSortMode = _groupSortMode ?? _sortMode;
         if (_groupByParentFolder)
         {
-            var parentGroups = snapshot.GroupBy(GetParentFolderKey, StringComparer.OrdinalIgnoreCase);
-            foreach (var parentGroup in SortGroups(parentGroups, _sortMode))
+            var parentGroups = snapshot.GroupBy(ResolveParentGroupKey, StringComparer.OrdinalIgnoreCase);
+            foreach (var parentGroup in SortGroups(parentGroups, groupSortMode, _parentRootFolder))
             {
                 var subGroups = parentGroup.GroupBy(i => i.FolderPath, StringComparer.OrdinalIgnoreCase);
-                AppendSortedGroups(subGroups);
+                AppendSortedGroups(subGroups, groupSortMode, _parentRootFolder);
             }
 
             return;
@@ -297,19 +351,67 @@ public sealed class PlaylistModel
         if (_groupByFolder)
         {
             var folderGroups = snapshot.GroupBy(i => i.FolderPath, StringComparer.OrdinalIgnoreCase);
-            AppendSortedGroups(folderGroups);
+            AppendSortedGroups(folderGroups, groupSortMode, _parentRootFolder);
             return;
         }
 
         _items.AddRange(SortItems(snapshot, _sortMode));
     }
 
-    private void AppendSortedGroups(IEnumerable<IGrouping<string, PlaylistItem>> groups)
+    private void AppendSortedGroups(
+        IEnumerable<IGrouping<string, PlaylistItem>> groups,
+        SortMode groupSortMode,
+        string? parentRootFolder)
     {
-        foreach (var group in SortGroups(groups, _sortMode))
+        foreach (var group in SortGroups(groups, groupSortMode, parentRootFolder))
         {
             _items.AddRange(SortItems(group, _sortMode));
         }
+    }
+
+    /// <summary>
+    /// Resolves the parent group folder key for <paramref name="item"/>, keeping nested subfolders grouped under <see cref="ParentRootFolder"/> when set.
+    /// </summary>
+    public string ResolveParentGroupKey(PlaylistItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        if (!string.IsNullOrEmpty(_parentRootFolder) &&
+            IsSameOrDescendantFolder(item.FolderPath, _parentRootFolder))
+        {
+            return _parentRootFolder;
+        }
+
+        return GetParentFolderKey(item);
+    }
+
+    /// <summary>Returns true when <paramref name="candidateFolder"/> is equal to or nested beneath <paramref name="rootFolder"/>.</summary>
+    public static bool IsSameOrDescendantFolder(string? candidateFolder, string? rootFolder)
+    {
+        if (string.IsNullOrWhiteSpace(candidateFolder) || string.IsNullOrWhiteSpace(rootFolder))
+        {
+            return false;
+        }
+
+        var cand = candidateFolder.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var root = rootFolder.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (cand.Length == 0 && root.Length == 0)
+        {
+            return string.Equals(candidateFolder.Trim(), rootFolder.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (string.Equals(cand, root, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (root.Length == 2 && root[1] == ':')
+        {
+            root += Path.DirectorySeparatorChar;
+            return candidateFolder.Trim().StartsWith(root, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return cand.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+               cand.StartsWith(root + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string GetParentFolderKey(PlaylistItem item)
@@ -320,7 +422,8 @@ public sealed class PlaylistModel
 
     private static IReadOnlyList<IGrouping<string, PlaylistItem>> SortGroups(
         IEnumerable<IGrouping<string, PlaylistItem>> groups,
-        SortMode mode)
+        SortMode mode,
+        string? parentRootFolder)
     {
         var groupList = groups as IReadOnlyList<IGrouping<string, PlaylistItem>> ?? groups.ToList();
         if (groupList.Count <= 1)
@@ -330,42 +433,43 @@ public sealed class PlaylistModel
 
         if (mode is SortMode.ResolutionAsc or SortMode.ResolutionDesc)
         {
-            return SortGroupsByResolution(groupList, descending: mode == SortMode.ResolutionDesc);
+            return SortGroupsByResolution(groupList, descending: mode == SortMode.ResolutionDesc, parentRootFolder);
         }
 
         return mode switch
         {
             SortMode.NameAsc => groupList
-                .OrderBy(g => GetGroupName(g.Key), NaturalSortComparer.Instance)
+                .OrderBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
                 .ToList(),
             SortMode.NameDesc => groupList
-                .OrderByDescending(g => GetGroupName(g.Key), NaturalSortComparer.Instance)
+                .OrderByDescending(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
                 .ToList(),
             SortMode.SizeAsc => groupList
                 .OrderBy(g => g.Sum(i => i.FileSize))
-                .ThenBy(g => GetGroupName(g.Key), NaturalSortComparer.Instance)
+                .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
                 .ToList(),
             SortMode.SizeDesc => groupList
                 .OrderByDescending(g => g.Sum(i => i.FileSize))
-                .ThenBy(g => GetGroupName(g.Key), NaturalSortComparer.Instance)
+                .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
                 .ToList(),
             SortMode.DurationAsc => groupList
                 .OrderBy(g => g.Sum(i => i.Duration ?? 0d))
-                .ThenBy(g => GetGroupName(g.Key), NaturalSortComparer.Instance)
+                .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
                 .ToList(),
             SortMode.DurationDesc => groupList
                 .OrderByDescending(g => g.Sum(i => i.Duration ?? 0d))
-                .ThenBy(g => GetGroupName(g.Key), NaturalSortComparer.Instance)
+                .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
                 .ToList(),
             _ => groupList
-                .OrderBy(g => GetGroupName(g.Key), NaturalSortComparer.Instance)
+                .OrderBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
                 .ToList()
         };
     }
 
     private static IReadOnlyList<IGrouping<string, PlaylistItem>> SortGroupsByResolution(
         IReadOnlyList<IGrouping<string, PlaylistItem>> groupList,
-        bool descending)
+        bool descending,
+        string? parentRootFolder)
     {
         // Pre-compute each group's representative resolution once to avoid redundant work in OrderBy/ThenBy.
         var groupResolutions = new Dictionary<string, (long Area, int Width, int Height)?>(
@@ -384,7 +488,7 @@ public sealed class PlaylistModel
                 .ThenByDescending(g => groupResolutions[g.Key]?.Area ?? 0L)
                 .ThenByDescending(g => groupResolutions[g.Key]?.Width ?? 0)
                 .ThenByDescending(g => groupResolutions[g.Key]?.Height ?? 0)
-                .ThenBy(g => GetGroupName(g.Key), NaturalSortComparer.Instance)
+                .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
                 .ToList();
         }
 
@@ -393,8 +497,23 @@ public sealed class PlaylistModel
             .ThenBy(g => groupResolutions[g.Key]?.Area ?? 0L)
             .ThenBy(g => groupResolutions[g.Key]?.Width ?? 0)
             .ThenBy(g => groupResolutions[g.Key]?.Height ?? 0)
-            .ThenBy(g => GetGroupName(g.Key), NaturalSortComparer.Instance)
+            .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
             .ToList();
+    }
+
+    private static string GetGroupSortName(string key, string? parentRootFolder)
+    {
+        if (!string.IsNullOrEmpty(parentRootFolder) &&
+            IsSameOrDescendantFolder(key, parentRootFolder) &&
+            !string.Equals(
+                key.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                parentRootFolder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return Path.GetRelativePath(parentRootFolder, key);
+        }
+
+        return GetGroupName(key);
     }
 
     private static string GetGroupName(string key)

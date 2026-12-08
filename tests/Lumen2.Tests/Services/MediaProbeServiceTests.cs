@@ -321,6 +321,36 @@ public sealed class MediaProbeServiceTests : IDisposable
         await Assert.ThrowsAsync<ObjectDisposedException>(() => probeService.ProbeFileAsync(pngPath));
     }
 
+    [Fact]
+    public async Task WebPAnimationFlag_AndPdfDimensions_AreProbedWithoutFfprobe()
+    {
+        // VP8X with animation flag (bit 1 = 0x02)
+        byte[] animWebp = new byte[30];
+        "RIFF"u8.CopyTo(animWebp.AsSpan(0, 4));
+        "WEBP"u8.CopyTo(animWebp.AsSpan(8, 4));
+        "VP8X"u8.CopyTo(animWebp.AsSpan(12, 4));
+        animWebp[20] = 0x02;
+        animWebp[24] = 99;
+        animWebp[27] = 49;
+
+        string animPath = Path.Combine(_tempDir, "anim.webp");
+        await File.WriteAllBytesAsync(animPath, animWebp);
+        MediaProbeService.LooksLikeWebP(animPath).Should().BeTrue();
+        MediaProbeService.IsAnimatedWebP(animPath).Should().BeTrue();
+
+        // PDF with MediaBox [0 0 612 792] -> 816 x 1056 logical pixels at 96 DPI
+        string pdfPath = Path.Combine(_tempDir, "sample.pdf");
+        await File.WriteAllTextAsync(
+            pdfPath,
+            "%PDF-1.4\n1 0 obj\n<< /Type /Page /MediaBox [0 0 612 792] >>\nendobj\n%%EOF\n");
+
+        using var service = new MediaProbeService(store: null, ffprobePath: @"C:\nonexistent\ffprobe.exe");
+        var pdfResult = await service.ProbeFileAsync(pdfPath);
+        pdfResult.PixelWidth.Should().Be(816);
+        pdfResult.PixelHeight.Should().Be(1056);
+        pdfResult.Duration.Should().BeNull();
+    }
+
     private static byte[] BuildMinimalJpeg(byte sofMarker, ushort width, ushort height)
     {
         // SOI + APP0 (length 18) + extra 0xFF padding + SOF (length 11) + EOI

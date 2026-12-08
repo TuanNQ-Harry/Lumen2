@@ -39,7 +39,7 @@ function Get-ShannonEntropy {
 
 function Test-IsExcludedPath {
     param([string]$FullPath)
-    return $FullPath -match '[\\/](bin|obj|\.git|\.vs|TestResults|packages)[\\/]'
+    return $FullPath -match '[\\/](bin|obj|\.git|\.vs|TestResults|packages|publish)[\\/]'
 }
 
 $secretPatterns = @(

@@ -15,6 +15,8 @@ public static class FileAssociationHelper
     private const string VideoProgId = "Lumen2.MediaPlayer.Video";
     private const string AudioProgId = "Lumen2.MediaPlayer.Audio";
     private const string ImageProgId = "Lumen2.MediaPlayer.Image";
+    private const string DocumentProgId = "Lumen2.MediaPlayer.Document";
+    private const string PlaylistProgId = "Lumen2.MediaPlayer.Playlist";
 
     [DllImport("shell32.dll")]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -40,6 +42,8 @@ public static class FileAssociationHelper
             RegisterProgId(VideoProgId, "Lumen2 Video File", openCommand, iconPath);
             RegisterProgId(AudioProgId, "Lumen2 Audio File", openCommand, iconPath);
             RegisterProgId(ImageProgId, "Lumen2 Image File", openCommand, iconPath);
+            RegisterProgId(DocumentProgId, "Lumen2 PDF Document", openCommand, iconPath);
+            RegisterProgId(PlaylistProgId, "Lumen2 Playlist File", openCommand, iconPath);
 
             using var appCap = Registry.CurrentUser.CreateSubKey(CapabilitiesKeyPath);
             appCap.SetValue("ApplicationName", AppDisplayName);
@@ -59,6 +63,16 @@ public static class FileAssociationHelper
             foreach (var ext in SupportedExtensions.Image)
             {
                 RegisterExtension(ext, ImageProgId, fileAssocs);
+            }
+
+            foreach (var ext in SupportedExtensions.Document)
+            {
+                RegisterExtension(ext, DocumentProgId, fileAssocs);
+            }
+
+            foreach (var ext in SupportedExtensions.Playlist)
+            {
+                RegisterExtension(ext, PlaylistProgId, fileAssocs);
             }
 
             using var regApps = Registry.CurrentUser.CreateSubKey(RegisteredAppsPath);
@@ -191,12 +205,16 @@ public static class FileAssociationHelper
         return new AssociationStatusSummary(total, defaultCount, overriddenCount);
     }
 
-    internal static string GetProgIdForExtension(string ext) => SupportedExtensions.GetMediaType(ext) switch
-    {
-        MediaType.Audio => AudioProgId,
-        MediaType.Image => ImageProgId,
-        _ => VideoProgId
-    };
+    internal static string GetProgIdForExtension(string ext) =>
+        SupportedExtensions.Playlist.Contains(ext)
+            ? PlaylistProgId
+            : SupportedExtensions.GetMediaType(ext) switch
+            {
+                MediaType.Audio => AudioProgId,
+                MediaType.Image => ImageProgId,
+                MediaType.Document => DocumentProgId,
+                _ => VideoProgId
+            };
 
     internal static void RegisterApplicationEntryCore(string exePath, RegistryKey classesRoot)
     {
@@ -218,7 +236,7 @@ public static class FileAssociationHelper
         }
 
         using var supportedTypes = appKey.CreateSubKey("SupportedTypes");
-        foreach (var ext in SupportedExtensions.All)
+        foreach (var ext in SupportedExtensions.All.Concat(SupportedExtensions.Playlist))
         {
             supportedTypes.SetValue(ext, string.Empty);
         }

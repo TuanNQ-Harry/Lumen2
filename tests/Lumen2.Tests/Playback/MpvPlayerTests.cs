@@ -501,6 +501,51 @@ public sealed class MpvPlayerTests
     }
 
     [Fact]
+    public void LiveLibMpv_GifvExtensionWithValidContainer_LoadsLoopsAndUnlocksOnStop()
+    {
+        string tempGifv = Path.Combine(Path.GetTempPath(), $"lumen2_mpv_{Guid.NewGuid():N}.gifv");
+        WriteMinimal2x2AnimatedGif(tempGifv);
+
+        try
+        {
+            using var player = new MpvPlayer();
+            using var fileLoaded = new ManualResetEventSlim(false);
+            using var widthReceived = new ManualResetEventSlim(false);
+            long? observedWidth = null;
+
+            player.FileLoaded += () => fileLoaded.Set();
+            player.VideoWidthChanged += w =>
+            {
+                if (w > 0)
+                {
+                    observedWidth = w;
+                    widthReceived.Set();
+                }
+            };
+
+            player.Initialize(headless: true);
+            player.SetLoopFile(true);
+            player.LoadFile(tempGifv);
+
+            fileLoaded.Wait(TimeSpan.FromSeconds(5)).Should().BeTrue();
+            widthReceived.Wait(TimeSpan.FromSeconds(5)).Should().BeTrue();
+            observedWidth.Should().Be(2L);
+            player.GetPropertyString("loop-file").Should().Be("inf");
+
+            player.Stop();
+            File.Delete(tempGifv);
+            File.Exists(tempGifv).Should().BeFalse();
+        }
+        finally
+        {
+            if (File.Exists(tempGifv))
+            {
+                File.Delete(tempGifv);
+            }
+        }
+    }
+
+    [Fact]
     public void LiveLibMpv_LoadSeekAndStop_UnlocksFileImmediately()
     {
         string tempWav = Path.Combine(Path.GetTempPath(), $"lumen2_mpv_{Guid.NewGuid():N}.wav");
@@ -741,6 +786,79 @@ public sealed class MpvPlayerTests
             if (File.Exists(path))
             {
                 File.Delete(path);
+            }
+        }
+    }
+
+    [Fact]
+    public void LiveLibMpv_EofWithKeepOpen_FiresFileEndedEofAndAutoplaysNextFile()
+    {
+        string clip1 = Path.Combine(Path.GetTempPath(), $"lumen2_eof1_{Guid.NewGuid():N}.wav");
+        string clip2 = Path.Combine(Path.GetTempPath(), $"lumen2_eof2_{Guid.NewGuid():N}.wav");
+        WriteSilentWavFile(clip1, sampleRate: 16000, durationSeconds: 1);
+        WriteSilentWavFile(clip2, sampleRate: 16000, durationSeconds: 1);
+
+        try
+        {
+            using var player = new MpvPlayer();
+            using var file1Ended = new ManualResetEventSlim(false);
+            using var file2Loaded = new ManualResetEventSlim(false);
+            using var file2Ended = new ManualResetEventSlim(false);
+            int loadCount = 0;
+            int eofCount = 0;
+            int? lastEofReason = null;
+
+            player.FileLoaded += () =>
+            {
+                if (Interlocked.Increment(ref loadCount) >= 2)
+                {
+                    file2Loaded.Set();
+                }
+            };
+            player.FileEnded += (reason, _) =>
+            {
+                if (reason == (int)MpvEndFileReason.Eof)
+                {
+                    lastEofReason = reason;
+                    var count = Interlocked.Increment(ref eofCount);
+                    if (count == 1)
+                    {
+                        file1Ended.Set();
+                    }
+                    else if (count >= 2)
+                    {
+                        file2Ended.Set();
+                    }
+                }
+            };
+
+            player.Initialize(headless: true);
+            player.SetVolume(0);
+            player.LoadFile(clip1);
+
+            file1Ended.Wait(TimeSpan.FromSeconds(8)).Should().BeTrue();
+            lastEofReason.Should().Be((int)MpvEndFileReason.Eof);
+
+            // Transitioning directly after keep-open EOF pause must load and play clip2 to its own EOF.
+            player.LoadFile(clip2);
+            player.Play();
+
+            file2Loaded.Wait(TimeSpan.FromSeconds(5)).Should().BeTrue();
+            file2Ended.Wait(TimeSpan.FromSeconds(8)).Should().BeTrue();
+            eofCount.Should().Be(2);
+
+            player.Stop();
+        }
+        finally
+        {
+            if (File.Exists(clip1))
+            {
+                File.Delete(clip1);
+            }
+
+            if (File.Exists(clip2))
+            {
+                File.Delete(clip2);
             }
         }
     }

@@ -80,6 +80,29 @@ public sealed class WpfSmokeTests
             window.Background.Should().BeOfType<SolidColorBrush>()
                 .Which.Color.Should().Be(Color.FromRgb(0x14, 0x14, 0x18));
 
+            // Fullscreen must enter borderless monitor bounds, collapse drawer columns, and restore prior state.
+            var monBounds = Lumen2.App.Input.WindowInteropHandler.GetMonitorBounds(window);
+            var workBounds = Lumen2.App.Input.WindowInteropHandler.GetMonitorWorkArea(window);
+            monBounds.Width.Should().BeGreaterThanOrEqualTo(workBounds.Width);
+            monBounds.Height.Should().BeGreaterThanOrEqualTo(workBounds.Height);
+
+            window.WindowState = System.Windows.WindowState.Maximized;
+            mainVm.IsFullscreen = true;
+            window.WindowStyle.Should().Be(System.Windows.WindowStyle.None);
+            window.ResizeMode.Should().Be(System.Windows.ResizeMode.NoResize);
+            window.WindowState.Should().Be(System.Windows.WindowState.Normal);
+            window.Width.Should().Be(monBounds.Width);
+            window.Height.Should().Be(monBounds.Height);
+            window.SidebarColumn.Width.Value.Should().Be(0);
+            window.PlaylistColumn.Width.Value.Should().Be(0);
+
+            mainVm.IsFullscreen = false;
+            window.WindowStyle.Should().Be(System.Windows.WindowStyle.SingleBorderWindow);
+            window.ResizeMode.Should().Be(System.Windows.ResizeMode.CanResize);
+            window.WindowState.Should().Be(System.Windows.WindowState.Maximized);
+            window.SidebarColumn.Width.Value.Should().BeGreaterThanOrEqualTo(100);
+            window.PlaylistColumn.Width.Value.Should().BeGreaterThanOrEqualTo(140);
+
             window.Close();
             store.Dispose();
             imageCache.Dispose();

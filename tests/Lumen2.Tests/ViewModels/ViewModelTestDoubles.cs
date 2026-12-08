@@ -84,6 +84,7 @@ internal sealed class FakePlaybackEngine : IMediaPlaybackEngine
     public int? SimulatedAudioStreamIndex { get; set; }
     public (int Width, int Height) SimulatedVideoDimensions { get; set; }
     public int StopCalls { get; private set; }
+    public int PlayCalls { get; private set; }
     public int DisposeCalls { get; private set; }
     public bool IsDisposed { get; private set; }
     public List<string>? LifecycleLog { get; set; }
@@ -116,7 +117,11 @@ internal sealed class FakePlaybackEngine : IMediaPlaybackEngine
         StopCalls++;
         LifecycleLog?.Add("engine.Stop");
     }
-    public void Play() => PauseChanged?.Invoke(false);
+    public void Play()
+    {
+        PlayCalls++;
+        PauseChanged?.Invoke(false);
+    }
     public void Pause() => PauseChanged?.Invoke(true);
     public void TogglePause() { }
     public void Seek(double relativeSeconds) => SimulatedTimePos = Math.Max(0, SimulatedTimePos + relativeSeconds);
@@ -227,6 +232,7 @@ internal sealed class FakeLiveTranslationSession : ILiveTranslationSession
     public Func<Task>? OnBeforeStop { get; set; }
     public List<string>? LifecycleLog { get; set; }
     public int StopCalls { get; private set; }
+    public int PlayCalls { get; private set; }
     public int DisposeCalls { get; private set; }
     public List<TimeSpan> ObservedPositions { get; } = [];
     public List<TimeSpan> SeekedPositions { get; } = [];

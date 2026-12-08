@@ -30,11 +30,20 @@ public sealed class ThumbnailItemViewModel : ViewModelBase
     /// <summary>Display file name.</summary>
     public string FileName => Item.FileName;
 
-    /// <summary>Media kind (Video, Image, Audio).</summary>
+    /// <summary>Media kind (Video, Image, Audio, Document).</summary>
     public MediaType MediaType => Item.Type;
 
     /// <summary>True when item is a video.</summary>
     public bool IsVideo => Item.IsVideo;
+
+    /// <summary>True when item is a document (e.g., PDF).</summary>
+    public bool IsDocument => Item.IsDocument;
+
+    /// <summary>True when the bottom-right corner badge should display duration or document label.</summary>
+    public bool ShowBadge => Item.IsVideo || Item.IsDocument;
+
+    /// <summary>Badge text rendered over video or document thumbnails.</summary>
+    public string BadgeText => Item.IsDocument ? "PDF" : DurationText;
 
     /// <summary>Decoded card preview bitmap.</summary>
     public BitmapSource? Thumbnail
@@ -75,5 +84,6 @@ public sealed class ThumbnailItemViewModel : ViewModelBase
     public void RefreshMetadata()
     {
         DurationText = DisplayFormatHelper.FormatDuration(Item.Duration);
+        OnPropertyChanged(nameof(BadgeText));
     }
 }

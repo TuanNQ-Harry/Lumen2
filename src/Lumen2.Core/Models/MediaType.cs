@@ -8,5 +8,6 @@ public enum MediaType
     Unknown,
     Video,
     Image,
-    Audio
+    Audio,
+    Document
 }

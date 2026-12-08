@@ -30,6 +30,8 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
     private bool _isPaused = true;
     private bool _hasActiveMedia;
     private bool _isGifLooping;
+    private string? _pendingLoadPath;
+    private bool _pendingLoopFile;
     private double _speed = 1.0;
     private double _subtitleDelay;
     private double _audioDelay;
@@ -309,37 +311,65 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
         _engine.Initialize(windowHandle, cfg.PlaybackProfile, cfg.GpuAdapter, headless);
         ApplyConfiguredSubtitleStyle(cfg);
         _engine.SetDialogueNormalize(_isDialogueNormalized);
+
+        if (!string.IsNullOrWhiteSpace(_pendingLoadPath))
+        {
+            var pendingPath = _pendingLoadPath;
+            var pendingLoop = _pendingLoopFile;
+            _pendingLoadPath = null;
+            _pendingLoopFile = false;
+            ApplyMediaLoadToEngine(pendingPath, pendingLoop);
+        }
     }
 
-    /// <summary>Loads and plays a media file or stream URL, applying infinite loop automatically for .gif.</summary>
-    public void LoadMedia(string path)
+    /// <summary>Loads and plays a media file or stream URL, applying infinite loop automatically for .gif and .gifv.</summary>
+    public void LoadMedia(string path, bool? forceLoop = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
             return;
         }
 
-        var isGif = string.Equals(Path.GetExtension(path), ".gif", StringComparison.OrdinalIgnoreCase);
+        var isLooping = forceLoop ?? SupportedExtensions.IsLoopingAnimation(path);
         _currentMediaPath = path;
         _abLoopStart = null;
         _abLoopEnd = null;
         OnPropertyChanged(nameof(AbLoopText));
 
-        IsGifLooping = isGif;
-        _engine.SetLoopFile(isGif);
-        _engine.SetABLoop(null, null);
-
+        IsGifLooping = isLooping;
         SetPositionFromEngine(0);
         Duration = 0;
         HasActiveMedia = true;
         IsPaused = false;
+
+        if (!_engine.IsInitialized)
+        {
+            _pendingLoadPath = path;
+            _pendingLoopFile = isLooping;
+            return;
+        }
+
+        _pendingLoadPath = null;
+        _pendingLoopFile = false;
+        ApplyMediaLoadToEngine(path, isLooping);
+    }
+
+    private void ApplyMediaLoadToEngine(string path, bool loopFile)
+    {
+        _engine.SetLoopFile(loopFile);
+        _engine.SetABLoop(null, null);
         _engine.LoadFile(path);
+        // keep-open=yes leaves pause=yes after the previous track hits EOF, so explicitly unpause the loaded item.
+        _engine.Play();
+        IsPaused = false;
     }
 
     /// <summary>Stops playback immediately, clears looping/overlays, and releases OS file handles.</summary>
     public void Stop()
     {
         _currentMediaPath = string.Empty;
+        _pendingLoadPath = null;
+        _pendingLoopFile = false;
         _abLoopStart = null;
         _abLoopEnd = null;
         OnPropertyChanged(nameof(AbLoopText));

@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Threading;
+using Lumen2.App.Helpers;
 using Lumen2.App.Services;
 using Lumen2.App.ViewModels;
 using Lumen2.Playback;
@@ -169,7 +170,9 @@ public partial class App : Application
         services.AddSingleton<FileOperationService>();
         services.AddSingleton<IPlaylistIoService, PlaylistIoService>();
         services.AddSingleton<MediaScannerService>();
-        services.AddSingleton<MediaProbeService>();
+        services.AddSingleton(sp => new MediaProbeService(
+            sp.GetRequiredService<MediaLibraryStore>(),
+            documentProber: PdfDocumentHelper.TryProbePdfAsync));
         services.AddSingleton<ThumbnailService>();
         services.AddSingleton<FolderWatcherService>();
         services.AddSingleton<GpuService>();

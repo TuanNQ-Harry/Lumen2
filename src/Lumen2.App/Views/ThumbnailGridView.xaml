@@ -97,8 +97,8 @@
                                         Padding="5,2"
                                         CornerRadius="3"
                                         Background="#CC141418"
-                                        Visibility="{Binding IsVideo, Converter={StaticResource BoolToVisibilityConverter}}">
-                                    <TextBlock Text="{Binding DurationText}"
+                                        Visibility="{Binding ShowBadge, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <TextBlock Text="{Binding BadgeText}"
                                                Foreground="White"
                                                FontSize="11" />
                                 </Border>

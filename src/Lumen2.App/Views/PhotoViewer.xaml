@@ -61,6 +61,12 @@
                 <Button Style="{StaticResource IconButtonStyle}" Content="&#xE740;" ToolTip="Fit to Window" Click="FitButton_Click" Margin="4,0,0,0" />
                 <Button Style="{StaticResource IconButtonStyle}" Content="1:1" FontFamily="Segoe UI" FontSize="11" ToolTip="Actual Size (100%)" Click="ActualSizeButton_Click" />
                 <Button Style="{StaticResource IconButtonStyle}" Content="&#xE7AD;" ToolTip="Rotate 90°" Click="RotateButton_Click" />
+                <Button x:Name="PlayPauseAnimButton"
+                        Style="{StaticResource IconButtonStyle}"
+                        Content="&#xE769;"
+                        ToolTip="Pause / Play Animation (Space)"
+                        Click="PlayPauseAnimButton_Click"
+                        Visibility="Collapsed" />
             </StackPanel>
         </Border>
 

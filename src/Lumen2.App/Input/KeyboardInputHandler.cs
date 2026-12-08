@@ -11,13 +11,18 @@ public sealed class KeyboardInputHandler
 {
     private readonly MainViewModel _vm;
     private readonly Func<PhotoViewer?>? _photoViewerProvider;
+    private readonly Func<PdfViewer?>? _pdfViewerProvider;
 
     /// <summary>Creates a keyboard shortcut router for <paramref name="viewModel"/>.</summary>
-    public KeyboardInputHandler(MainViewModel viewModel, Func<PhotoViewer?>? photoViewerProvider = null)
+    public KeyboardInputHandler(
+        MainViewModel viewModel,
+        Func<PhotoViewer?>? photoViewerProvider = null,
+        Func<PdfViewer?>? pdfViewerProvider = null)
     {
         ArgumentNullException.ThrowIfNull(viewModel);
         _vm = viewModel;
         _photoViewerProvider = photoViewerProvider;
+        _pdfViewerProvider = pdfViewerProvider;
     }
 
     /// <summary>Handles WPF KeyDown events from the main window or fullscreen overlay.</summary>
@@ -38,6 +43,21 @@ public sealed class KeyboardInputHandler
         if (isTextInputFocused && key != Key.Escape)
         {
             return false;
+        }
+
+        if (modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            if (key == Key.O)
+            {
+                _vm.OpenFileCommand.Execute(null);
+                return true;
+            }
+
+            if (key == Key.L)
+            {
+                _vm.LoadPlaylistCommand.Execute(null);
+                return true;
+            }
         }
 
         if (modifiers == ModifierKeys.Control)
@@ -129,6 +149,7 @@ public sealed class KeyboardInputHandler
     {
         var cfg = _vm.ConfigService.GetSnapshot();
         var photoViewer = _photoViewerProvider?.Invoke();
+        var pdfViewer = _pdfViewerProvider?.Invoke();
 
         switch (key)
         {
@@ -147,6 +168,25 @@ public sealed class KeyboardInputHandler
                 return true;
             case Key.Space:
             case Key.K:
+                if (_vm.IsPhotoMode)
+                {
+                    return photoViewer?.ToggleAnimationPlayPause() == true;
+                }
+
+                if (_vm.IsPdfMode && key == Key.Space)
+                {
+                    if (modifiers == ModifierKeys.Shift)
+                    {
+                        pdfViewer?.PreviousPage();
+                    }
+                    else
+                    {
+                        pdfViewer?.NextPage();
+                    }
+
+                    return true;
+                }
+
                 _vm.TogglePlayPauseCommand.Execute(null);
                 return true;
             case Key.S:
@@ -172,6 +212,10 @@ public sealed class KeyboardInputHandler
                 {
                     _vm.PreviousCommand.Execute(null);
                 }
+                else if (_vm.IsPdfMode)
+                {
+                    pdfViewer?.PreviousPage();
+                }
                 else
                 {
                     _vm.Playback.SeekRelative(modifiers == ModifierKeys.Shift ? -1 : -cfg.SeekSeconds);
@@ -182,6 +226,10 @@ public sealed class KeyboardInputHandler
                 if (_vm.IsPhotoMode)
                 {
                     _vm.NextCommand.Execute(null);
+                }
+                else if (_vm.IsPdfMode)
+                {
+                    pdfViewer?.NextPage();
                 }
                 else
                 {
@@ -194,6 +242,10 @@ public sealed class KeyboardInputHandler
                 {
                     photoViewer?.ZoomIn();
                 }
+                else if (_vm.IsPdfMode)
+                {
+                    pdfViewer?.ZoomIn();
+                }
                 else
                 {
                     _vm.Playback.AdjustVolume(cfg.VolumeStep);
@@ -205,9 +257,53 @@ public sealed class KeyboardInputHandler
                 {
                     photoViewer?.ZoomOut();
                 }
+                else if (_vm.IsPdfMode)
+                {
+                    pdfViewer?.ZoomOut();
+                }
                 else
                 {
                     _vm.Playback.AdjustVolume(-cfg.VolumeStep);
+                }
+
+                return true;
+            case Key.OemPlus:
+            case Key.Add:
+                if (_vm.IsPhotoMode)
+                {
+                    photoViewer?.ZoomIn();
+                    return true;
+                }
+
+                if (_vm.IsPdfMode)
+                {
+                    pdfViewer?.ZoomIn();
+                    return true;
+                }
+
+                return false;
+            case Key.OemMinus:
+            case Key.Subtract:
+                if (_vm.IsPhotoMode)
+                {
+                    photoViewer?.ZoomOut();
+                    return true;
+                }
+
+                if (_vm.IsPdfMode)
+                {
+                    pdfViewer?.ZoomOut();
+                    return true;
+                }
+
+                return false;
+            case Key.Home when _vm.IsPdfMode:
+                pdfViewer?.GoToPage(0);
+                return true;
+            case Key.End when _vm.IsPdfMode:
+                if (pdfViewer is { PageCount: > 0 })
+                {
+                    pdfViewer.GoToPage(pdfViewer.PageCount - 1);
                 }
 
                 return true;
@@ -228,12 +324,32 @@ public sealed class KeyboardInputHandler
                 _vm.ToggleThumbnailGridCommand.Execute(null);
                 return true;
             case Key.N:
-            case Key.PageDown:
                 _vm.NextCommand.Execute(null);
                 return true;
+            case Key.PageDown:
+                if (_vm.IsPdfMode)
+                {
+                    pdfViewer?.NextPage();
+                }
+                else
+                {
+                    _vm.NextCommand.Execute(null);
+                }
+
+                return true;
             case Key.P:
-            case Key.PageUp:
                 _vm.PreviousCommand.Execute(null);
+                return true;
+            case Key.PageUp:
+                if (_vm.IsPdfMode)
+                {
+                    pdfViewer?.PreviousPage();
+                }
+                else
+                {
+                    _vm.PreviousCommand.Execute(null);
+                }
+
                 return true;
             case Key.V:
                 _vm.Playback.CycleSubtitlesCommand.Execute(null);
@@ -266,12 +382,24 @@ public sealed class KeyboardInputHandler
                     return true;
                 }
 
+                if (_vm.IsPdfMode)
+                {
+                    pdfViewer?.RotateClockwise();
+                    return true;
+                }
+
                 return false;
             case Key.D0:
             case Key.NumPad0:
                 if (_vm.IsPhotoMode)
                 {
                     photoViewer?.ResetZoom();
+                    return true;
+                }
+
+                if (_vm.IsPdfMode)
+                {
+                    pdfViewer?.ResetZoom();
                     return true;
                 }
 

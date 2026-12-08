@@ -5,18 +5,22 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Lumen2.App.Helpers;
 using Lumen2.App.ViewModels;
 
 namespace Lumen2.App.Views;
 
-/// <summary>Hardware-accelerated WPF photo viewer with zoom, pan, rotation, and thumbnail strip.</summary>
+/// <summary>Hardware-accelerated WPF photo viewer with zoom, pan, rotation, animated WebP/GIF support, and thumbnail strip.</summary>
 public partial class PhotoViewer : UserControl
 {
     internal const double MinZoom = 0.05;
     internal const double MaxZoom = 12.0;
 
     private readonly ObservableCollection<PhotoStripItem> _stripItems = [];
+    private readonly DispatcherTimer _animationTimer;
+    private AnimatedImagePlayer? _animatedPlayer;
+    private bool _isAnimationPlaying;
     private BitmapSource? _currentBitmap;
     private double _zoom = 1.0;
     private double _rotationDegrees;
@@ -32,6 +36,9 @@ public partial class PhotoViewer : UserControl
     {
         InitializeComponent();
         StripListBox.ItemsSource = _stripItems;
+        _animationTimer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher);
+        _animationTimer.Tick += OnAnimationTick;
+        Unloaded += (_, _) => StopAndDisposeAnimation();
         SizeChanged += (_, _) =>
         {
             if (_isFitToWindow)
@@ -56,9 +63,16 @@ public partial class PhotoViewer : UserControl
     /// <summary>Current rotation angle in degrees (0, 90, 180, 270).</summary>
     public double RotationDegrees => _rotationDegrees;
 
-    /// <summary>Displays the image at <paramref name="filePath"/> and fits it to the viewport.</summary>
+    /// <summary>True while an animated image (such as animated WebP) is currently loaded.</summary>
+    public bool HasAnimatedImage => _animatedPlayer is not null;
+
+    /// <summary>True when an animated image is actively playing frames.</summary>
+    public bool IsAnimationPlaying => _isAnimationPlaying;
+
+    /// <summary>Displays the image (static or animated WebP/GIF) at <paramref name="filePath"/> and fits it to the viewport.</summary>
     public void LoadImage(string? filePath)
     {
+        StopAndDisposeAnimation();
         _rotationDegrees = 0;
         ImageRotateTransform.Angle = 0;
         ImageTranslateTransform.X = 0;
@@ -74,11 +88,58 @@ public partial class PhotoViewer : UserControl
             return;
         }
 
-        _currentBitmap = ImageHelper.LoadBitmap(filePath);
-        MainImage.Source = _currentBitmap;
+        AnimatedImagePlayer? animated = AnimatedImagePlayer.TryCreate(filePath);
+        if (animated is not null)
+        {
+            var first = animated.ResetToFirstFrame();
+            if (first is not null)
+            {
+                _animatedPlayer = animated;
+                _currentBitmap = first.Value.Frame;
+                MainImage.Source = _currentBitmap;
+                PlayPauseAnimButton.Visibility = Visibility.Visible;
+                SetAnimationPlaybackState(playing: true);
+                _animationTimer.Interval = first.Value.Delay;
+                _animationTimer.Start();
+            }
+            else
+            {
+                animated.Dispose();
+                _currentBitmap = ImageHelper.LoadBitmap(filePath);
+                MainImage.Source = _currentBitmap;
+            }
+        }
+        else
+        {
+            _currentBitmap = ImageHelper.LoadBitmap(filePath);
+            MainImage.Source = _currentBitmap;
+        }
+
         PhotoTitleText.Text = Path.GetFileName(filePath);
         MarkCurrentStripItem(filePath);
         FitToWindow();
+    }
+
+    /// <summary>Toggles pause/resume when displaying an animated WebP/GIF sequence.</summary>
+    public bool ToggleAnimationPlayPause()
+    {
+        if (_animatedPlayer is null)
+        {
+            return false;
+        }
+
+        if (_isAnimationPlaying)
+        {
+            _animationTimer.Stop();
+            SetAnimationPlaybackState(playing: false);
+        }
+        else
+        {
+            SetAnimationPlaybackState(playing: true);
+            _animationTimer.Start();
+        }
+
+        return true;
     }
 
     /// <summary>Populates the bottom filmstrip from the active folder's image paths.</summary>
@@ -138,12 +199,49 @@ public partial class PhotoViewer : UserControl
     /// <summary>Clears image source and strip thumbnails.</summary>
     public void Clear()
     {
+        StopAndDisposeAnimation();
         _stripLoadCts?.Cancel();
         _stripItems.Clear();
         _currentBitmap = null;
         MainImage.Source = null;
         PhotoTitleText.Text = string.Empty;
         FilmstripBorder.Visibility = Visibility.Collapsed;
+    }
+
+    private void OnAnimationTick(object? sender, EventArgs e)
+    {
+        if (_animatedPlayer is null || !_isAnimationPlaying)
+        {
+            _animationTimer.Stop();
+            return;
+        }
+
+        var next = _animatedPlayer.MoveNextFrame();
+        if (next is null)
+        {
+            _animationTimer.Stop();
+            SetAnimationPlaybackState(playing: false);
+            return;
+        }
+
+        _currentBitmap = next.Value.Frame;
+        MainImage.Source = _currentBitmap;
+        _animationTimer.Interval = next.Value.Delay;
+    }
+
+    private void SetAnimationPlaybackState(bool playing)
+    {
+        _isAnimationPlaying = playing;
+        PlayPauseAnimButton.Content = playing ? "\uE769" : "\uE768";
+    }
+
+    private void StopAndDisposeAnimation()
+    {
+        _animationTimer.Stop();
+        _isAnimationPlaying = false;
+        PlayPauseAnimButton.Visibility = Visibility.Collapsed;
+        _animatedPlayer?.Dispose();
+        _animatedPlayer = null;
     }
 
     /// <summary>Zooms in smoothly around the image center.</summary>
@@ -340,6 +438,8 @@ public partial class PhotoViewer : UserControl
     private void ActualSizeButton_Click(object sender, RoutedEventArgs e) => ResetZoom();
 
     private void RotateButton_Click(object sender, RoutedEventArgs e) => RotateClockwise();
+
+    private void PlayPauseAnimButton_Click(object sender, RoutedEventArgs e) => ToggleAnimationPlayPause();
 
     private void StripListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
