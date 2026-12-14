@@ -107,6 +107,23 @@ public sealed class PlaylistModel
     }
 
     /// <summary>
+    /// Replaces all items with an already-sorted sequence produced off the UI thread.
+    /// </summary>
+    public void ReplacePreSortedItems(IReadOnlyList<PlaylistItem> sortedItems, string? parentRootFolder = null)
+    {
+        ArgumentNullException.ThrowIfNull(sortedItems);
+        _parentRootFolder = string.IsNullOrWhiteSpace(parentRootFolder) ? null : parentRootFolder.Trim();
+        _items.Clear();
+        if (sortedItems.Count > 0)
+        {
+            _items.EnsureCapacity(sortedItems.Count);
+            _items.AddRange(sortedItems);
+        }
+
+        _currentIndex = _items.Count > 0 ? 0 : -1;
+    }
+
+    /// <summary>
     /// Appends items and re-sorts while preserving the active item selection.
     /// </summary>
     public void AddItems(IEnumerable<PlaylistItem> items)
@@ -426,7 +443,8 @@ public sealed class PlaylistModel
         string? parentRootFolder)
     {
         var groupList = groups as IReadOnlyList<IGrouping<string, PlaylistItem>> ?? groups.ToList();
-        if (groupList.Count <= 1)
+        int count = groupList.Count;
+        if (count <= 1)
         {
             return groupList;
         }
@@ -436,34 +454,71 @@ public sealed class PlaylistModel
             return SortGroupsByResolution(groupList, descending: mode == SortMode.ResolutionDesc, parentRootFolder);
         }
 
-        return mode switch
+        bool needSize = mode is SortMode.SizeAsc or SortMode.SizeDesc;
+        bool needDuration = mode is SortMode.DurationAsc or SortMode.DurationDesc;
+
+        // Precompute sort keys (aggregate size/duration and normalized name) once per group.
+        var entries = new GroupSortEntry[count];
+        for (int i = 0; i < count; i++)
         {
-            SortMode.NameAsc => groupList
-                .OrderBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
-                .ToList(),
-            SortMode.NameDesc => groupList
-                .OrderByDescending(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
-                .ToList(),
-            SortMode.SizeAsc => groupList
-                .OrderBy(g => g.Sum(i => i.FileSize))
-                .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
-                .ToList(),
-            SortMode.SizeDesc => groupList
-                .OrderByDescending(g => g.Sum(i => i.FileSize))
-                .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
-                .ToList(),
-            SortMode.DurationAsc => groupList
-                .OrderBy(g => g.Sum(i => i.Duration ?? 0d))
-                .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
-                .ToList(),
-            SortMode.DurationDesc => groupList
-                .OrderByDescending(g => g.Sum(i => i.Duration ?? 0d))
-                .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
-                .ToList(),
-            _ => groupList
-                .OrderBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
-                .ToList()
+            var group = groupList[i];
+            long totalSize = 0;
+            double totalDuration = 0;
+            if (needSize)
+            {
+                foreach (var item in group)
+                {
+                    totalSize += item.FileSize;
+                }
+            }
+            else if (needDuration)
+            {
+                foreach (var item in group)
+                {
+                    totalDuration += item.Duration ?? 0d;
+                }
+            }
+
+            entries[i] = new GroupSortEntry(
+                group,
+                GetGroupSortName(group.Key, parentRootFolder),
+                totalSize,
+                totalDuration);
+        }
+
+        Array.Sort(entries, (a, b) => CompareGroupSortEntries(a, b, mode));
+
+        var sorted = new IGrouping<string, PlaylistItem>[count];
+        for (int i = 0; i < count; i++)
+        {
+            sorted[i] = entries[i].Group;
+        }
+
+        return sorted;
+    }
+
+    private readonly record struct GroupSortEntry(
+        IGrouping<string, PlaylistItem> Group,
+        string SortName,
+        long TotalSize,
+        double TotalDuration);
+
+    private static int CompareGroupSortEntries(GroupSortEntry a, GroupSortEntry b, SortMode mode)
+    {
+        int primary = mode switch
+        {
+            SortMode.NameAsc => NaturalSortComparer.Instance.Compare(a.SortName, b.SortName),
+            SortMode.NameDesc => NaturalSortComparer.Instance.Compare(b.SortName, a.SortName),
+            SortMode.SizeAsc => a.TotalSize.CompareTo(b.TotalSize),
+            SortMode.SizeDesc => b.TotalSize.CompareTo(a.TotalSize),
+            SortMode.DurationAsc => a.TotalDuration.CompareTo(b.TotalDuration),
+            SortMode.DurationDesc => b.TotalDuration.CompareTo(a.TotalDuration),
+            _ => NaturalSortComparer.Instance.Compare(a.SortName, b.SortName)
         };
+
+        return primary != 0
+            ? primary
+            : NaturalSortComparer.Instance.Compare(a.SortName, b.SortName);
     }
 
     private static IReadOnlyList<IGrouping<string, PlaylistItem>> SortGroupsByResolution(

@@ -1,9 +1,10 @@
-using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
+using Lumen2.App.Helpers;
 using Lumen2.App.Services;
 using Lumen2.App.ViewModels;
 using Lumen2.Core.Models;
@@ -13,9 +14,13 @@ namespace Lumen2.App.Views;
 /// <summary>Thumbnail card grid browser for folders with video and image media.</summary>
 public partial class ThumbnailGridView : UserControl
 {
-    private readonly ObservableCollection<ThumbnailItemViewModel> _cards = [];
+    private readonly BulkObservableCollection<ThumbnailItemViewModel> _cards = [];
+    private readonly Dictionary<string, ThumbnailItemViewModel> _cardsByPath = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, List<ThumbnailItemViewModel>>? _duplicateCardsByPath;
+    private readonly DispatcherTimer _scrollDebounceTimer;
     private ImageCacheService? _imageCache;
     private CancellationTokenSource? _loadCts;
+    private ThumbnailItemViewModel? _playingCard;
     private string? _activePlayingPath;
 
     /// <summary>Initializes the thumbnail grid control.</summary>
@@ -23,6 +28,20 @@ public partial class ThumbnailGridView : UserControl
     {
         InitializeComponent();
         ThumbnailListBox.ItemsSource = _cards;
+        _scrollDebounceTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(60)
+        };
+        _scrollDebounceTimer.Tick += (_, _) =>
+        {
+            _scrollDebounceTimer.Stop();
+            LoadVisibleThumbnails();
+        };
+        Unloaded += (_, _) =>
+        {
+            _scrollDebounceTimer.Stop();
+            CancelPendingLoads();
+        };
     }
 
     /// <summary>Raised when a thumbnail card is double-clicked.</summary>
@@ -40,16 +59,24 @@ public partial class ThumbnailGridView : UserControl
     /// <summary>Populates grid cards from playlist items without eager bulk decoding.</summary>
     public void SetItems(IEnumerable<PlaylistItem> items, string? currentPlayingPath = null)
     {
+        _scrollDebounceTimer.Stop();
         CancelPendingLoads();
         _activePlayingPath = currentPlayingPath;
-        _cards.Clear();
+        _playingCard = null;
+        _cardsByPath.Clear();
+        _duplicateCardsByPath?.Clear();
 
-        foreach (var item in items)
+        var itemList = items as IReadOnlyList<PlaylistItem> ?? items.ToList();
+        var built = new List<ThumbnailItemViewModel>(itemList.Count);
+        _cardsByPath.EnsureCapacity(itemList.Count);
+
+        foreach (var item in itemList)
         {
+            bool isPlaying = !string.IsNullOrWhiteSpace(currentPlayingPath) &&
+                             string.Equals(item.FilePath, currentPlayingPath, StringComparison.OrdinalIgnoreCase);
             var card = new ThumbnailItemViewModel(item)
             {
-                IsPlaying = !string.IsNullOrWhiteSpace(currentPlayingPath) &&
-                            string.Equals(item.FilePath, currentPlayingPath, StringComparison.OrdinalIgnoreCase)
+                IsPlaying = isPlaying
             };
 
             if (_imageCache is not null &&
@@ -59,9 +86,28 @@ public partial class ThumbnailGridView : UserControl
                 card.Thumbnail = cached;
             }
 
-            _cards.Add(card);
+            built.Add(card);
+            if (_cardsByPath.TryAdd(card.FilePath, card))
+            {
+                if (isPlaying)
+                {
+                    _playingCard = card;
+                }
+            }
+            else
+            {
+                _duplicateCardsByPath ??= new Dictionary<string, List<ThumbnailItemViewModel>>(StringComparer.OrdinalIgnoreCase);
+                if (!_duplicateCardsByPath.TryGetValue(card.FilePath, out var dupes))
+                {
+                    dupes = [];
+                    _duplicateCardsByPath[card.FilePath] = dupes;
+                }
+
+                dupes.Add(card);
+            }
         }
 
+        _cards.ReplaceAll(built);
         GridHeaderText.Text = string.Create(CultureInfo.InvariantCulture, $"Thumbnails ({_cards.Count})");
         Dispatcher.BeginInvoke(LoadVisibleThumbnails);
     }
@@ -70,10 +116,41 @@ public partial class ThumbnailGridView : UserControl
     public void SetPlayingPath(string? filePath)
     {
         _activePlayingPath = filePath;
-        foreach (var card in _cards)
+
+        if (_playingCard is not null &&
+            (string.IsNullOrWhiteSpace(filePath) ||
+             !string.Equals(_playingCard.FilePath, filePath, StringComparison.OrdinalIgnoreCase)))
         {
-            card.IsPlaying = !string.IsNullOrWhiteSpace(filePath) &&
-                             string.Equals(card.FilePath, filePath, StringComparison.OrdinalIgnoreCase);
+            SetCardPlayingState(_playingCard.FilePath, false);
+            _playingCard = null;
+        }
+
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return;
+        }
+
+        if (_cardsByPath.TryGetValue(filePath, out var match))
+        {
+            SetCardPlayingState(filePath, true);
+            _playingCard = match;
+        }
+    }
+
+    private void SetCardPlayingState(string filePath, bool isPlaying)
+    {
+        if (_cardsByPath.TryGetValue(filePath, out var card))
+        {
+            card.IsPlaying = isPlaying;
+        }
+
+        if (_duplicateCardsByPath is not null &&
+            _duplicateCardsByPath.TryGetValue(filePath, out var dupes))
+        {
+            foreach (var dupe in dupes)
+            {
+                dupe.IsPlaying = isPlaying;
+            }
         }
     }
 
@@ -109,31 +186,38 @@ public partial class ThumbnailGridView : UserControl
         }
 
         var cache = _imageCache;
+        var parallelOptions = new ParallelOptions
+        {
+            MaxDegreeOfParallelism = 4,
+            CancellationToken = ct
+        };
+
         _ = Task.Run(async () =>
         {
-            foreach (var card in candidates)
+            try
             {
-                if (ct.IsCancellationRequested)
+                await Parallel.ForEachAsync(candidates, parallelOptions, async (card, itemCt) =>
                 {
-                    break;
-                }
+                    var bmp = await cache
+                        .GetThumbnailBitmapAsync(card.FilePath, card.MediaType, card.Item.Duration, 240, itemCt)
+                        .ConfigureAwait(false);
 
-                var bmp = await cache
-                    .GetThumbnailBitmapAsync(card.FilePath, card.MediaType, card.Item.Duration, 240, ct)
-                    .ConfigureAwait(false);
-
-                if (bmp is null || ct.IsCancellationRequested)
-                {
-                    continue;
-                }
-
-                await Dispatcher.InvokeAsync(() =>
-                {
-                    if (!ct.IsCancellationRequested)
+                    if (bmp is null || itemCt.IsCancellationRequested)
                     {
-                        card.Thumbnail = bmp;
+                        return;
                     }
-                });
+
+                    await Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!itemCt.IsCancellationRequested)
+                        {
+                            card.Thumbnail = bmp;
+                        }
+                    });
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
             }
         }, ct);
     }
@@ -148,27 +232,64 @@ public partial class ThumbnailGridView : UserControl
         var visible = new List<ThumbnailItemViewModel>();
         var viewportBounds = new Rect(0, 0, ThumbnailListBox.ActualWidth, ThumbnailListBox.ActualHeight);
 
-        foreach (var card in _cards)
+        if (FindItemsPanel(sv) is { } itemsPanel)
         {
-            if (ThumbnailListBox.ItemContainerGenerator.ContainerFromItem(card) is not ListBoxItem container)
+            int childCount = VisualTreeHelper.GetChildrenCount(itemsPanel);
+            for (int i = 0; i < childCount; i++)
             {
-                continue;
+                if (VisualTreeHelper.GetChild(itemsPanel, i) is ListBoxItem container &&
+                    container.DataContext is ThumbnailItemViewModel card &&
+                    IsContainerInViewport(container, viewportBounds))
+                {
+                    visible.Add(card);
+                }
             }
-
-            if (container.ActualHeight <= 0)
+        }
+        else if (_cards.Count <= 200)
+        {
+            foreach (var card in _cards)
             {
-                continue;
-            }
-
-            var topLeft = container.TransformToAncestor(ThumbnailListBox).Transform(new Point(0, 0));
-            var itemBounds = new Rect(topLeft, new Size(container.ActualWidth, container.ActualHeight));
-            if (viewportBounds.IntersectsWith(itemBounds))
-            {
-                visible.Add(card);
+                if (ThumbnailListBox.ItemContainerGenerator.ContainerFromItem(card) is ListBoxItem container &&
+                    IsContainerInViewport(container, viewportBounds))
+                {
+                    visible.Add(card);
+                }
             }
         }
 
         return visible.Count > 0 ? visible : _cards.Take(40);
+    }
+
+    private bool IsContainerInViewport(ListBoxItem container, Rect viewportBounds)
+    {
+        if (container.ActualHeight <= 0)
+        {
+            return false;
+        }
+
+        var topLeft = container.TransformToAncestor(ThumbnailListBox).Transform(new Point(0, 0));
+        var itemBounds = new Rect(topLeft, new Size(container.ActualWidth, container.ActualHeight));
+        return viewportBounds.IntersectsWith(itemBounds);
+    }
+
+    private static Panel? FindItemsPanel(DependencyObject root)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is Panel panel && panel.IsItemsHost)
+            {
+                return panel;
+            }
+
+            var nested = FindItemsPanel(child);
+            if (nested is not null)
+            {
+                return nested;
+            }
+        }
+
+        return null;
     }
 
     private static ScrollViewer? FindScrollViewer(DependencyObject root)
@@ -195,7 +316,8 @@ public partial class ThumbnailGridView : UserControl
     {
         if (e.VerticalChange != 0 || e.ViewportHeightChange != 0)
         {
-            LoadVisibleThumbnails();
+            _scrollDebounceTimer.Stop();
+            _scrollDebounceTimer.Start();
         }
     }
 

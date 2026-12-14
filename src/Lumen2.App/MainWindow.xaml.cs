@@ -168,7 +168,17 @@ public partial class MainWindow : Window
         _vm.PdfLoadRequested += path => PdfViewerControl.LoadPdf(path);
         _vm.PdfCleared += () => PdfViewerControl.Clear();
         _vm.ThumbnailGridRefreshRequested += () =>
-            ThumbnailGridControl.SetItems(_vm.Playlist.Model.Items, _vm.CurrentMediaItem?.FilePath);
+        {
+            if (_vm.IsThumbnailGridVisible)
+            {
+                _thumbnailGridNeedsSync = false;
+                ThumbnailGridControl.SetItems(_vm.Playlist.Model.Items, _vm.CurrentMediaItem?.FilePath);
+            }
+            else
+            {
+                _thumbnailGridNeedsSync = true;
+            }
+        };
         _vm.PlayingPathChanged += path =>
         {
             if (_vm.IsVideoSurfaceVisible)
@@ -176,7 +186,10 @@ public partial class MainWindow : Window
                 EnsureVideoHostInitialized();
             }
 
-            ThumbnailGridControl.SetPlayingPath(path);
+            if (_vm.IsThumbnailGridVisible)
+            {
+                ThumbnailGridControl.SetPlayingPath(path);
+            }
         };
 
         _vm.PropertyChanged += (_, args) =>
@@ -313,6 +326,8 @@ public partial class MainWindow : Window
         }
     }
 
+    private bool _thumbnailGridNeedsSync;
+
     private void OnMainViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(MainViewModel.IsSidebarVisible)
@@ -320,6 +335,18 @@ public partial class MainWindow : Window
             or nameof(MainViewModel.IsFullscreen))
         {
             SyncDrawerColumnWidths();
+        }
+        else if (e.PropertyName == nameof(MainViewModel.IsThumbnailGridVisible) && _vm.IsThumbnailGridVisible)
+        {
+            if (_thumbnailGridNeedsSync)
+            {
+                _thumbnailGridNeedsSync = false;
+                ThumbnailGridControl.SetItems(_vm.Playlist.Model.Items, _vm.CurrentMediaItem?.FilePath);
+            }
+            else
+            {
+                ThumbnailGridControl.SetPlayingPath(_vm.CurrentMediaItem?.FilePath);
+            }
         }
     }
 

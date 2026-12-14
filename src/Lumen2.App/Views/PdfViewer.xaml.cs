@@ -47,6 +47,9 @@ public partial class PdfViewer : UserControl
 {
     internal const double MinZoom = 0.25;
     internal const double MaxZoom = 5.0;
+    private const int ThumbWindowHalfSize = 60;
+    private const int ThumbRetainThreshold = 180;
+    private const int ThumbRetainHalfSize = 90;
 
     private enum FitMode
     {
@@ -55,12 +58,13 @@ public partial class PdfViewer : UserControl
         FitWidth = 2
     }
 
-    private readonly ObservableCollection<PdfPageThumbnailItem> _pageThumbnails = [];
+    private readonly BulkObservableCollection<PdfPageThumbnailItem> _pageThumbnails = [];
     private PdfDocumentHelper.LoadedPdfSession? _session;
     private CancellationTokenSource? _loadCts;
     private CancellationTokenSource? _pageRenderCts;
     private CancellationTokenSource? _thumbRenderCts;
     private int _currentPageIndex;
+    private int _lastThumbWindowCenter = -1;
     private int _rotationDegrees;
     private double _zoom = 1.0;
     private FitMode _fitMode = FitMode.FitPage;
@@ -76,6 +80,7 @@ public partial class PdfViewer : UserControl
     {
         InitializeComponent();
         PageThumbnailListBox.ItemsSource = _pageThumbnails;
+        PageThumbnailListBox.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(PageThumbnailListBox_ScrollChanged));
         Unloaded += (_, _) => Clear();
         PageScrollViewer.SizeChanged += (_, _) =>
         {
@@ -152,22 +157,26 @@ public partial class PdfViewer : UserControl
 
         _session = session;
         _currentPageIndex = 0;
+        _lastThumbWindowCenter = -1;
         _rotationDegrees = 0;
         _fitMode = FitMode.FitPage;
         StatusOverlayText.Visibility = Visibility.Collapsed;
 
+        int pageCount = (int)session.Document.PageCount;
+        var builtThumbs = new List<PdfPageThumbnailItem>(pageCount);
         for (uint i = 0; i < session.Document.PageCount; i++)
         {
-            _pageThumbnails.Add(new PdfPageThumbnailItem
+            builtThumbs.Add(new PdfPageThumbnailItem
             {
                 PageIndex = i,
                 IsCurrent = i == 0
             });
         }
 
+        _pageThumbnails.ReplaceAll(builtThumbs);
         UpdatePageIndicator();
         ApplyFitModeAndRender();
-        StartThumbnailRendering(session, loadCt);
+        StartThumbnailRendering(session, loadCt, centerIndex: 0, force: true);
     }
 
     /// <summary>Clears active PDF state and disposes all in-memory page buffers.</summary>
@@ -190,6 +199,7 @@ public partial class PdfViewer : UserControl
 
         _pageThumbnails.Clear();
         _currentPageIndex = 0;
+        _lastThumbWindowCenter = -1;
         _rotationDegrees = 0;
         _zoom = 1.0;
 
@@ -239,6 +249,10 @@ public partial class PdfViewer : UserControl
         _currentPageIndex = clamped;
         UpdatePageIndicator();
         MarkCurrentThumbnail(clamped);
+        if (_pageThumbnails.Count > ThumbRetainThreshold && _loadCts is { } activeLoadCts)
+        {
+            StartThumbnailRendering(_session, activeLoadCts.Token, centerIndex: clamped, force: false);
+        }
         PageScrollViewer.ScrollToVerticalOffset(0);
         if (_fitMode != FitMode.Manual)
         {
@@ -429,14 +443,58 @@ public partial class PdfViewer : UserControl
         PagePaperBorder.Visibility = Visibility.Visible;
     }
 
-    private void StartThumbnailRendering(PdfDocumentHelper.LoadedPdfSession session, CancellationToken loadCt)
+    private void StartThumbnailRendering(
+        PdfDocumentHelper.LoadedPdfSession session,
+        CancellationToken loadCt,
+        int centerIndex = 0,
+        bool force = true)
     {
+        if (_pageThumbnails.Count == 0)
+        {
+            return;
+        }
+
+        int clampedCenter = Math.Clamp(centerIndex, 0, _pageThumbnails.Count - 1);
+        if (!force && Math.Abs(clampedCenter - _lastThumbWindowCenter) < 16)
+        {
+            return;
+        }
+
+        _lastThumbWindowCenter = clampedCenter;
         _thumbRenderCts?.Cancel();
         _thumbRenderCts?.Dispose();
         _thumbRenderCts = CancellationTokenSource.CreateLinkedTokenSource(loadCt);
         var ct = _thumbRenderCts.Token;
 
-        var items = _pageThumbnails.ToList();
+        if (_pageThumbnails.Count > ThumbRetainThreshold)
+        {
+            var (retainStart, retainEnd) = ThumbnailWindowHelper.ComputeRange(clampedCenter, _pageThumbnails.Count, ThumbRetainHalfSize);
+            for (int i = 0; i < _pageThumbnails.Count; i++)
+            {
+                if ((i < retainStart || i > retainEnd) && _pageThumbnails[i].Thumbnail is not null)
+                {
+                    _pageThumbnails[i].Thumbnail = null;
+                }
+            }
+        }
+
+        var (loadStart, loadEnd) = ThumbnailWindowHelper.ComputeRange(clampedCenter, _pageThumbnails.Count, ThumbWindowHalfSize);
+        var order = ThumbnailWindowHelper.BuildOutwardIndices(clampedCenter, loadStart, loadEnd);
+        var items = new List<PdfPageThumbnailItem>(order.Count);
+        foreach (int idx in order)
+        {
+            var entry = _pageThumbnails[idx];
+            if (entry.Thumbnail is null)
+            {
+                items.Add(entry);
+            }
+        }
+
+        if (items.Count == 0)
+        {
+            return;
+        }
+
         _ = Task.Run(async () =>
         {
             foreach (var entry in items)
@@ -475,6 +533,24 @@ public partial class PdfViewer : UserControl
                 }
             }
         }, ct);
+    }
+
+    private void PageThumbnailListBox_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (_session is null ||
+            _loadCts is not { } activeLoadCts ||
+            _pageThumbnails.Count <= ThumbRetainThreshold ||
+            (e.VerticalChange == 0 && e.ViewportHeightChange == 0))
+        {
+            return;
+        }
+
+        if (e.ExtentHeight > 0)
+        {
+            double fraction = (e.VerticalOffset + (e.ViewportHeight * 0.5)) / e.ExtentHeight;
+            int estimatedCenter = (int)Math.Round(fraction * _pageThumbnails.Count);
+            StartThumbnailRendering(_session, activeLoadCts.Token, estimatedCenter, force: false);
+        }
     }
 
     private void UpdatePageIndicator()

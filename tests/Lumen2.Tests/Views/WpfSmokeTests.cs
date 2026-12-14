@@ -1,11 +1,14 @@
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Windows;
 using System.Windows.Media;
 using FluentAssertions;
 using Lumen2.App;
+using Lumen2.App.Helpers;
 using Lumen2.App.Services;
 using Lumen2.App.ViewModels;
 using Lumen2.App.Views;
+using SkiaSharp;
 using Lumen2.Core.Models;
 using Lumen2.Services;
 using Lumen2.Tests.ViewModels;
@@ -131,9 +134,120 @@ public sealed class WpfSmokeTests
         });
 
         PhotoViewer.CalculateFitScale(1920, 1080, 960, 540).Should().BeApproximately(0.5, 0.001);
+        PhotoViewer.CalculateFitScale(10000, 10000, 300, 300).Should().BeApproximately(0.03, 0.001);
         PhotoViewer.CalculateFitScale(400, 300, 1200, 900).Should().Be(1.0);
         PhotoViewer.ClampZoom(50.0).Should().Be(PhotoViewer.MaxZoom);
         PhotoViewer.ClampZoom(0.001).Should().Be(PhotoViewer.MinZoom);
+    }
+
+    [Fact]
+    public void PhotoViewer_OversizedPortraitPhoto_DefaultsToCenteredFullPhotoFitAcrossResizesAndFilmstrip()
+    {
+        using var scope = new TempTestScope();
+        var portraitPath = Path.Combine(scope.RootDir, "portrait_large.png");
+        var siblingPath = Path.Combine(scope.RootDir, "sibling.png");
+
+        using (var bmp = new SKBitmap(3000, 4000))
+        {
+            bmp.Erase(SKColors.DarkSlateBlue);
+            using var img = SKImage.FromBitmap(bmp);
+            using var encoded = img.Encode(SKEncodedImageFormat.Png, 100);
+            File.WriteAllBytes(portraitPath, encoded.ToArray());
+        }
+
+        using (var bmp2 = new SKBitmap(200, 200))
+        {
+            bmp2.Erase(SKColors.SeaGreen);
+            using var img = SKImage.FromBitmap(bmp2);
+            using var encoded = img.Encode(SKEncodedImageFormat.Png, 100);
+            File.WriteAllBytes(siblingPath, encoded.ToArray());
+        }
+
+        TestFixtureFactory.RunOnSta(() =>
+        {
+            var viewer = new PhotoViewer();
+            viewer.Measure(new Size(1280, 720));
+            viewer.Arrange(new Rect(0, 0, 1280, 720));
+            viewer.UpdateLayout();
+
+            viewer.SetImageStrip([portraitPath], portraitPath);
+            viewer.LoadImage(portraitPath);
+            viewer.UpdateLayout();
+
+            var mainImage = viewer.FindName("MainImage") as System.Windows.Controls.Image;
+            var viewport = viewer.FindName("ViewerViewport") as FrameworkElement;
+            mainImage.Should().NotBeNull();
+            viewport.Should().NotBeNull();
+            mainImage!.RenderTransformOrigin.Should().Be(new Point(0.5, 0.5));
+
+            static void AssertFitsCentered(System.Windows.Controls.Image img, FrameworkElement stage, double expectedAspect)
+            {
+                var transformed = img.TransformToAncestor(stage)
+                    .TransformBounds(new Rect(0, 0, img.ActualWidth, img.ActualHeight));
+
+                transformed.Left.Should().BeGreaterThanOrEqualTo(0);
+                transformed.Top.Should().BeGreaterThanOrEqualTo(0);
+                transformed.Right.Should().BeLessThanOrEqualTo(stage.ActualWidth + 0.5);
+                transformed.Bottom.Should().BeLessThanOrEqualTo(stage.ActualHeight + 0.5);
+
+                double actualAspect = transformed.Width / transformed.Height;
+                actualAspect.Should().BeApproximately(expectedAspect, 0.02);
+
+                double centerX = (transformed.Left + transformed.Right) * 0.5;
+                double centerY = (transformed.Top + transformed.Bottom) * 0.5;
+                centerX.Should().BeApproximately(stage.ActualWidth * 0.5, 1.5);
+                centerY.Should().BeApproximately(stage.ActualHeight * 0.5, 1.5);
+            }
+
+            AssertFitsCentered(mainImage, viewport!, 3000.0 / 4000.0);
+            double initialZoom = viewer.CurrentZoom;
+            initialZoom.Should().BeLessThan(0.25);
+
+            // Simulate window maximize/resize + multi-photo filmstrip becoming visible: photo re-fits centered cleanly.
+            viewer.SetImageStrip([portraitPath, siblingPath], portraitPath);
+            viewer.Measure(new Size(1920, 1080));
+            viewer.Arrange(new Rect(0, 0, 1920, 1080));
+            viewer.UpdateLayout();
+
+            viewer.CurrentZoom.Should().BeGreaterThan(initialZoom);
+            AssertFitsCentered(mainImage, viewport!, 3000.0 / 4000.0);
+        });
+    }
+
+    [Fact]
+    public void ImageHelper_LoadBitmap_CapsExceptionallyLargeImagesAtMaxEdgePreservingAspect()
+    {
+        using var scope = new TempTestScope();
+        var hugeWidePath = Path.Combine(scope.RootDir, "huge_wide.png");
+        var hugeTallPath = Path.Combine(scope.RootDir, "huge_tall.png");
+
+        using (var bmp = new SKBitmap(9600, 4800))
+        {
+            bmp.Erase(SKColors.IndianRed);
+            using var img = SKImage.FromBitmap(bmp);
+            using var encoded = img.Encode(SKEncodedImageFormat.Png, 100);
+            File.WriteAllBytes(hugeWidePath, encoded.ToArray());
+        }
+
+        using (var bmp = new SKBitmap(4800, 9600))
+        {
+            bmp.Erase(SKColors.Teal);
+            using var img = SKImage.FromBitmap(bmp);
+            using var encoded = img.Encode(SKEncodedImageFormat.Png, 100);
+            File.WriteAllBytes(hugeTallPath, encoded.ToArray());
+        }
+
+        var loadedWide = ImageHelper.LoadBitmap(hugeWidePath, maxEdgePixels: 4096);
+        loadedWide.Should().NotBeNull();
+        loadedWide!.PixelWidth.Should().Be(4096);
+        loadedWide.PixelHeight.Should().Be(2048);
+        loadedWide.IsFrozen.Should().BeTrue();
+
+        var loadedTall = ImageHelper.LoadBitmap(hugeTallPath, maxEdgePixels: 4096);
+        loadedTall.Should().NotBeNull();
+        loadedTall!.PixelWidth.Should().Be(2048);
+        loadedTall.PixelHeight.Should().Be(4096);
+        loadedTall.IsFrozen.Should().BeTrue();
     }
 
     [Fact]

@@ -163,8 +163,14 @@ public sealed class PlaylistViewModel : ViewModelBase
     /// <summary>Underlying core playlist model.</summary>
     public PlaylistModel Model => _playlist;
 
+    private readonly global::Lumen2.App.Helpers.BulkObservableCollection<PlaylistItemViewModel> _items = [];
+    private readonly Dictionary<string, PlaylistItemViewModel> _rowsByPath = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, List<PlaylistItemViewModel>>? _duplicateRowsByPath;
+    private PlaylistItemViewModel? _playingRow;
+    private int _indexedMutationVersion = -1;
+
     /// <summary>Visible playlist rows (media items and optional folder headers).</summary>
-    public ObservableCollection<PlaylistItemViewModel> Items { get; } = [];
+    public ObservableCollection<PlaylistItemViewModel> Items => _items;
 
     /// <summary>Currently selected row in the playlist.</summary>
     public PlaylistItemViewModel? SelectedItem
@@ -554,12 +560,26 @@ public sealed class PlaylistViewModel : ViewModelBase
     /// <summary>Updates active playing row highlights across visible rows.</summary>
     public void SyncPlayingStates()
     {
+        EnsureRowIndexCurrent();
         var currentPath = _playlist.CurrentItem?.FilePath;
-        foreach (var row in Items)
+
+        if (_playingRow is not null &&
+            (string.IsNullOrWhiteSpace(currentPath) ||
+             !string.Equals(_playingRow.FilePath, currentPath, StringComparison.OrdinalIgnoreCase)))
         {
-            row.IsPlaying = !row.IsGroupHeader &&
-                            !string.IsNullOrWhiteSpace(currentPath) &&
-                            string.Equals(row.FilePath, currentPath, StringComparison.OrdinalIgnoreCase);
+            SetPlayingForPath(_playingRow.FilePath, false);
+            _playingRow = null;
+        }
+
+        if (string.IsNullOrWhiteSpace(currentPath))
+        {
+            return;
+        }
+
+        if (_rowsByPath.TryGetValue(currentPath, out var nextRow))
+        {
+            SetPlayingForPath(currentPath, true);
+            _playingRow = nextRow;
         }
     }
 
@@ -838,27 +858,52 @@ public sealed class PlaylistViewModel : ViewModelBase
     }
 
     /// <summary>Loads folder watch progress and cached media metadata ONLY for the active folder (zero full-library dump).</summary>
-    public async Task LoadFolderWatchProgressAsync(string folderPath, CancellationToken ct = default)
+    public Task LoadFolderWatchProgressAsync(string folderPath, CancellationToken ct = default) =>
+        string.IsNullOrWhiteSpace(folderPath)
+            ? Task.CompletedTask
+            : LoadFoldersWatchProgressAsync([folderPath], ct);
+
+    /// <summary>Loads cached media metadata and watch progress for a bounded set of folders.</summary>
+    public async Task LoadFoldersWatchProgressAsync(IReadOnlyList<string> folderPaths, CancellationToken ct = default)
     {
-        if (_libraryStore is null || string.IsNullOrWhiteSpace(folderPath))
+        if (_libraryStore is null || folderPaths.Count == 0)
         {
             return;
         }
 
         try
         {
-            var entries = await _libraryStore.GetByFolderAsync(folderPath, 5000, ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested || entries.Count == 0)
+            var entriesByPath = new Dictionary<string, MediaEntryRecord>(StringComparer.OrdinalIgnoreCase);
+            var seenFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var folder in folderPaths)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(folder) || !seenFolders.Add(folder))
+                {
+                    continue;
+                }
+
+                var entries = await _libraryStore.GetByFolderAsync(folder, 5000, ct).ConfigureAwait(false);
+                foreach (var entry in entries)
+                {
+                    entriesByPath[entry.FilePath] = entry;
+                }
+            }
+
+            if (ct.IsCancellationRequested || entriesByPath.Count == 0)
             {
                 return;
             }
 
             await UiDispatcher.InvokeAsync(_uiDispatch, () =>
             {
-                var entriesByPath = new Dictionary<string, MediaEntryRecord>(StringComparer.OrdinalIgnoreCase);
-                foreach (var entry in entries)
+                foreach (var entry in entriesByPath.Values)
                 {
-                    entriesByPath[entry.FilePath] = entry;
                     if (entry.Duration is > 0 && entry.LastPosition > 0)
                     {
                         _watchProgressByPath[entry.FilePath] = Math.Clamp(entry.LastPosition / entry.Duration.Value, 0d, 1d);
@@ -930,13 +975,17 @@ public sealed class PlaylistViewModel : ViewModelBase
 
         var progress = Math.Clamp(positionSeconds / durationSeconds, 0d, 1d);
         _watchProgressByPath[filePath] = progress;
-        foreach (var row in Items)
+        EnsureRowIndexCurrent();
+        if (_rowsByPath.TryGetValue(filePath, out var row))
         {
-            if (!row.IsGroupHeader &&
-                string.Equals(row.FilePath, filePath, StringComparison.OrdinalIgnoreCase))
+            row.WatchProgress = progress;
+            if (_duplicateRowsByPath is not null &&
+                _duplicateRowsByPath.TryGetValue(filePath, out var dupes))
             {
-                row.WatchProgress = progress;
-                break;
+                foreach (var dupe in dupes)
+                {
+                    dupe.WatchProgress = progress;
+                }
             }
         }
     }
@@ -944,12 +993,38 @@ public sealed class PlaylistViewModel : ViewModelBase
     /// <summary>Refreshes metadata text on rows whose item dimensions/duration changed after probing.</summary>
     public void RefreshRowMetadata(IEnumerable<string>? paths = null)
     {
-        HashSet<string>? filter = paths is null ? null : new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
-        foreach (var row in Items)
+        if (paths is null)
         {
-            if (!row.IsGroupHeader && (filter is null || filter.Contains(row.FilePath)))
+            foreach (var row in _items)
+            {
+                if (!row.IsGroupHeader)
+                {
+                    row.RefreshMetadata();
+                }
+            }
+
+            return;
+        }
+
+        EnsureRowIndexCurrent();
+        foreach (var path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                continue;
+            }
+
+            if (_rowsByPath.TryGetValue(path, out var row))
             {
                 row.RefreshMetadata();
+                if (_duplicateRowsByPath is not null &&
+                    _duplicateRowsByPath.TryGetValue(path, out var dupes))
+                {
+                    foreach (var dupe in dupes)
+                    {
+                        dupe.RefreshMetadata();
+                    }
+                }
             }
         }
     }
@@ -982,8 +1057,101 @@ public sealed class PlaylistViewModel : ViewModelBase
     /// <summary>Loads an M3U/M3U8 playlist file.</summary>
     public void LoadPlaylist(string m3uPath)
     {
-        var loadedPaths = _playlistIo.LoadM3u(m3uPath);
-        SetItems(loadedPaths.Select(DisplayFormatHelper.CreatePlaylistItem));
+        var loadedPaths = _playlistIo.LoadM3u(m3uPath, verifyExists: false);
+        var items = new List<PlaylistItem>(loadedPaths.Count);
+        foreach (var path in loadedPaths)
+        {
+            var fi = new FileInfo(path);
+            if (fi.Exists)
+            {
+                items.Add(new PlaylistItem(path, fi.Length));
+            }
+        }
+
+        SetItems(items);
+    }
+
+    /// <summary>
+    /// Asynchronously reads, stats, and pre-sorts an M3U/M3U8 playlist off the UI thread before committing rows.
+    /// </summary>
+    public async Task LoadPlaylistAsync(string m3uPath, CancellationToken ct = default)
+    {
+        var sortMode = _sortMode;
+        var groupSortMode = _groupSortMode;
+        var groupByFolder = _groupByFolder;
+        var groupByParentFolder = _groupByParentFolder;
+
+        var preSorted = await Task.Run(() =>
+        {
+            var loadedPaths = _playlistIo.LoadM3u(m3uPath, verifyExists: false);
+            ct.ThrowIfCancellationRequested();
+
+            int count = loadedPaths.Count;
+            if (count == 0)
+            {
+                return [];
+            }
+
+            var resolved = new PlaylistItem?[count];
+            var parallelOptions = new ParallelOptions
+            {
+                CancellationToken = ct,
+                MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8)
+            };
+
+            Parallel.ForEach(
+                System.Collections.Concurrent.Partitioner.Create(0, count),
+                parallelOptions,
+                range =>
+                {
+                    for (int i = range.Item1; i < range.Item2; i++)
+                    {
+                        if ((i & 255) == 0)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                        }
+
+                        var path = loadedPaths[i];
+                        var fi = new FileInfo(path);
+                        if (fi.Exists)
+                        {
+                            resolved[i] = new PlaylistItem(path, fi.Length);
+                        }
+                    }
+                });
+
+            var filtered = new List<PlaylistItem>(count);
+            for (int i = 0; i < count; i++)
+            {
+                if (resolved[i] is { } item)
+                {
+                    filtered.Add(item);
+                }
+            }
+
+            ct.ThrowIfCancellationRequested();
+
+            var sorterModel = new PlaylistModel
+            {
+                GroupByFolder = groupByFolder,
+                GroupByParentFolder = groupByParentFolder
+            };
+            sorterModel.SetGroupSortMode(groupSortMode);
+            sorterModel.SetSortMode(sortMode);
+            sorterModel.SetItems(filtered);
+            return sorterModel.Items.ToList();
+        }, ct).ConfigureAwait(false);
+
+        if (ct.IsCancellationRequested)
+        {
+            return;
+        }
+
+        await UiDispatcher.InvokeAsync(_uiDispatch, () => _playlist.ReplacePreSortedItems(preSorted)).ConfigureAwait(false);
+        if (!ct.IsCancellationRequested)
+        {
+            await RefreshPlaylistItemsAsync(ct).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Reads media file entries referenced by an M3U/M3U8 playlist without replacing the current playlist.</summary>
@@ -1158,15 +1326,19 @@ public sealed class PlaylistViewModel : ViewModelBase
 
     private void ApplyDescriptors(List<DisplayRowDescriptor> descriptors)
     {
-        Items.Clear();
         var currentPath = _playlist.CurrentItem?.FilePath;
+        var builtRows = new List<PlaylistItemViewModel>(descriptors.Count);
+
+        _rowsByPath.Clear();
+        _duplicateRowsByPath?.Clear();
+        _playingRow = null;
 
         foreach (var desc in descriptors)
         {
             if (desc.IsGroupHeader)
             {
                 var toggleKey = desc.CollapseKey ?? desc.GroupFolderPath;
-                Items.Add(new PlaylistItemViewModel(
+                builtRows.Add(new PlaylistItemViewModel(
                     desc.GroupFolderPath,
                     desc.GroupItemCount,
                     desc.IsExpanded,
@@ -1182,15 +1354,90 @@ public sealed class PlaylistViewModel : ViewModelBase
                 continue;
             }
 
+            bool isPlaying = !string.IsNullOrWhiteSpace(currentPath) &&
+                             string.Equals(desc.Item.FilePath, currentPath, StringComparison.OrdinalIgnoreCase);
             var vm = new PlaylistItemViewModel(desc.Item, desc.VisibleIndex, desc.WatchProgress, desc.GroupDepth)
             {
-                IsPlaying = !string.IsNullOrWhiteSpace(currentPath) &&
-                            string.Equals(desc.Item.FilePath, currentPath, StringComparison.OrdinalIgnoreCase)
+                IsPlaying = isPlaying
             };
-            Items.Add(vm);
+            builtRows.Add(vm);
+            IndexRow(vm);
+            if (isPlaying && _playingRow is null)
+            {
+                _playingRow = vm;
+            }
         }
 
+        _items.ReplaceAll(builtRows);
+        _indexedMutationVersion = _items.MutationVersion;
         OnPropertyChanged(nameof(ItemCountText));
+    }
+
+    private void IndexRow(PlaylistItemViewModel vm)
+    {
+        if (string.IsNullOrWhiteSpace(vm.FilePath))
+        {
+            return;
+        }
+
+        if (_rowsByPath.TryAdd(vm.FilePath, vm))
+        {
+            return;
+        }
+
+        _duplicateRowsByPath ??= new Dictionary<string, List<PlaylistItemViewModel>>(StringComparer.OrdinalIgnoreCase);
+        if (!_duplicateRowsByPath.TryGetValue(vm.FilePath, out var list))
+        {
+            list = [];
+            _duplicateRowsByPath[vm.FilePath] = list;
+        }
+
+        list.Add(vm);
+    }
+
+    private void EnsureRowIndexCurrent()
+    {
+        if (_indexedMutationVersion == _items.MutationVersion)
+        {
+            return;
+        }
+
+        _rowsByPath.Clear();
+        _duplicateRowsByPath?.Clear();
+        _playingRow = null;
+
+        foreach (var row in _items)
+        {
+            if (row.IsGroupHeader)
+            {
+                continue;
+            }
+
+            IndexRow(row);
+            if (row.IsPlaying && _playingRow is null)
+            {
+                _playingRow = row;
+            }
+        }
+
+        _indexedMutationVersion = _items.MutationVersion;
+    }
+
+    private void SetPlayingForPath(string filePath, bool isPlaying)
+    {
+        if (_rowsByPath.TryGetValue(filePath, out var row))
+        {
+            row.IsPlaying = isPlaying;
+        }
+
+        if (_duplicateRowsByPath is not null &&
+            _duplicateRowsByPath.TryGetValue(filePath, out var dupes))
+        {
+            foreach (var dupe in dupes)
+            {
+                dupe.IsPlaying = isPlaying;
+            }
+        }
     }
 
     private void ApplyWatchProgressToVisibleRows()

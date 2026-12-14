@@ -648,7 +648,21 @@ public sealed class MediaLibraryStore : IDisposable, IAsyncDisposable
         }
 
         _writesSincePruneCheck += newlyWrittenCount;
-        if (_knownRowCount + _writesSincePruneCheck <= MaxRows)
+
+        // Small caps (including unit tests) prune immediately at MaxRows. Larger production caps
+        // batch prune checks and reclaim headroom so crossing MaxRows never thrashes every write.
+        int headroom = MaxRows >= 500 ? Math.Min(2000, Math.Max(1, MaxRows / 20)) : 0;
+        int checkInterval = MaxRows >= 500 ? Math.Min(500, headroom) : 1;
+        int projectedCount = _knownRowCount + _writesSincePruneCheck;
+
+        if (projectedCount <= MaxRows)
+        {
+            return;
+        }
+
+        if (headroom > 0 &&
+            _writesSincePruneCheck < checkInterval &&
+            projectedCount <= MaxRows + headroom)
         {
             return;
         }
@@ -656,7 +670,8 @@ public sealed class MediaLibraryStore : IDisposable, IAsyncDisposable
         int currentCount = await QueryRowCountAsync(transaction, ct).ConfigureAwait(false);
         if (currentCount > MaxRows)
         {
-            int deleted = await ExecutePruneAsync(MaxRows, transaction, ct).ConfigureAwait(false);
+            int targetRows = Math.Max(1, MaxRows - headroom);
+            int deleted = await ExecutePruneAsync(targetRows, transaction, ct).ConfigureAwait(false);
             _knownRowCount = Math.Max(0, currentCount - deleted);
         }
         else

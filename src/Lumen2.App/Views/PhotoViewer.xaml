@@ -4,27 +4,36 @@
              Background="{StaticResource BgPrimaryBrush}"
              ClipToBounds="True">
 
-    <Grid x:Name="ViewerViewport"
-          Background="Transparent"
-          MouseWheel="ViewerViewport_MouseWheel"
-          MouseLeftButtonDown="ViewerViewport_MouseLeftButtonDown"
-          MouseLeftButtonUp="ViewerViewport_MouseLeftButtonUp"
-          MouseMove="ViewerViewport_MouseMove">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
 
-        <!-- Main Image Canvas -->
-        <Grid HorizontalAlignment="Center" VerticalAlignment="Center" RenderTransformOrigin="0.5,0.5">
-            <Image x:Name="MainImage"
-                   Stretch="None"
-                   RenderOptions.BitmapScalingMode="HighQuality">
-                <Image.RenderTransform>
-                    <TransformGroup>
-                        <ScaleTransform x:Name="ImageScaleTransform" ScaleX="1" ScaleY="1" />
-                        <RotateTransform x:Name="ImageRotateTransform" Angle="0" />
-                        <TranslateTransform x:Name="ImageTranslateTransform" X="0" Y="0" />
-                    </TransformGroup>
-                </Image.RenderTransform>
-            </Image>
-        </Grid>
+        <Grid x:Name="ViewerViewport"
+              Grid.Row="0"
+              Background="Transparent"
+              ClipToBounds="True"
+              MouseWheel="ViewerViewport_MouseWheel"
+              MouseLeftButtonDown="ViewerViewport_MouseLeftButtonDown"
+              MouseLeftButtonUp="ViewerViewport_MouseLeftButtonUp"
+              MouseMove="ViewerViewport_MouseMove">
+
+            <!-- Unconstrained Canvas avoids WPF Grid LayoutClip on oversized photos -->
+            <Canvas x:Name="ImageCanvas" IsHitTestVisible="False">
+                <Image x:Name="MainImage"
+                       Stretch="Fill"
+                       RenderTransformOrigin="0.5,0.5"
+                       RenderOptions.BitmapScalingMode="HighQuality">
+                    <Image.RenderTransform>
+                        <TransformGroup>
+                            <ScaleTransform x:Name="ImageScaleTransform" ScaleX="1" ScaleY="1" />
+                            <RotateTransform x:Name="ImageRotateTransform" Angle="0" />
+                            <TranslateTransform x:Name="ImageTranslateTransform" X="0" Y="0" />
+                        </TransformGroup>
+                    </Image.RenderTransform>
+                </Image>
+            </Canvas>
 
         <!-- Top Toolbar Overlay -->
         <Border VerticalAlignment="Top"
@@ -70,10 +79,13 @@
             </StackPanel>
         </Border>
 
+        </Grid>
+
         <!-- Bottom Filmstrip -->
         <Border x:Name="FilmstripBorder"
-                VerticalAlignment="Bottom"
+                Grid.Row="1"
                 Height="76"
+                Visibility="Collapsed"
                 Background="#D8141418"
                 BorderBrush="{StaticResource BorderSubtleBrush}"
                 BorderThickness="0,1,0,0"
