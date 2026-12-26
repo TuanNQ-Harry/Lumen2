@@ -862,7 +862,10 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
                     if (ocrResult.HitEndOfMedia)
                     {
-                        MarkUnknownDurationEof(chunkCts, sessionCt, chunkToken, generation, chunkStart);
+                        if (MarkUnknownDurationEof(chunkCts, sessionCt, chunkToken, generation, chunkStart))
+                        {
+                            await Task.Delay(250, sessionCt).ConfigureAwait(false);
+                        }
                         continue;
                     }
 
@@ -884,7 +887,10 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
                     if (pcm.Length == 0)
                     {
-                        MarkUnknownDurationEof(chunkCts, sessionCt, chunkToken, generation, chunkStart);
+                        if (MarkUnknownDurationEof(chunkCts, sessionCt, chunkToken, generation, chunkStart))
+                        {
+                            await Task.Delay(250, sessionCt).ConfigureAwait(false);
+                        }
                         continue;
                     }
 
@@ -994,7 +1000,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                     CuesUpdated?.Invoke(finalCuesSnapshot);
                 }
             }
-            catch (OperationCanceledException) when (!sessionCt.IsCancellationRequested)
+            catch (OperationCanceledException) when (!sessionCt.IsCancellationRequested && chunkCts?.IsCancellationRequested == true)
             {
                 // Active chunk cancelled by a seek; loop immediately picks up new seek cursor.
             }
@@ -1046,13 +1052,14 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         }
     }
 
-    private void MarkUnknownDurationEof(
+    private bool MarkUnknownDurationEof(
         CancellationTokenSource? chunkCts,
         CancellationToken sessionCt,
         CancellationToken chunkToken,
         long generation,
         TimeSpan chunkStart)
     {
+        bool needsBackoff = false;
         lock (_stateLock)
         {
             if (ReferenceEquals(_activeChunkCts, chunkCts))
@@ -1063,18 +1070,34 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             if (!sessionCt.IsCancellationRequested &&
                 !chunkToken.IsCancellationRequested &&
                 generation == _generation &&
-                _mediaDuration is null &&
-                chunkStart > TimeSpan.Zero)
+                chunkStart == TimeSpan.Zero)
             {
-                _mediaDuration = chunkStart;
-                _nextChunkStart = chunkStart;
-                _bufferedEnd = chunkStart > _bufferedEnd ? chunkStart : _bufferedEnd;
+                _consecutiveChunkErrors++;
+                _pausedOnError = _consecutiveChunkErrors >= MaxConsecutiveChunkErrors;
+                needsBackoff = true;
+            }
+            else if (!sessionCt.IsCancellationRequested &&
+                     !chunkToken.IsCancellationRequested &&
+                     generation == _generation &&
+                     chunkStart > TimeSpan.Zero)
+            {
+                TimeSpan eof = _mediaDuration ?? chunkStart;
+                _mediaDuration ??= chunkStart;
+                _nextChunkStart = eof;
+                _bufferedEnd = eof > _bufferedEnd ? eof : _bufferedEnd;
                 if (_activeSegment is not null && chunkStart > _activeSegment.End)
                 {
                     _activeSegment.End = chunkStart;
                 }
             }
         }
+
+        if (needsBackoff)
+        {
+            TranslationError?.Invoke(new InvalidOperationException("Audio extraction reached EOF before producing audio."));
+        }
+
+        return needsBackoff;
     }
 
     private TimeSpan ComputeEffectiveLookaheadLocked()
@@ -1540,7 +1563,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             UpdateSecondaryWarning(null);
             return (normalized, false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }

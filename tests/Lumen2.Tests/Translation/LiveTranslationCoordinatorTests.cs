@@ -474,6 +474,43 @@ public sealed class LiveTranslationCoordinatorTests
     }
 
     [Fact]
+    public async Task EmptyPcm_AtStartBacksOff_AndAtKnownDurationEofSettles()
+    {
+        var emptyAtStart = new FakeAudioExtractor((_, _, _) => Task.FromResult(Array.Empty<float>()));
+        var startErrors = new List<Exception>();
+        await using (var startCoordinator = new LiveTranslationCoordinator(
+                         emptyAtStart,
+                         new FakeChineseTranslator((_, _) => []),
+                         new RecordingOverlayTarget()))
+        {
+            startCoordinator.TranslationError += startErrors.Add;
+            await startCoordinator.StartAsync("empty.mp4", TimeSpan.Zero, TimeSpan.FromSeconds(30));
+            await WaitUntilAsync(() => startErrors.Count >= 3, TimeSpan.FromSeconds(3));
+            await Task.Delay(100);
+            emptyAtStart.RecordedCalls.Count.Should().Be(3);
+        }
+
+        var knownDuration = new FakeAudioExtractor((start, _, _) =>
+            Task.FromResult(start == TimeSpan.Zero ? new float[1600] : Array.Empty<float>()));
+        await using var knownCoordinator = new LiveTranslationCoordinator(
+            knownDuration,
+            new FakeChineseTranslator((_, _) => []),
+            new RecordingOverlayTarget(),
+            new LiveTranslationOptions
+            {
+                InitialChunkDuration = TimeSpan.FromSeconds(8),
+                ChunkDuration = TimeSpan.FromSeconds(8),
+                ChunkOverlap = TimeSpan.FromSeconds(2),
+                LookaheadBuffer = TimeSpan.FromSeconds(60)
+            });
+        await knownCoordinator.StartAsync("known.mp4", TimeSpan.Zero, TimeSpan.FromSeconds(20));
+        await WaitUntilAsync(() => knownDuration.RecordedCalls.Count >= 2, TimeSpan.FromSeconds(3));
+        await Task.Delay(100);
+        knownDuration.RecordedCalls.Count.Should().Be(2);
+        knownDuration.RecordedCalls[1].Start.Should().BeGreaterThan(TimeSpan.Zero);
+    }
+
+    [Fact]
     public async Task SeekBackToAlreadyTranslatedRange_ServesCachedCuesImmediatelyWithoutReExtracting()
     {
         var extractor = new FakeAudioExtractor();

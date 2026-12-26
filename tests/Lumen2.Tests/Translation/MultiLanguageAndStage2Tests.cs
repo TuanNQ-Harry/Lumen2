@@ -460,6 +460,30 @@ public sealed class MultiLanguageAndStage2Tests
     }
 
     [Fact]
+    public async Task WebNeuralTextTranslator_TreatsHttpTimeoutAsTransportFailureAndFallsBack()
+    {
+        var handler = new StubHttpHandler(req =>
+        {
+            if (req.RequestUri!.Host.Equals("translate.googleapis.com", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new TaskCanceledException("simulated HttpClient timeout");
+            }
+
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("[\"Recovered translation\"]", System.Text.Encoding.UTF8, "application/json")
+            });
+        });
+
+        using var httpClient = new HttpClient(handler);
+        await using var translator = new WebNeuralTextTranslator(httpClient);
+
+        var result = await translator.TranslateBatchAsync(["hello"], "en", "vi");
+
+        result.Should().Equal("Recovered translation");
+    }
+
+    [Fact]
     public async Task LlmDialogueTextTranslator_RoutesVertexExpressKeyAndExtractsNonThoughtPartsAndDetailedErrors()
     {
         Uri? observedUri = null;

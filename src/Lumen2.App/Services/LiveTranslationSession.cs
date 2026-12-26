@@ -79,11 +79,11 @@ public interface ILiveTranslationSessionFactory
 public sealed class CoordinatorLiveTranslationSession : ILiveTranslationSession
 {
     private readonly LiveTranslationCoordinator _coordinator;
-    private readonly Action? _onDisposed;
+    private readonly Func<ValueTask>? _onDisposed;
     private int _disposed;
 
     /// <summary>Wraps a <see cref="LiveTranslationCoordinator"/> instance.</summary>
-    public CoordinatorLiveTranslationSession(LiveTranslationCoordinator coordinator, Action? onDisposed = null)
+    public CoordinatorLiveTranslationSession(LiveTranslationCoordinator coordinator, Func<ValueTask>? onDisposed = null)
     {
         ArgumentNullException.ThrowIfNull(coordinator);
         _coordinator = coordinator;
@@ -138,7 +138,10 @@ public sealed class CoordinatorLiveTranslationSession : ILiveTranslationSession
         await _coordinator.DisposeAsync().ConfigureAwait(false);
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            _onDisposed?.Invoke();
+            if (_onDisposed is not null)
+            {
+                await _onDisposed().ConfigureAwait(false);
+            }
         }
     }
 }
@@ -336,32 +339,36 @@ public sealed class WhisperLiveTranslationSessionFactory : ILiveTranslationSessi
 
             var previousLease = _cachedLease;
             _cachedLease = null;
-
-            var newTranslator = await Task.Run(
-                () => new WhisperChineseTranslator(
-                    resolved.ModelPath!,
-                    resolved.VadPath,
-                    useVulkan: config.TranslationUseVulkan,
-                    glossaryPrompt: config.TranslationGlossaryPrompt,
-                    sourceLanguage: resolved.SourceLanguage,
-                    translateToEnglish: resolved.TranslateToEnglish,
-                    normalizeQuietSpeech: config.TranslationEnhancedAudio),
-                ct).ConfigureAwait(false);
-
-            var freshLease = new CachedTranslatorLease(resolved.CacheKey, newTranslator);
-            _cachedLease = freshLease;
-            if (!freshLease.TryAcquire())
+            try
             {
-                await freshLease.ReleaseAsync().ConfigureAwait(false);
-                return (null, "Translation model initialization was cancelled.");
-            }
+                var newTranslator = await Task.Run(
+                    () => new WhisperChineseTranslator(
+                        resolved.ModelPath!,
+                        resolved.VadPath,
+                        useVulkan: config.TranslationUseVulkan,
+                        glossaryPrompt: config.TranslationGlossaryPrompt,
+                        sourceLanguage: resolved.SourceLanguage,
+                        translateToEnglish: resolved.TranslateToEnglish,
+                        normalizeQuietSpeech: config.TranslationEnhancedAudio),
+                    ct).ConfigureAwait(false);
 
-            if (previousLease is not null)
+                var freshLease = new CachedTranslatorLease(resolved.CacheKey, newTranslator);
+                _cachedLease = freshLease;
+                if (!freshLease.TryAcquire())
+                {
+                    await freshLease.ReleaseAsync().ConfigureAwait(false);
+                    return (null, "Translation model initialization was cancelled.");
+                }
+
+                return (BuildSession(config, overlayTarget, freshLease, audioStreamIndex, playbackSpeed), null);
+            }
+            finally
             {
-                await previousLease.ReleaseAsync().ConfigureAwait(false);
+                if (previousLease is not null)
+                {
+                    await previousLease.ReleaseAsync().ConfigureAwait(false);
+                }
             }
-
-            return (BuildSession(config, overlayTarget, freshLease, audioStreamIndex, playbackSpeed), null);
         }
         finally
         {
@@ -391,21 +398,25 @@ public sealed class WhisperLiveTranslationSessionFactory : ILiveTranslationSessi
 
             var previousLease = _cachedLease;
             _cachedLease = null;
-
-            var translator = new WhisperChineseTranslator(
-                resolved.ModelPath!,
-                resolved.VadPath,
-                useVulkan: config.TranslationUseVulkan,
-                glossaryPrompt: config.TranslationGlossaryPrompt,
-                sourceLanguage: resolved.SourceLanguage,
-                translateToEnglish: resolved.TranslateToEnglish,
-                normalizeQuietSpeech: config.TranslationEnhancedAudio);
-            var freshLease = new CachedTranslatorLease(resolved.CacheKey, translator);
-            _cachedLease = freshLease;
-            _ = freshLease.TryAcquire();
-
-            previousLease?.ReleaseSync();
-            return (freshLease, null);
+            try
+            {
+                var translator = new WhisperChineseTranslator(
+                    resolved.ModelPath!,
+                    resolved.VadPath,
+                    useVulkan: config.TranslationUseVulkan,
+                    glossaryPrompt: config.TranslationGlossaryPrompt,
+                    sourceLanguage: resolved.SourceLanguage,
+                    translateToEnglish: resolved.TranslateToEnglish,
+                    normalizeQuietSpeech: config.TranslationEnhancedAudio);
+                var freshLease = new CachedTranslatorLease(resolved.CacheKey, translator);
+                _cachedLease = freshLease;
+                _ = freshLease.TryAcquire();
+                return (freshLease, null);
+            }
+            finally
+            {
+                previousLease?.ReleaseSync();
+            }
         }
         finally
         {
@@ -474,25 +485,29 @@ public sealed class WhisperLiveTranslationSessionFactory : ILiveTranslationSessi
 
             var previousOcrLease = _cachedOcrLease;
             _cachedOcrLease = null;
-
-            var translator = await Task.Run(
-                () => new HardsubOcrTranslator(new OcrModelSetDescriptor(modelSet, usesV6), _frameExtractor),
-                ct).ConfigureAwait(false);
-
-            var freshLease = new CachedOcrLease(cacheKey, translator);
-            _cachedOcrLease = freshLease;
-            if (!freshLease.TryAcquire())
+            try
             {
-                await freshLease.ReleaseAsync().ConfigureAwait(false);
-                return (null, "OCR initialization was cancelled.");
-            }
+                var translator = await Task.Run(
+                    () => new HardsubOcrTranslator(new OcrModelSetDescriptor(modelSet, usesV6), _frameExtractor),
+                    ct).ConfigureAwait(false);
 
-            if (previousOcrLease is not null)
+                var freshLease = new CachedOcrLease(cacheKey, translator);
+                _cachedOcrLease = freshLease;
+                if (!freshLease.TryAcquire())
+                {
+                    await freshLease.ReleaseAsync().ConfigureAwait(false);
+                    return (null, "OCR initialization was cancelled.");
+                }
+
+                return (BuildOcrSession(config, overlayTarget, freshLease, playbackSpeed), null);
+            }
+            finally
             {
-                await previousOcrLease.ReleaseAsync().ConfigureAwait(false);
+                if (previousOcrLease is not null)
+                {
+                    await previousOcrLease.ReleaseAsync().ConfigureAwait(false);
+                }
             }
-
-            return (BuildOcrSession(config, overlayTarget, freshLease, playbackSpeed), null);
         }
         finally
         {
@@ -524,14 +539,18 @@ public sealed class WhisperLiveTranslationSessionFactory : ILiveTranslationSessi
 
             var previousOcrLease = _cachedOcrLease;
             _cachedOcrLease = null;
-
-            var translator = new HardsubOcrTranslator(new OcrModelSetDescriptor(modelSet, usesV6), _frameExtractor);
-            var freshLease = new CachedOcrLease(cacheKey, translator);
-            _cachedOcrLease = freshLease;
-            _ = freshLease.TryAcquire();
-
-            previousOcrLease?.ReleaseSync();
-            return (freshLease, null);
+            try
+            {
+                var translator = new HardsubOcrTranslator(new OcrModelSetDescriptor(modelSet, usesV6), _frameExtractor);
+                var freshLease = new CachedOcrLease(cacheKey, translator);
+                _cachedOcrLease = freshLease;
+                _ = freshLease.TryAcquire();
+                return (freshLease, null);
+            }
+            finally
+            {
+                previousOcrLease?.ReleaseSync();
+            }
         }
         finally
         {
@@ -579,7 +598,7 @@ public sealed class WhisperLiveTranslationSessionFactory : ILiveTranslationSessi
             textTranslator: textTranslator,
             ownsTextTranslator: textTranslator is not null);
 
-        return new CoordinatorLiveTranslationSession(coordinator, () => _ = lease.ReleaseAsync());
+        return new CoordinatorLiveTranslationSession(coordinator, () => lease.ReleaseAsync());
     }
 
     private CoordinatorLiveTranslationSession BuildOcrSession(
@@ -600,7 +619,7 @@ public sealed class WhisperLiveTranslationSessionFactory : ILiveTranslationSessi
             textTranslator: textTranslator,
             ownsTextTranslator: textTranslator is not null);
 
-        return new CoordinatorLiveTranslationSession(coordinator, () => _ = lease.ReleaseAsync());
+        return new CoordinatorLiveTranslationSession(coordinator, () => lease.ReleaseAsync());
     }
 
     private static LiveTranslationOptions BuildCoordinatorOptions(

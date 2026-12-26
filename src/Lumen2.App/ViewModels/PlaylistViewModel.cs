@@ -148,6 +148,9 @@ public sealed class PlaylistViewModel : ViewModelBase
     /// <summary>Raised when an item should begin playback.</summary>
     public event Action<PlaylistItem>? PlayRequested;
 
+    /// <summary>Raised when Repeat-One should seek the current media instead of reloading it.</summary>
+    public event Action<PlaylistItem>? RepeatCurrentRequested;
+
     /// <summary>Awaited before modifying or deleting the active playing file on disk.</summary>
     public event Func<Task>? StopPlaybackBeforeFileActionAsync;
 
@@ -492,7 +495,7 @@ public sealed class PlaylistViewModel : ViewModelBase
 
         if (fromEndOfFile && RepeatMode == RepeatMode.One && _playlist.CurrentItem is { } current)
         {
-            PlayRequested?.Invoke(current);
+            RepeatCurrentRequested?.Invoke(current);
             return current;
         }
 

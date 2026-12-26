@@ -33,7 +33,7 @@ public sealed class AppConfigTests
         config.TranslationModel.Should().Be("ggml-medium-q5_0.bin");
         config.TranslationUseVulkan.Should().BeTrue();
         config.TranslationLookaheadSeconds.Should().Be(20);
-        config.TranslationKeepEnabledAcrossVideos.Should().BeFalse();
+        config.TranslationKeepEnabledAcrossVideos.Should().BeTrue();
         config.TranslationSpeechFilter.Should().BeTrue();
         config.SubMarginVertical.Should().Be(0);
         config.PlaylistShuffle.Should().BeFalse();

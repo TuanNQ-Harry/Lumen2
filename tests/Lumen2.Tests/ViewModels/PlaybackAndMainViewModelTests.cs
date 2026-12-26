@@ -60,7 +60,7 @@ public sealed class PlaybackAndMainViewModelTests
     public async Task ToggleLiveTranslation_StartsCoordinator_ForwardsPositionsAndSeeks_AndTogglesOff()
     {
         using var scope = new TempTestScope();
-        var (mainVm, engine, factory, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        var (mainVm, engine, factory, config, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
         await using (mainVm)
         await using (store)
         {
@@ -98,11 +98,12 @@ public sealed class PlaybackAndMainViewModelTests
     public async Task PlayItemSwitch_PhotoSwitch_AndStopPlayback_AllStopActiveTranslationAndClearOverlay()
     {
         using var scope = new TempTestScope();
-        var (mainVm, engine, factory, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        var (mainVm, engine, factory, config, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
         await using (mainVm)
         await using (store)
         {
             factory.RuntimeToReport = WhisperActiveRuntime.Cpu;
+            config.Update(cfg => cfg.TranslationKeepEnabledAcrossVideos = false);
 
             var videoA = new PlaylistItem(scope.CreateDummyFile("videoA.mp4", 128), 128, duration: 90);
             var videoB = new PlaylistItem(scope.CreateDummyFile("videoB.mp4", 128), 128, duration: 90);
@@ -394,7 +395,10 @@ public sealed class PlaybackAndMainViewModelTests
             await mainVm.ToggleLiveTranslationAsync();
 
             var session = factory.CreatedSessions[0];
-            session.RaiseError(new InvalidOperationException("ffmpeg.exe not found"));
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                session.RaiseError(new InvalidOperationException("ffmpeg.exe not found"));
+            }
 
             await Task.Delay(50);
 
@@ -404,6 +408,65 @@ public sealed class PlaybackAndMainViewModelTests
             session.StopCalls.Should().Be(1);
             session.DisposeCalls.Should().Be(1);
             engine.ClearedOverlayIds.Should().Contain(1);
+        }
+    }
+
+    [Fact]
+    public async Task TranslationErrors_RetainSessionForTwoRetries_AndStopOnThird()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, _, factory, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            var item = new PlaylistItem(scope.CreateDummyFile("retry_video.mp4", 64), 64, duration: 30);
+            mainVm.Playlist.SetItems([item]);
+            await mainVm.PlayItemAsync(item);
+            await mainVm.ToggleLiveTranslationAsync();
+
+            var session = factory.CreatedSessions[0];
+            session.RaiseError(new InvalidOperationException("temporary 1"));
+            await Task.Delay(20);
+            mainVm.IsLiveTranslationEnabled.Should().BeTrue();
+            session.RaiseError(new InvalidOperationException("temporary 2"));
+            await Task.Delay(20);
+            mainVm.IsLiveTranslationEnabled.Should().BeTrue();
+            session.RaiseError(new InvalidOperationException("fatal 3"));
+            await Task.Delay(50);
+
+            mainVm.IsLiveTranslationEnabled.Should().BeFalse();
+            session.StopCalls.Should().Be(1);
+            session.DisposeCalls.Should().Be(1);
+        }
+    }
+
+    [Fact]
+    public async Task StickyTranslation_PersistsAcrossVideoImageVideo()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, _, factory, config, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            config.Update(cfg => cfg.TranslationKeepEnabledAcrossVideos = true);
+            var video1 = new PlaylistItem(scope.CreateDummyFile("sticky1.mp4", 64), 64, duration: 30);
+            var image = new PlaylistItem(scope.CreateDummyFile("sticky.jpg", 64), 64);
+            var video2 = new PlaylistItem(scope.CreateDummyFile("sticky2.mp4", 64), 64, duration: 30);
+            mainVm.Playlist.SetItems([video1, image, video2]);
+
+            await mainVm.PlayItemAsync(video1);
+            await mainVm.ToggleLiveTranslationAsync();
+            var firstSession = factory.CreatedSessions[0];
+
+            await mainVm.PlayItemAsync(image);
+            mainVm.IsLiveTranslationEnabled.Should().BeFalse();
+            firstSession.StopCalls.Should().Be(1);
+            firstSession.DisposeCalls.Should().Be(1);
+
+            await mainVm.PlayItemAsync(video2);
+            mainVm.IsLiveTranslationEnabled.Should().BeTrue();
+            factory.CreatedSessions.Should().HaveCount(2);
+            factory.CreatedSessions[1].StartedMediaPath.Should().Be(video2.FilePath);
         }
     }
 

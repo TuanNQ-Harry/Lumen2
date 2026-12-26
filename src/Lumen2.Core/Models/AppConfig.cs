@@ -69,7 +69,7 @@ public sealed class AppConfig
     public string TranslationModel { get; set; } = TranslationModelOption.DefaultModelFileName;
     public bool TranslationUseVulkan { get; set; } = true;
     public int TranslationLookaheadSeconds { get; set; } = 20;
-    public bool TranslationKeepEnabledAcrossVideos { get; set; } = false;
+    public bool TranslationKeepEnabledAcrossVideos { get; set; } = true;
     public bool TranslationSpeechFilter { get; set; } = true;
     public bool TranslationEnhancedAudio { get; set; } = false;
     public int TranslationTimingOffsetMs { get; set; } = 0;

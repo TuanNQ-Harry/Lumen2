@@ -49,9 +49,13 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private CancellationTokenSource? _previewCts;
     private CancellationTokenSource? _playItemCts;
     private CancellationTokenSource? _translationStartCts;
+    private readonly SemaphoreSlim _translationLifecycleGate = new(1, 1);
     private ILiveTranslationSession? _translationSession;
     private Task? _activePlayTask;
     private long _playRequestGeneration;
+    private long _translationGeneration;
+    private bool _stickyTranslationIntent;
+    private int _consecutiveTranslationErrors;
 
     private PlaylistItem? _currentMediaItem;
     private string _currentFolderPath = string.Empty;
@@ -862,8 +866,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _playItemCts = itemCts;
         var itemCt = itemCts.Token;
         var requestGeneration = Interlocked.Increment(ref _playRequestGeneration);
-        var wasTranslationActive = IsLiveTranslationEnabled || _translationSession is not null;
+        var wasTranslationActive = _stickyTranslationIntent || IsLiveTranslationEnabled || _translationSession is not null;
         var keepTranslationAcrossVideos = wasTranslationActive && _configService.GetSnapshot().TranslationKeepEnabledAcrossVideos;
+        if (keepTranslationAcrossVideos)
+        {
+            _stickyTranslationIntent = true;
+        }
 
         await SaveActivePlaybackPositionAsync().ConfigureAwait(true);
         await StopTranslationSessionAsync().ConfigureAwait(true);
@@ -1016,13 +1024,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         Playback.LoadMedia(playableTarget, forceLoop: shouldLoop);
         StatusText = item.FileName;
 
-        if (keepTranslationAcrossVideos && ReferenceEquals(CurrentMediaItem, item))
-        {
-            var initialPos = _pendingResumePositionSeconds is > 3.0
-                ? TimeSpan.FromSeconds(_pendingResumePositionSeconds.Value)
-                : TimeSpan.Zero;
-            await StartLiveTranslationForCurrentMediaAsync(initialPos).ConfigureAwait(true);
-        }
+        // Auto-start is deferred until MediaLoaded, after the resume seek and audio stream discovery.
     }
 
     private static Task<string> ResolveGifvPlayableTargetAsync(string filePathOrUrl, CancellationToken ct)
@@ -1079,13 +1081,20 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Toggles offline live ZH-to-EN subtitle translation for the active media item.</summary>
     public async Task ToggleLiveTranslationAsync()
     {
-        if (IsLiveTranslationEnabled)
+        if (IsLiveTranslationEnabled ||
+            (_stickyTranslationIntent &&
+             (CurrentMediaItem is { IsImage: true } or { IsDocument: true })))
         {
-            await StopTranslationSessionAsync().ConfigureAwait(true);
+            _stickyTranslationIntent = false;
+            if (IsLiveTranslationEnabled)
+            {
+                await StopTranslationSessionAsync().ConfigureAwait(true);
+            }
             ShowOsd("Live Translation: Off");
             return;
         }
 
+        _stickyTranslationIntent = true;
         var initialPos = TimeSpan.FromSeconds(Math.Max(0, Playback.Position));
         await StartLiveTranslationForCurrentMediaAsync(initialPos).ConfigureAwait(true);
     }
@@ -1099,10 +1108,19 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return;
         }
 
-        _translationStartCts?.Cancel();
-        _translationStartCts?.Dispose();
-        _translationStartCts = new CancellationTokenSource();
-        var startCt = _translationStartCts.Token;
+        var generation = Interlocked.Increment(ref _translationGeneration);
+        await _translationLifecycleGate.WaitAsync().ConfigureAwait(true);
+        try
+        {
+            if (generation != Volatile.Read(ref _translationGeneration) || _disposed != 0)
+            {
+                return;
+            }
+
+            _translationStartCts?.Cancel();
+            _translationStartCts?.Dispose();
+            _translationStartCts = new CancellationTokenSource();
+            var startCt = _translationStartCts.Token;
 
         var cfg = _configService.GetSnapshot();
         var targetItem = CurrentMediaItem;
@@ -1114,15 +1132,16 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         SetLiveTranslationStatsTooltip(null);
         LiveTranslationStatusText = "Loading model...";
 
-        ILiveTranslationSession? session = null;
-        try
-        {
+            ILiveTranslationSession? session = null;
+            try
+            {
             var (createdSession, unavailableReason) = await _translationFactory
                 .CreateAsync(cfg, _overlayTarget, audioStreamIndex, playbackSpeed, startCt)
                 .ConfigureAwait(true);
             session = createdSession;
 
             if (startCt.IsCancellationRequested ||
+                generation != Volatile.Read(ref _translationGeneration) ||
                 !IsLiveTranslationEnabled ||
                 !ReferenceEquals(CurrentMediaItem, targetItem) ||
                 _disposed != 0)
@@ -1132,7 +1151,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                     await CleanupSessionAsync(session).ConfigureAwait(true);
                 }
 
-                if (ReferenceEquals(_translationSession, null) && !startCt.IsCancellationRequested)
+                if (ReferenceEquals(_translationSession, null) &&
+                    !startCt.IsCancellationRequested &&
+                    generation == Volatile.Read(ref _translationGeneration))
                 {
                     IsLiveTranslationEnabled = false;
                     LiveTranslationStatusText = "Off";
@@ -1185,13 +1206,18 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
             await session.StartAsync(targetItem.FilePath, initialPosition, mediaDuration, startCt).ConfigureAwait(true);
 
-            if (startCt.IsCancellationRequested || !ReferenceEquals(_translationSession, session))
+            if (startCt.IsCancellationRequested ||
+                generation != Volatile.Read(ref _translationGeneration) ||
+                !ReferenceEquals(_translationSession, session))
             {
                 if (ReferenceEquals(_translationSession, session))
                 {
                     _translationSession = null;
-                    IsLiveTranslationEnabled = false;
-                    LiveTranslationStatusText = "Off";
+                    if (generation == Volatile.Read(ref _translationGeneration))
+                    {
+                        IsLiveTranslationEnabled = false;
+                        LiveTranslationStatusText = "Off";
+                    }
                     LiveTranslationErrorTooltip = null;
                     SetLiveTranslationStatsTooltip(null);
                     UiDispatcher.Post(_uiDispatch, () => LiveTranscriptCues.Clear());
@@ -1212,9 +1238,10 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             UpdateLiveTranscript(session.GetBufferedCuesSnapshot());
             ShowOsd($"Live Translation: {LiveTranslationStatusText}");
         }
-        catch (OperationCanceledException)
-        {
-            if (ReferenceEquals(_translationSession, session) || session is null)
+            catch (OperationCanceledException)
+            {
+                if (generation == Volatile.Read(ref _translationGeneration) &&
+                    (ReferenceEquals(_translationSession, session) || session is null))
             {
                 _translationSession = null;
                 IsLiveTranslationEnabled = false;
@@ -1230,8 +1257,17 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
             ClearOverlaySafely();
         }
-        catch (Exception ex)
-        {
+            catch (Exception ex)
+            {
+                if (generation != Volatile.Read(ref _translationGeneration))
+                {
+                    if (session is not null)
+                    {
+                        await CleanupSessionAsync(session).ConfigureAwait(true);
+                    }
+
+                    return;
+                }
             if (ReferenceEquals(_translationSession, session))
             {
                 _translationSession = null;
@@ -1249,19 +1285,47 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             }
 
             ClearOverlaySafely();
+            }
+        }
+        finally
+        {
+            _translationLifecycleGate.Release();
         }
     }
 
     /// <summary>Stops and disposes the active live translation session and clears overlay cues immediately.</summary>
     public async Task StopTranslationSessionAsync(bool preserveErrorState = false)
     {
-        var session = DetachTranslationSessionState(preserveErrorState);
-        if (session is not null)
+        Interlocked.Increment(ref _translationGeneration);
+        _translationStartCts?.Cancel();
+        if (!_translationLifecycleGate.Wait(0))
         {
-            await CleanupSessionAsync(session).ConfigureAwait(true);
+            if (!preserveErrorState)
+            {
+                IsLiveTranslationEnabled = false;
+                LiveTranslationStatusText = "Off";
+                LiveTranslationErrorTooltip = null;
+                SetLiveTranslationStatsTooltip(null);
+            }
+
+            ClearOverlaySafely();
+            return;
         }
 
-        ClearOverlaySafely();
+        try
+        {
+            var session = DetachTranslationSessionState(preserveErrorState);
+            if (session is not null)
+            {
+                await CleanupSessionAsync(session).ConfigureAwait(true);
+            }
+
+            ClearOverlaySafely();
+        }
+        finally
+        {
+            _translationLifecycleGate.Release();
+        }
     }
 
     private ILiveTranslationSession? DetachTranslationSessionState(bool preserveErrorState = false)
@@ -1388,6 +1452,14 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         FolderTree.FolderSelected += folderPath => _ = OpenFolderAsync(folderPath);
 
         Playlist.PlayRequested += item => _activePlayTask = PlayItemAsync(item);
+        Playlist.RepeatCurrentRequested += item =>
+        {
+            if (ReferenceEquals(CurrentMediaItem, item) && Playback.HasActiveMedia)
+            {
+                Playback.SeekTo(0);
+                _translationSession?.OnSeeked(TimeSpan.Zero);
+            }
+        };
         Playlist.StopPlaybackBeforeFileActionAsync += StopPlaybackAsync;
         Playlist.PlaylistEmptied += () => _ = StopPlaybackAsync();
         Playlist.StatusMessage += msg =>
@@ -1426,7 +1498,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             _ = aid;
             if (IsLiveTranslationEnabled &&
                 CurrentMediaItem is { IsImage: false, IsDocument: false } &&
-                _translationSession is not null)
+                _translationSession is not null &&
+                _activeTranslationInputMode != TranslationInputMode.BurnedSubtitleOcr)
             {
                 var nextStream = Playback.GetActiveAudioStreamIndex();
                 if (nextStream != _activeTranslationAudioStreamIndex)
@@ -1463,11 +1536,13 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         Playback.MediaLoaded += () =>
         {
+            TimeSpan? resumedPosition = null;
             if (_pendingResumePositionSeconds is { } resumePos && resumePos > 3.0)
             {
                 _pendingResumePositionSeconds = null;
                 if (Playback.Duration <= 0 || resumePos < Playback.Duration - 5.0)
                 {
+                    resumedPosition = TimeSpan.FromSeconds(resumePos);
                     Playback.SeekTo(resumePos);
                     ShowOsd($"Resumed at {DisplayFormatHelper.FormatDuration(resumePos)}");
                 }
@@ -1475,13 +1550,21 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
             if (IsLiveTranslationEnabled &&
                 CurrentMediaItem is { IsImage: false, IsDocument: false } &&
-                _translationSession is not null)
+                _translationSession is not null &&
+                _activeTranslationInputMode != TranslationInputMode.BurnedSubtitleOcr)
             {
                 var loadedStream = Playback.GetActiveAudioStreamIndex();
                 if (loadedStream != _activeTranslationAudioStreamIndex)
                 {
                     _ = RestartLiveTranslationAsync();
                 }
+            }
+            else if (_stickyTranslationIntent &&
+                     _configService.GetSnapshot().TranslationKeepEnabledAcrossVideos &&
+                     CurrentMediaItem is { IsImage: false, IsDocument: false })
+            {
+                var startPosition = resumedPosition ?? TimeSpan.FromSeconds(Math.Max(0, Playback.Position));
+                _ = StartLiveTranslationForCurrentMediaAsync(startPosition);
             }
         };
 
@@ -1901,11 +1984,19 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         void ApplyError()
         {
             LiveTranslationErrorTooltip = ex.Message;
-            LiveTranslationStatusText = "Translation Error";
-            IsLiveTranslationEnabled = false;
-            StatusText = $"Live translation error: {ex.Message}";
-            ShowOsd("Live Translation error (see badge tooltip)");
-            _ = StopTranslationSessionAsync(preserveErrorState: true);
+            int errorCount = Interlocked.Increment(ref _consecutiveTranslationErrors);
+            if (errorCount >= 3)
+            {
+                LiveTranslationStatusText = "Translation Error";
+                IsLiveTranslationEnabled = false;
+                StatusText = $"Live translation error: {ex.Message}";
+                ShowOsd("Live Translation error (see badge tooltip)");
+                _ = StopTranslationSessionAsync(preserveErrorState: true);
+            }
+            else
+            {
+                LiveTranslationStatusText = $"Translation retry {errorCount}/3";
+            }
         }
 
         UiDispatcher.Post(_uiDispatch, ApplyError);
@@ -1922,6 +2013,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         OnPropertyChanged(nameof(LiveTranslationButtonLabel));
         if (_translationSession is null)
         {
+            if ((IsLiveTranslationEnabled || _stickyTranslationIntent) &&
+                CurrentMediaItem is { IsImage: false, IsDocument: false } &&
+                cfg.TranslationKeepEnabledAcrossVideos)
+            {
+                _ = RestartLiveTranslationAsync();
+            }
             return;
         }
 
@@ -2125,7 +2222,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ShowOsd(string.Create(CultureInfo.InvariantCulture, $"Subtitle Vertical Margin: {next} px"));
     }
 
-    private void OnTranslationCuesUpdated(IReadOnlyList<TranslatedCue> cues) => UpdateLiveTranscript(cues);
+    private void OnTranslationCuesUpdated(IReadOnlyList<TranslatedCue> cues)
+    {
+        Interlocked.Exchange(ref _consecutiveTranslationErrors, 0);
+        UpdateLiveTranscript(cues);
+    }
 
     private void UpdateLiveTranscript(IReadOnlyList<TranslatedCue> cues)
     {
@@ -2162,6 +2263,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     private void OnTranslationMetricsUpdated(LiveTranslationMetrics metrics)
     {
+        Interlocked.Exchange(ref _consecutiveTranslationErrors, 0);
         void ApplyMetrics()
         {
             var startStr = DisplayFormatHelper.FormatDuration(metrics.BufferedStart.TotalSeconds);
@@ -2196,11 +2298,13 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     private async Task RestartLiveTranslationAsync()
     {
-        if (_disposed != 0 || !IsLiveTranslationEnabled || CurrentMediaItem is not { IsImage: false, IsDocument: false })
+        if (_disposed != 0 || (!IsLiveTranslationEnabled && !_stickyTranslationIntent) ||
+            CurrentMediaItem is not { IsImage: false, IsDocument: false })
         {
             return;
         }
 
+        _stickyTranslationIntent = true;
         await StopTranslationSessionAsync().ConfigureAwait(true);
         if (_disposed == 0 && CurrentMediaItem is { IsImage: false, IsDocument: false })
         {
@@ -2353,6 +2457,10 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _playItemCts?.Cancel();
         _playItemCts?.Dispose();
         _playItemCts = null;
+        Interlocked.Increment(ref _translationGeneration);
+        _translationStartCts?.Cancel();
+        _translationStartCts?.Dispose();
+        _translationStartCts = null;
         lock (_pendingAddedPathsLock)
         {
             _fileAddedDebounceCts?.Cancel();

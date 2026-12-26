@@ -9,6 +9,27 @@ namespace Lumen2.Tests.ViewModels;
 public sealed class PlaylistViewModelTests
 {
     [Fact]
+    public void RepeatOne_RequestsSeekInsteadOfReloadingCurrentItem()
+    {
+        using var scope = new TempTestScope();
+        var config = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        var vm = new PlaylistViewModel(config, new FileOperationService(), new PlaylistIoService());
+        var item = new PlaylistItem(scope.CreateDummyFile("repeat.mp4", 64), 64, duration: 10);
+        vm.SetItems([item]);
+        vm.RepeatMode = RepeatMode.One;
+        vm.PlayAt(0);
+
+        var playRequests = 0;
+        var repeatRequests = 0;
+        vm.PlayRequested += _ => playRequests++;
+        vm.RepeatCurrentRequested += _ => repeatRequests++;
+
+        vm.Next(fromEndOfFile: true).Should().BeSameAs(item);
+        playRequests.Should().Be(0);
+        repeatRequests.Should().Be(1);
+    }
+
+    [Fact]
     public void RemovePaths_RemovesBatchItemsInLinearPassAndUpdatesRows()
     {
         using var scope = new TempTestScope();

@@ -166,6 +166,10 @@ public sealed partial class WebNeuralTextTranslator : ITextTranslator
             {
                 // Transient transport error on primary GTX endpoint; fail over cleanly below.
             }
+            catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // HttpClient.Timeout is a transport failure, not a seek/session cancellation.
+            }
         }
 
         return await TranslateViaClients5Async(text, sourceCode, targetCode, ct).ConfigureAwait(false);
@@ -948,7 +952,7 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
                 return await _primaryLlm.TranslateBatchAsync(
                     uncachedLines, sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
@@ -970,7 +974,7 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
                 return await _webFallback.TranslateBatchAsync(
                     uncachedLines, sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
