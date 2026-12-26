@@ -36,13 +36,21 @@ public sealed class PlaylistItemViewModel : ViewModelBase
         Action<string> toggleExpandAction,
         int groupDepth = 0,
         string? displayTitleOverride = null,
-        long totalSizeBytes = 0)
+        long totalSizeBytes = 0,
+        int directFileCount = 0,
+        int subfolderCount = 0,
+        double totalDurationSeconds = 0d)
     {
         ArgumentNullException.ThrowIfNull(toggleExpandAction);
         IsGroupHeader = true;
         GroupFolderPath = groupFolderPath;
         GroupDepth = Math.Max(0, groupDepth);
         GroupTotalSizeBytes = Math.Max(0L, totalSizeBytes);
+        GroupDirectFileCount = Math.Max(0, directFileCount);
+        GroupSubfolderCount = Math.Max(0, subfolderCount);
+        GroupTotalDurationSeconds = double.IsFinite(totalDurationSeconds) && totalDurationSeconds > 0
+            ? totalDurationSeconds
+            : 0d;
         var folderName = Path.GetFileName(groupFolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         GroupTitle = !string.IsNullOrWhiteSpace(displayTitleOverride)
             ? displayTitleOverride
@@ -51,9 +59,12 @@ public sealed class PlaylistItemViewModel : ViewModelBase
         GroupCountText = string.IsNullOrEmpty(GroupSizeText)
             ? string.Create(CultureInfo.InvariantCulture, $"({itemCount})")
             : string.Create(CultureInfo.InvariantCulture, $"({itemCount}) \u2022 {GroupSizeText}");
-        GroupSummaryTooltip = string.IsNullOrEmpty(GroupSizeText)
-            ? string.Create(CultureInfo.InvariantCulture, $"{groupFolderPath} ({itemCount})")
-            : string.Create(CultureInfo.InvariantCulture, $"{groupFolderPath}\n{itemCount} items \u2022 {GroupSizeText}");
+        var durationText = GroupTotalDurationSeconds > 0
+            ? $" \u2022 {DisplayFormatHelper.FormatDuration(GroupTotalDurationSeconds)}"
+            : string.Empty;
+        GroupSummaryTooltip = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{groupFolderPath}\n{itemCount} recursive items \u2022 {GroupDirectFileCount} direct files \u2022 {GroupSubfolderCount} subfolders\n{GroupSizeText}{durationText}");
         _isExpanded = isExpanded;
         ToggleExpandCommand = new RelayCommand(() => toggleExpandAction(GroupFolderPath));
     }
@@ -76,6 +87,15 @@ public sealed class PlaylistItemViewModel : ViewModelBase
     /// <summary>Combined byte size across all items belonging to a group header.</summary>
     public long GroupTotalSizeBytes { get; }
 
+    /// <summary>Number of files directly in this folder.</summary>
+    public int GroupDirectFileCount { get; }
+
+    /// <summary>Number of immediate child folders.</summary>
+    public int GroupSubfolderCount { get; }
+
+    /// <summary>Recursive duration in seconds when known.</summary>
+    public double GroupTotalDurationSeconds { get; }
+
     /// <summary>Formatted total size shown on a group header when non-zero.</summary>
     public string GroupSizeText { get; } = string.Empty;
 
@@ -89,7 +109,7 @@ public sealed class PlaylistItemViewModel : ViewModelBase
     public int GroupDepth { get; }
 
     /// <summary>Left-indentation margin reflecting <see cref="GroupDepth"/> in the playlist view.</summary>
-    public Thickness RowIndentMargin => new(GroupDepth * 12, 0, 0, 0);
+    public Thickness RowIndentMargin => new(GroupDepth * 14, 0, 0, 0);
 
     /// <summary>0-based visible row index.</summary>
     public int VisibleIndex { get; }

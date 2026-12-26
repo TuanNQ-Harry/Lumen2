@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Media;
 using Lumen2.App.Helpers;
 using Lumen2.App.Input;
 using Lumen2.App.Services;
@@ -890,6 +891,12 @@ public partial class MainWindow : Window
 
     private void PlaylistListBox_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
     {
+        if (PlaylistListBox.SelectedItem is PlaylistItemViewModel { IsGroupHeader: true })
+        {
+            e.Handled = true;
+            return;
+        }
+
         var selectedPaths = PlaylistListBox.SelectedItems
             .OfType<PlaylistItemViewModel>()
             .Where(r => !r.IsGroupHeader && !string.IsNullOrWhiteSpace(r.FilePath))
@@ -900,6 +907,42 @@ public partial class MainWindow : Window
         menu.PlacementTarget = PlaylistListBox;
         menu.IsOpen = true;
         e.Handled = true;
+    }
+
+    private void PlaylistListBox_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        var source = e.OriginalSource as DependencyObject;
+        var container = source is null ? null : FindAncestor<ListBoxItem>(source);
+        if (container is null || container.DataContext is not PlaylistItemViewModel row)
+        {
+            return;
+        }
+
+        if (!container.IsSelected)
+        {
+            PlaylistListBox.SelectedItems.Clear();
+            container.IsSelected = true;
+        }
+
+        if (row.IsGroupHeader)
+        {
+            var menu = _contextMenuHandler.BuildPlaylistGroupContextMenu(row);
+            menu.PlacementTarget = container;
+            menu.IsOpen = true;
+            e.Handled = true;
+        }
+    }
+
+    private static T? FindAncestor<T>(DependencyObject source) where T : DependencyObject
+    {
+        var current = source;
+        while (current is not null)
+        {
+            if (current is T match) return match;
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        return null;
     }
 
     private void SeekSlider_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e) =>

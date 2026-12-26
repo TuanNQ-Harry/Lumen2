@@ -32,6 +32,10 @@ public sealed class PlaylistModel
         {
             if (_groupByFolder == value) return;
             _groupByFolder = value;
+            if (value)
+            {
+                _groupByParentFolder = false;
+            }
             ReapplySort();
         }
     }
@@ -47,6 +51,10 @@ public sealed class PlaylistModel
         {
             if (_groupByParentFolder == value) return;
             _groupByParentFolder = value;
+            if (value)
+            {
+                _groupByFolder = false;
+            }
             ReapplySort();
         }
     }
@@ -355,13 +363,7 @@ public sealed class PlaylistModel
         var groupSortMode = _groupSortMode ?? _sortMode;
         if (_groupByParentFolder)
         {
-            var parentGroups = snapshot.GroupBy(ResolveParentGroupKey, StringComparer.OrdinalIgnoreCase);
-            foreach (var parentGroup in SortGroups(parentGroups, groupSortMode, _parentRootFolder))
-            {
-                var subGroups = parentGroup.GroupBy(i => i.FolderPath, StringComparer.OrdinalIgnoreCase);
-                AppendSortedGroups(subGroups, groupSortMode, _parentRootFolder);
-            }
-
+            AppendFolderTreeSorted(snapshot, groupSortMode);
             return;
         }
 
@@ -373,6 +375,116 @@ public sealed class PlaylistModel
         }
 
         _items.AddRange(SortItems(snapshot, _sortMode));
+    }
+
+    private sealed class FolderTreeSortNode(string path)
+    {
+        public string Path { get; } = path;
+        public List<PlaylistItem> DirectItems { get; } = [];
+        public Dictionary<string, FolderTreeSortNode> Children { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public IEnumerable<PlaylistItem> AllItems => DirectItems.Concat(Children.Values.SelectMany(c => c.AllItems));
+        public long TotalSize => AllItems.Sum(i => i.FileSize);
+        public double TotalDuration => AllItems.Sum(i => i.Duration is > 0 ? i.Duration.Value : 0d);
+        public bool HasDuration => AllItems.Any(i => i.Duration is > 0);
+        public long MaxResolution => AllItems.Select(i => i.ResolutionPixelCount ?? 0L).DefaultIfEmpty().Max();
+    }
+
+    private void AppendFolderTreeSorted(IReadOnlyList<PlaylistItem> items, SortMode groupSortMode)
+    {
+        var folders = items.Select(i => i.FolderPath).Where(f => !string.IsNullOrWhiteSpace(f)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var baseFolder = _parentRootFolder;
+        if (string.IsNullOrWhiteSpace(baseFolder) && folders.Count > 0)
+        {
+            baseFolder = folders[0];
+            foreach (var folder in folders.Skip(1))
+            {
+                while (!IsSameOrDescendantFolder(folder, baseFolder))
+                {
+                    var parent = Path.GetDirectoryName(baseFolder);
+                    if (string.IsNullOrWhiteSpace(parent) || string.Equals(parent, baseFolder, StringComparison.OrdinalIgnoreCase))
+                    {
+                        baseFolder = null;
+                        break;
+                    }
+
+                    baseFolder = parent;
+                }
+            }
+
+            if (baseFolder is not null && folders.All(f => string.Equals(f, baseFolder, StringComparison.OrdinalIgnoreCase)))
+            {
+                baseFolder = Path.GetDirectoryName(baseFolder);
+            }
+        }
+
+        var synthetic = new FolderTreeSortNode(baseFolder ?? string.Empty);
+        foreach (var item in items)
+        {
+            var folder = item.FolderPath;
+            if (string.IsNullOrWhiteSpace(folder))
+            {
+                synthetic.DirectItems.Add(item);
+                continue;
+            }
+
+            var chain = new Stack<string>();
+            var current = folder;
+            while (!string.IsNullOrWhiteSpace(current))
+            {
+                chain.Push(current);
+                if (baseFolder is not null && string.Equals(current, baseFolder, StringComparison.OrdinalIgnoreCase)) break;
+                var parent = Path.GetDirectoryName(current);
+                if (string.IsNullOrWhiteSpace(parent) || (baseFolder is not null && !IsSameOrDescendantFolder(current, baseFolder))) break;
+                current = parent;
+            }
+
+            var node = synthetic;
+            foreach (var path in chain)
+            {
+                if (!node.Children.TryGetValue(path, out var child))
+                {
+                    child = new FolderTreeSortNode(path);
+                    node.Children[path] = child;
+                }
+
+                node = child;
+            }
+
+            node.DirectItems.Add(item);
+        }
+
+        var roots = baseFolder is not null ? [synthetic] : synthetic.Children.Values.ToList();
+        foreach (var root in SortTreeNodes(roots, groupSortMode))
+        {
+            AppendFolderTreeSortedNode(root, groupSortMode);
+        }
+    }
+
+    private void AppendFolderTreeSortedNode(FolderTreeSortNode node, SortMode groupSortMode)
+    {
+        // Keep descendants together; direct files are emitted after child folders for compatibility with parent-folder scans.
+        foreach (var child in SortTreeNodes(node.Children.Values, groupSortMode))
+        {
+            AppendFolderTreeSortedNode(child, groupSortMode);
+        }
+
+        _items.AddRange(SortItems(node.DirectItems, _sortMode));
+    }
+
+    private static IEnumerable<FolderTreeSortNode> SortTreeNodes(IEnumerable<FolderTreeSortNode> nodes, SortMode mode)
+    {
+        var list = nodes.ToList();
+        return mode switch
+        {
+            SortMode.SizeAsc => list.OrderBy(n => n.TotalSize).ThenBy(n => GetGroupName(n.Path), NaturalSortComparer.Instance),
+            SortMode.SizeDesc => list.OrderByDescending(n => n.TotalSize).ThenBy(n => GetGroupName(n.Path), NaturalSortComparer.Instance),
+            SortMode.DurationAsc => list.OrderBy(n => !n.HasDuration).ThenBy(n => n.TotalDuration).ThenBy(n => GetGroupName(n.Path), NaturalSortComparer.Instance),
+            SortMode.DurationDesc => list.OrderBy(n => !n.HasDuration).ThenByDescending(n => n.TotalDuration).ThenBy(n => GetGroupName(n.Path), NaturalSortComparer.Instance),
+            SortMode.ResolutionAsc => list.OrderBy(n => !n.AllItems.Any(i => i.ResolutionPixelCount.HasValue)).ThenBy(n => n.MaxResolution).ThenBy(n => GetGroupName(n.Path), NaturalSortComparer.Instance),
+            SortMode.ResolutionDesc => list.OrderBy(n => !n.AllItems.Any(i => i.ResolutionPixelCount.HasValue)).ThenByDescending(n => n.MaxResolution).ThenBy(n => GetGroupName(n.Path), NaturalSortComparer.Instance),
+            SortMode.NameDesc => list.OrderByDescending(n => GetGroupName(n.Path), NaturalSortComparer.Instance),
+            _ => list.OrderBy(n => GetGroupName(n.Path), NaturalSortComparer.Instance)
+        };
     }
 
     private void AppendSortedGroups(
@@ -464,6 +576,7 @@ public sealed class PlaylistModel
             var group = groupList[i];
             long totalSize = 0;
             double totalDuration = 0;
+            bool hasDuration = false;
             if (needSize)
             {
                 foreach (var item in group)
@@ -475,7 +588,11 @@ public sealed class PlaylistModel
             {
                 foreach (var item in group)
                 {
-                    totalDuration += item.Duration ?? 0d;
+                    if (item.Duration is > 0)
+                    {
+                        totalDuration += item.Duration.Value;
+                        hasDuration = true;
+                    }
                 }
             }
 
@@ -483,7 +600,8 @@ public sealed class PlaylistModel
                 group,
                 GetGroupSortName(group.Key, parentRootFolder),
                 totalSize,
-                totalDuration);
+                totalDuration,
+                hasDuration);
         }
 
         Array.Sort(entries, (a, b) => CompareGroupSortEntries(a, b, mode));
@@ -501,10 +619,16 @@ public sealed class PlaylistModel
         IGrouping<string, PlaylistItem> Group,
         string SortName,
         long TotalSize,
-        double TotalDuration);
+        double TotalDuration,
+        bool HasDuration);
 
     private static int CompareGroupSortEntries(GroupSortEntry a, GroupSortEntry b, SortMode mode)
     {
+        if (mode is SortMode.DurationAsc or SortMode.DurationDesc && a.HasDuration != b.HasDuration)
+        {
+            return a.HasDuration ? -1 : 1;
+        }
+
         int primary = mode switch
         {
             SortMode.NameAsc => NaturalSortComparer.Instance.Compare(a.SortName, b.SortName),

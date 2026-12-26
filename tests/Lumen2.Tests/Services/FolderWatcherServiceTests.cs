@@ -124,4 +124,29 @@ public sealed class FolderWatcherServiceTests : IDisposable
         watcher.WatchSingleFolder(Path.Combine(_watchDir, "DoesNotExist"), includeSubdirectories: false);
         watcher.WatchedFolders.Should().BeEmpty();
     }
+
+    [Fact]
+    public async Task WatchFolder_RewatchUpdatesRecursion_AndReportsDeleteAndRename()
+    {
+        var nested = Path.Combine(_watchDir, "Nested");
+        Directory.CreateDirectory(nested);
+        using var watcher = new FolderWatcherService(TimeSpan.FromMilliseconds(50));
+        var removed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var renamed = new TaskCompletionSource<(string OldPath, string NewPath)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.FileRemoved += path => removed.TrySetResult(path);
+        watcher.FileRenamed += (oldPath, newPath) => renamed.TrySetResult((oldPath, newPath));
+
+        watcher.WatchFolder(_watchDir, includeSubdirectories: false);
+        watcher.WatchFolder(_watchDir, includeSubdirectories: true);
+        File.WriteAllText(Path.Combine(nested, "nested.mp4"), "media");
+        await Task.Delay(150);
+        var renamedPath = Path.Combine(nested, "renamed.mp4");
+        File.Move(Path.Combine(nested, "nested.mp4"), renamedPath);
+        var renameEvent = await renamed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        renameEvent.OldPath.Should().EndWith("nested.mp4");
+        renameEvent.NewPath.Should().Be(renamedPath);
+
+        File.Delete(renamedPath);
+        (await removed.Task.WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(renamedPath);
+    }
 }

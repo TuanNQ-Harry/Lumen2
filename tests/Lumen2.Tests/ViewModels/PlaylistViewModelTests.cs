@@ -307,7 +307,7 @@ public sealed class PlaylistViewModelTests
         vm.SortMode = SortMode.SizeDesc;
 
         var parentHeaders = vm.Items.Where(r => r.IsGroupHeader).ToList();
-        parentHeaders.Select(h => h.GroupTitle).Should().Equal("ShowRoot", Path.Combine("Alpha", "Arc1"), "Beta");
+        parentHeaders.Select(h => h.GroupTitle).Should().Equal("ShowRoot", "Alpha", "Arc1", "Beta");
         parentHeaders[0].GroupDepth.Should().Be(0);
         parentHeaders[1].GroupDepth.Should().Be(1);
 
@@ -368,5 +368,48 @@ public sealed class PlaylistViewModelTests
         reloaded.GroupSortMode.Should().Be(SortMode.SizeDesc);
         reloaded.SortMode.Should().Be(SortMode.NameAsc);
         reloaded.SelectedGroupSortOption.Mode.Should().Be(SortMode.SizeDesc);
+    }
+
+    [Fact]
+    public void FolderTree_TrimsRoot_RollsUpRecursively_AndHonorsFiltersAndCollapseCommands()
+    {
+        using var scope = new TempTestScope();
+        var config = new ConfigService(Path.Combine(scope.RootDir, "tree_config.json"));
+        var vm = new PlaylistViewModel(config, new FileOperationService(), new PlaylistIoService());
+        var root = scope.CreateSubDir("Media");
+        var season1 = Path.Combine(root, "Series", "Season 1");
+        var season2 = Path.Combine(root, "Series", "Season 2");
+        var nested = Path.Combine(season1, "Arc");
+        Directory.CreateDirectory(nested);
+        Directory.CreateDirectory(season2);
+
+        vm.SetFolderItems(root,
+        [
+            new(Path.Combine(nested, "Ep01.mp4"), 100, duration: 10),
+            new(Path.Combine(nested, "Ep02.mp4"), 200, duration: 20),
+            new(Path.Combine(season2, "Ep03.mp4"), 700, duration: 30)
+        ]);
+        vm.GroupByParentFolder = true;
+        vm.GroupSortMode = SortMode.SizeDesc;
+
+        var headers = vm.Items.Where(r => r.IsGroupHeader).ToList();
+        headers.Select(h => h.GroupTitle).Should().Equal("Series", "Season 2", "Season 1", "Arc");
+        headers[0].GroupCountText.Should().Contain("(3)");
+        headers[0].GroupTotalSizeBytes.Should().Be(1000);
+        headers[0].GroupSummaryTooltip.Should().Contain(root);
+        headers[0].GroupSummaryTooltip.Should().Contain("2 subfolders");
+
+        vm.SearchText = "Ep01";
+        vm.Items.Where(r => r.IsGroupHeader).Should().ContainSingle();
+        vm.Items.Should().ContainSingle(r => !r.IsGroupHeader && r.FileName == "Ep01.mp4");
+
+        vm.SearchText = string.Empty;
+        vm.CollapseAllGroups();
+        vm.Items.Should().OnlyContain(r => r.IsGroupHeader);
+        vm.ExpandAllGroups();
+        vm.Items.Should().Contain(r => !r.IsGroupHeader && r.FileName == "Ep03.mp4");
+        vm.GroupByFolder.Should().BeFalse();
+        vm.GroupByFolder = true;
+        vm.GroupByParentFolder.Should().BeFalse();
     }
 }

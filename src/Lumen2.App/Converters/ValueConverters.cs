@@ -64,8 +64,21 @@ public sealed class ZeroToVisibleConverter : IValueConverter
 public sealed class NonZeroToVisibleConverter : IValueConverter
 {
     /// <inheritdoc />
-    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture) =>
-        value is int count && count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+    {
+        var number = value switch
+        {
+            int count => (double)count,
+            long count => count,
+            double count => count,
+            float count => count,
+            _ => double.NaN
+        };
+
+        return double.IsFinite(number) && number > 0d
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
 
     /// <inheritdoc />
     public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) =>

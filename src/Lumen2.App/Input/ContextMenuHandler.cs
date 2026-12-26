@@ -79,7 +79,7 @@ public sealed class ContextMenuHandler
                     _vm.Playlist.PlayAt(idx);
                 }
             }));
-            menu.Items.Add(CreateItem("Media Info...", "I", () => _vm.ShowMediaInfoCommand.Execute(null)));
+            menu.Items.Add(CreateItem("Media Info...", "I", () => _vm.ShowMediaInfoForPath(singlePath)));
             menu.Items.Add(CreateItem("Show in Explorer", null, () => RevealInExplorer(singlePath)));
             menu.Items.Add(new Separator());
         }
@@ -154,6 +154,22 @@ public sealed class ContextMenuHandler
             menu.Items.Add(CreateItem("Undo Last Move", "Ctrl+Z", () => _vm.Playlist.ExecuteUndo()));
         }
 
+        return menu;
+    }
+
+    /// <summary>Builds the context menu for a playlist folder-tree header.</summary>
+    public ContextMenu BuildPlaylistGroupContextMenu(PlaylistItemViewModel group)
+    {
+        ArgumentNullException.ThrowIfNull(group);
+        var path = group.GroupFolderPath;
+        var menu = new ContextMenu();
+        menu.Items.Add(CreateItem("Play Folder Recursively", null, () => _vm.Playlist.PlayFolderRecursively(path)));
+        menu.Items.Add(CreateItem("Select All in Folder", null, () => _vm.Playlist.SelectAllInFolder(path)));
+        menu.Items.Add(CreateItem("Remove Folder from Playlist", null, () => _vm.Playlist.RemoveFolderFromPlaylist(path)));
+        menu.Items.Add(CreateItem("Open Folder in Explorer", null, () => OpenFolderInExplorer(path)));
+        menu.Items.Add(new Separator());
+        menu.Items.Add(CreateItem("Collapse All", null, () => _vm.Playlist.CollapseAllGroups()));
+        menu.Items.Add(CreateItem("Expand All", null, () => _vm.Playlist.ExpandAllGroups()));
         return menu;
     }
 

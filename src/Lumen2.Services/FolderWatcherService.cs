@@ -31,6 +31,15 @@ public sealed class FolderWatcherService : IDisposable
     /// <summary>Fires (after debouncing) when a new or renamed supported media file appears in a watched folder.</summary>
     public event Action<string>? FileAdded;
 
+    /// <summary>Fires when a supported file is deleted.</summary>
+    public event Action<string>? FileRemoved;
+
+    /// <summary>Fires when a supported file is renamed, with old and new paths.</summary>
+    public event Action<string, string>? FileRenamed;
+
+    /// <summary>Fires when the operating system watcher buffer overflows and a reconciliation is needed.</summary>
+    public event Action? Overflowed;
+
     /// <summary>Gets a snapshot of currently watched folder paths.</summary>
     public IReadOnlyList<string> WatchedFolders
     {
@@ -98,18 +107,21 @@ public sealed class FolderWatcherService : IDisposable
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_watchers.ContainsKey(normalized))
+            if (_watchers.TryGetValue(normalized, out var existingWatcher))
             {
+                existingWatcher.IncludeSubdirectories = includeSubdirectories;
                 return;
             }
 
             var watcher = new FileSystemWatcher(normalized)
             {
-                NotifyFilter = NotifyFilters.FileName,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName,
+                InternalBufferSize = 65536,
                 IncludeSubdirectories = includeSubdirectories
             };
 
             watcher.Created += OnFileEvent;
+            watcher.Deleted += OnFileDeleted;
             watcher.Renamed += OnFileRenamed;
             watcher.Error += OnWatcherError;
 
@@ -224,11 +236,31 @@ public sealed class FolderWatcherService : IDisposable
 
     private void OnFileEvent(object sender, FileSystemEventArgs e) => ScheduleDebounce(sender, e.FullPath);
 
-    private void OnFileRenamed(object sender, RenamedEventArgs e) => ScheduleDebounce(sender, e.FullPath);
+    private void OnFileDeleted(object sender, FileSystemEventArgs e)
+    {
+        if (SupportedExtensions.IsSupported(e.FullPath))
+        {
+            FileRemoved?.Invoke(e.FullPath);
+        }
+    }
 
-    private static void OnWatcherError(object sender, ErrorEventArgs e)
+    private void OnFileRenamed(object sender, RenamedEventArgs e)
+    {
+        if (SupportedExtensions.IsSupported(e.OldFullPath) || SupportedExtensions.IsSupported(e.FullPath))
+        {
+            FileRenamed?.Invoke(e.OldFullPath, e.FullPath);
+        }
+
+        ScheduleDebounce(sender, e.FullPath);
+    }
+
+    private void OnWatcherError(object sender, ErrorEventArgs e)
     {
         System.Diagnostics.Debug.WriteLine($"[FolderWatcherService] Watcher error: {e.GetException().Message}");
+        if (e.GetException() is InternalBufferOverflowException)
+        {
+            Overflowed?.Invoke();
+        }
     }
 
     private void ScheduleDebounce(object sender, string fullPath)
@@ -305,6 +337,7 @@ public sealed class FolderWatcherService : IDisposable
     {
         watcher.EnableRaisingEvents = false;
         watcher.Created -= OnFileEvent;
+        watcher.Deleted -= OnFileDeleted;
         watcher.Renamed -= OnFileRenamed;
         watcher.Error -= OnWatcherError;
         watcher.Dispose();

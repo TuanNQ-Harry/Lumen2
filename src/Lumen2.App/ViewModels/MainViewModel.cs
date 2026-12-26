@@ -328,6 +328,17 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Opens Media Info dialog for the active item.</summary>
     public ICommand ShowMediaInfoCommand { get; }
 
+    /// <summary>Shows Media Info for a playlist path without changing playback.</summary>
+    public void ShowMediaInfoForPath(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return;
+        var item = Playlist.Model.Items.FirstOrDefault(i => string.Equals(i.FilePath, filePath, StringComparison.OrdinalIgnoreCase));
+        if (item is not null)
+        {
+            MediaInfoRequested?.Invoke(item);
+        }
+    }
+
     /// <summary>Undoes the last Numpad favorite move.</summary>
     public ICommand UndoMoveCommand { get; }
 
@@ -716,6 +727,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return;
         }
 
+        if (paths.Count > 1)
+        {
+            ResetFolderContext();
+        }
+
         if (paths.Count == 1 && File.Exists(paths[0]))
         {
             var parent = Path.GetDirectoryName(paths[0]);
@@ -745,6 +761,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return;
         }
 
+        ResetFolderContext();
         var item = new PlaylistItem(url, 0);
         Playlist.SetItems([item]);
         await PlayItemAsync(item).ConfigureAwait(true);
@@ -1461,7 +1478,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             }
         };
         Playlist.StopPlaybackBeforeFileActionAsync += StopPlaybackAsync;
-        Playlist.PlaylistEmptied += () => _ = StopPlaybackAsync();
+        Playlist.PlaylistEmptied += () =>
+        {
+            ResetFolderContext();
+            _ = StopPlaybackAsync();
+        };
         Playlist.StatusMessage += msg =>
         {
             StatusText = msg;
@@ -1610,6 +1631,27 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
                 UiDispatcher.Post(_uiDispatch, FlushPendingAddedFiles);
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        };
+        _folderWatcher.FileRemoved += removedPath =>
+        {
+            if (string.IsNullOrWhiteSpace(CurrentFolderPath) ||
+                !PlaylistModel.IsSameOrDescendantFolder(Path.GetDirectoryName(removedPath), CurrentFolderPath)) return;
+            UiDispatcher.Post(_uiDispatch, () => Playlist.RemovePaths([removedPath]));
+        };
+        _folderWatcher.FileRenamed += (oldPath, newPath) =>
+        {
+            if (string.IsNullOrWhiteSpace(CurrentFolderPath)) return;
+            UiDispatcher.Post(_uiDispatch, () =>
+            {
+                Playlist.RemovePaths([oldPath]);
+                if (File.Exists(newPath) && SupportedExtensions.IsSupported(newPath))
+                    Playlist.AddItems([DisplayFormatHelper.CreatePlaylistItem(newPath)]);
+            });
+        };
+        _folderWatcher.Overflowed += () =>
+        {
+            if (!string.IsNullOrWhiteSpace(CurrentFolderPath) && Directory.Exists(CurrentFolderPath))
+                _ = ReloadCurrentFolderForParentGroupingAsync(CurrentFolderPath);
         };
     }
 
@@ -1801,7 +1843,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                 {
                     UiDispatcher.Post(_uiDispatch, () =>
                     {
-                        if (IsMetadataSortMode(Playlist.SortMode))
+                        if (Playlist.NeedsMetadataSort)
                         {
                             Playlist.Model.ReapplySort();
                             Playlist.RefreshPlaylistItems();
@@ -1855,7 +1897,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         const int MaxUnprioritizedProbeCount = 500;
 
         var items = Playlist.Model.Items;
-        bool probeAll = IsMetadataSortMode(Playlist.SortMode);
+        bool probeAll = Playlist.NeedsMetadataSort;
         if (probeAll || items.Count <= MaxUnprioritizedProbeCount)
         {
             return items.Where(NeedsMetadataForPlaylist).ToList();
@@ -2438,6 +2480,22 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
         {
         }
+    }
+
+    public void ResetFolderContext()
+    {
+        _scanCts?.Cancel();
+        _probeCts?.Cancel();
+        CurrentFolderPath = string.Empty;
+        lock (_pendingAddedPathsLock)
+        {
+            _fileAddedDebounceCts?.Cancel();
+            _fileAddedDebounceCts?.Dispose();
+            _fileAddedDebounceCts = null;
+            _pendingAddedPaths.Clear();
+        }
+
+        _folderWatcher.UnwatchAll();
     }
 
     private void CancelBackgroundOperations()

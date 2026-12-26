@@ -369,6 +369,12 @@
                                                   ToolTip="Sort files inside each folder" />
                                     </DockPanel>
                                 </Grid>
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,4">
+                                    <Button Content="Collapse All" Padding="6,2" Margin="0,0,4,0"
+                                            Command="{Binding Playlist.CollapseAllGroupsCommand}" />
+                                    <Button Content="Expand All" Padding="6,2"
+                                            Command="{Binding Playlist.ExpandAllGroupsCommand}" />
+                                </StackPanel>
                             </StackPanel>
 
                             <UniformGrid Columns="4">
@@ -424,6 +430,7 @@
                              VirtualizingPanel.VirtualizationMode="Recycling"
                              MouseDoubleClick="PlaylistListBox_MouseDoubleClick"
                              SelectionChanged="PlaylistListBox_SelectionChanged"
+                             PreviewMouseRightButtonDown="PlaylistListBox_PreviewMouseRightButtonDown"
                              MouseRightButtonUp="PlaylistListBox_MouseRightButtonUp">
                         <ListBox.ItemContainerStyle>
                             <Style TargetType="{x:Type ListBoxItem}" BasedOn="{StaticResource {x:Type ListBoxItem}}">
@@ -444,6 +451,13 @@
                                             Margin="{Binding RowIndentMargin}"
                                             Padding="8,5">
                                         <DockPanel LastChildFill="True">
+                                            <TextBlock DockPanel.Dock="Left"
+                                                       Text="&#xE8B7;"
+                                                       FontFamily="{StaticResource IconFont}"
+                                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                                       FontSize="11"
+                                                       VerticalAlignment="Center"
+                                                       Margin="0,0,6,0" />
                                             <TextBlock DockPanel.Dock="Left"
                                                        Text="{Binding IsExpanded, Converter={StaticResource BoolToExpandGlyphConverter}}"
                                                        FontFamily="{StaticResource IconFont}"
