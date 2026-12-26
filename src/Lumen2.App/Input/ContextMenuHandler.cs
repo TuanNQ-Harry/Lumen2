@@ -86,6 +86,9 @@ public sealed class ContextMenuHandler
 
         if (selectedPaths.Count > 0)
         {
+            menu.Items.Add(CreateItem("Copy File Path(s)", null, () => Clipboard.SetText(string.Join(Environment.NewLine, selectedPaths))));
+            menu.Items.Add(CreateItem("Remove Duplicates", null, () => _vm.Playlist.RemoveDuplicates()));
+            menu.Items.Add(CreateItem("Save Selected as Playlist (.m3u8)...", null, () => SaveSelectedPlaylist(selectedPaths)));
             var moveMenu = new MenuItem { Header = "Move to Favorite" };
             var favorites = _vm.ConfigService.GetSnapshot().FavoriteFolders;
             var hasConfiguredSlot = false;
@@ -155,6 +158,16 @@ public sealed class ContextMenuHandler
         }
 
         return menu;
+    }
+
+    private void SaveSelectedPlaylist(IReadOnlyList<string> paths)
+    {
+        var dialog = new SaveFileDialog { Filter = "M3U8 playlist|*.m3u8", DefaultExt = ".m3u8", AddExtension = true };
+        if (dialog.ShowDialog() == true)
+        {
+            _vm.Playlist.SaveSelectedPlaylist(dialog.FileName, paths);
+            _vm.ShowOsd($"Playlist saved: {Path.GetFileName(dialog.FileName)}");
+        }
     }
 
     /// <summary>Builds the context menu for a playlist folder-tree header.</summary>

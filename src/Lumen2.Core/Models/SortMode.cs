@@ -12,5 +12,8 @@ public enum SortMode
     DurationAsc,
     DurationDesc,
     ResolutionAsc,
-    ResolutionDesc
+    ResolutionDesc,
+    Manual,
+    DateModifiedDesc,
+    DateModifiedAsc
 }

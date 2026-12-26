@@ -1,5 +1,6 @@
 using FluentAssertions;
 using Lumen2.Services;
+using Lumen2.Core.Models;
 
 namespace Lumen2.Tests.Services;
 
@@ -12,6 +13,19 @@ public sealed class PlaylistIoServiceTests : IDisposable
     {
         _rootDir = Path.Combine(Path.GetTempPath(), $"lumen2_m3u_{Guid.NewGuid():N}");
         Directory.CreateDirectory(_rootDir);
+    }
+
+    [Fact]
+    public void SaveM3u_WritesExtinfAndReplacesTargetAtomically()
+    {
+        var media = Path.Combine(_rootDir, "song.mp3");
+        File.WriteAllText(media, "audio");
+        var playlist = Path.Combine(_rootDir, "atomic.m3u8");
+        _service.SaveM3u(playlist, new[] { new PlaylistItem(media, 5, duration: 61.6) });
+        var text = File.ReadAllText(playlist);
+        text.Should().Contain("#EXTINF:62,song.mp3");
+        text.Should().Contain(media);
+        Directory.GetFiles(_rootDir, ".atomic.m3u8.*.tmp").Should().BeEmpty();
     }
 
     public void Dispose()

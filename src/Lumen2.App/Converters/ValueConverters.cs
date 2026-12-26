@@ -4,8 +4,16 @@ using System.Windows.Data;
 using System.Windows.Media;
 using Lumen2.App.Helpers;
 using Lumen2.Core.Models;
+using Lumen2.App.ViewModels;
 
 namespace Lumen2.App.Converters;
+
+public sealed class SortModeLabelConverter : IValueConverter
+{
+    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture) =>
+        value is SortMode mode ? PlaylistViewModel.GetSortModeLabel(mode) : value ?? string.Empty;
+    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => Binding.DoNothing;
+}
 
 /// <summary>Converts a boolean to Visibility, supporting optional "Invert" parameter.</summary>
 public sealed class BoolToVisibilityConverter : IValueConverter

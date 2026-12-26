@@ -9,6 +9,44 @@ namespace Lumen2.Tests.ViewModels;
 public sealed class PlaylistViewModelTests
 {
     [Fact]
+    public void SearchText_UsesAllSpaceSeparatedTokens()
+    {
+        using var scope = new TempTestScope();
+        var vm = new PlaylistViewModel(new ConfigService(Path.Combine(scope.RootDir, "config.json")), new FileOperationService(), new PlaylistIoService());
+        vm.SetItems([new PlaylistItem(Path.Combine(scope.RootDir, "travel beach.mp4"), 1), new PlaylistItem(Path.Combine(scope.RootDir, "travel city.mp4"), 1)]);
+        vm.SearchText = "travel beach";
+        vm.Items.Should().ContainSingle(row => row.FileName == "travel beach.mp4");
+    }
+
+    [Fact]
+    public void LocatePlaying_ExpandsGroupAndRaisesScrollRequest()
+    {
+        using var scope = new TempTestScope();
+        var vm = new PlaylistViewModel(new ConfigService(Path.Combine(scope.RootDir, "config.json")), new FileOperationService(), new PlaylistIoService());
+        var item = new PlaylistItem(Path.Combine(scope.RootDir, "Folder", "clip.mp4"), 1);
+        vm.SetItems([item]);
+        vm.GroupByFolder = true;
+        vm.CollapseAllGroups();
+        vm.PlayAt(0);
+        PlaylistItem? scrolled = null;
+        vm.ScrollToRowRequested += value => scrolled = value;
+        vm.LocatePlayingCommand.Execute(null);
+        vm.Items.Should().Contain(row => !row.IsGroupHeader && row.FilePath == item.FilePath);
+        scrolled.Should().BeSameAs(item);
+    }
+
+    [Fact]
+    public void RemoveDuplicates_RemovesRepeatedPathsAndKeepsFirst()
+    {
+        using var scope = new TempTestScope();
+        var vm = new PlaylistViewModel(new ConfigService(Path.Combine(scope.RootDir, "config.json")), new FileOperationService(), new PlaylistIoService());
+        var path = Path.Combine(scope.RootDir, "dupe.mp4");
+        vm.SetItems([new PlaylistItem(path, 1), new PlaylistItem(path, 1), new PlaylistItem(Path.Combine(scope.RootDir, "other.mp4"), 1)]);
+        vm.RemoveDuplicates().Should().Be(1);
+        vm.Model.Items.Should().HaveCount(2);
+        vm.Model.Items[0].FilePath.Should().Be(path);
+    }
+    [Fact]
     public void RepeatOne_RequestsSeekInsteadOfReloadingCurrentItem()
     {
         using var scope = new TempTestScope();

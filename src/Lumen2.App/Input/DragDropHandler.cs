@@ -1,6 +1,7 @@
 using System.IO;
 using System.Text;
 using System.Windows;
+using System.Windows.Input;
 using Lumen2.App.ViewModels;
 
 namespace Lumen2.App.Input;
@@ -95,7 +96,7 @@ public sealed class DragDropHandler
         }
 
         e.Handled = true;
-        _ = HandleDroppedPathsSafeAsync(paths);
+        _ = HandleDroppedPathsSafeAsync(paths, Keyboard.Modifiers.HasFlag(ModifierKeys.Control));
     }
 
     /// <summary>Determines drag feedback effect cleanly for an incoming <see cref="IDataObject"/>.</summary>
@@ -125,7 +126,7 @@ public sealed class DragDropHandler
     }
 
     /// <summary>Processes raw dropped paths (e.g. from Win32 WM_DROPFILES or child HwndHost) safely.</summary>
-    internal async Task HandleDroppedPathsSafeAsync(IReadOnlyList<string> droppedPaths)
+    internal async Task HandleDroppedPathsSafeAsync(IReadOnlyList<string> droppedPaths, bool append = false)
     {
         if (droppedPaths.Count == 0)
         {
@@ -134,7 +135,7 @@ public sealed class DragDropHandler
 
         try
         {
-            await _vm.OpenPathsAsync(droppedPaths, autoplayFirst: true).ConfigureAwait(true);
+            await _vm.OpenPathsAsync(droppedPaths, autoplayFirst: true, append: append).ConfigureAwait(true);
         }
         catch (OperationCanceledException)
         {

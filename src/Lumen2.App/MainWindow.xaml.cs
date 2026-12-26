@@ -142,6 +142,11 @@ public partial class MainWindow : Window
 
     private void WireEvents()
     {
+        _vm.Playlist.ScrollToRowRequested += item => Dispatcher.BeginInvoke(() =>
+        {
+            var row = _vm.Playlist.Items.FirstOrDefault(r => !r.IsGroupHeader && string.Equals(r.FilePath, item.FilePath, StringComparison.OrdinalIgnoreCase));
+            if (row is not null) PlaylistListBox.ScrollIntoView(row);
+        });
         SidebarFolderTree.ItemContextMenuRequested += (folder, target) =>
         {
             var menu = _contextMenuHandler.BuildFolderContextMenu(folder);
@@ -817,12 +822,26 @@ public partial class MainWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            _vm.IsPlaylistVisible = true;
+            PlaylistSearchBox.Focus();
+            PlaylistSearchBox.SelectAll();
+            e.Handled = true;
+            return;
+        }
         var focusedTextBox = Keyboard.FocusedElement as TextBox;
         _keyboardHandler.OnKeyDown(sender, e);
         if (e.Handled && e.Key == Key.Escape && focusedTextBox is not null && string.IsNullOrEmpty(_vm.Playlist.SearchText))
         {
             StageGrid.Focus();
         }
+    }
+
+    private void ClearPlaylistSearch_Click(object sender, RoutedEventArgs e)
+    {
+        _vm.Playlist.SearchText = string.Empty;
+        PlaylistSearchBox.Focus();
     }
 
     private void Window_Closing(object? sender, CancelEventArgs e)

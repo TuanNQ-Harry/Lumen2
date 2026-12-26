@@ -36,6 +36,8 @@ public enum PlaylistMediaFilter
 
     /// <summary>Show only items not yet watched past 90%.</summary>
     Unwatched = 3
+    ,Audio = 4
+    ,Docs = 5
 }
 
 /// <summary>Labeled selectable group-sorting option (<see cref="Mode"/> = <see langword="null"/> follows file sort).</summary>
@@ -150,6 +152,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         ToggleGroupByParentFolderCommand = new RelayCommand(() => GroupByParentFolder = !GroupByParentFolder);
         CollapseAllGroupsCommand = new RelayCommand(CollapseAllGroups);
         ExpandAllGroupsCommand = new RelayCommand(ExpandAllGroups);
+        LocatePlayingCommand = new RelayCommand(LocatePlaying);
         ClearPlaylistCommand = new RelayCommand(ClearAll);
         UndoMoveCommand = new RelayCommand(() => ExecuteUndo(), () => CanUndo);
         RemoveSelectedCommand = new RelayCommand(RemoveSelected);
@@ -180,6 +183,9 @@ public sealed class PlaylistViewModel : ViewModelBase
 
     /// <summary>Raised when a non-fatal status notification should appear.</summary>
     public event Action<string>? StatusMessage;
+
+    /// <summary>Raised after the active row is ready for the view to scroll into view.</summary>
+    public event Action<PlaylistItem>? ScrollToRowRequested;
 
     /// <summary>Raised when sorting switches to a mode needing missing media duration/dimension metadata.</summary>
     public event Action<SortMode>? SortMetadataNeeded;
@@ -226,6 +232,7 @@ public sealed class PlaylistViewModel : ViewModelBase
             {
                 ResetShuffleState();
                 OnPropertyChanged(nameof(ItemCountText));
+                OnPropertyChanged(nameof(IsNoMatches));
                 if (SynchronizationContext.Current is System.Windows.Threading.DispatcherSynchronizationContext)
                 {
                     _ = DebouncedRefreshPlaylistItemsAsync();
@@ -283,7 +290,7 @@ public sealed class PlaylistViewModel : ViewModelBase
     public IReadOnlyList<GroupSortOption> GroupSortOptions { get; } =
     [
         new("Same as File", null),
-        .. Enum.GetValues<SortMode>().Select(m => new GroupSortOption(m.ToString(), m))
+        .. Enum.GetValues<SortMode>().Select(m => new GroupSortOption(GetSortModeLabel(m), m))
     ];
 
     /// <summary>Selected UI option wrapper corresponding to <see cref="GroupSortMode"/>.</summary>
@@ -309,6 +316,7 @@ public sealed class PlaylistViewModel : ViewModelBase
             if (SetField(ref _repeatMode, value))
             {
                 OnPropertyChanged(nameof(RepeatModeLabel));
+                OnPropertyChanged(nameof(RepeatGlyph));
                 _configService.Update(c => c.PlaylistRepeatMode = (int)value);
             }
         }
@@ -321,6 +329,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         RepeatMode.One => "Repeat: One",
         _ => "Repeat: Off"
     };
+    public string RepeatGlyph => RepeatMode switch { RepeatMode.One => "\uE8ED", _ => "\uE8EE" };
 
     /// <summary>True when shuffle order is enabled.</summary>
     public bool IsShuffled
@@ -396,7 +405,10 @@ public sealed class PlaylistViewModel : ViewModelBase
                 OnPropertyChanged(nameof(IsFilterVideos));
                 OnPropertyChanged(nameof(IsFilterImages));
                 OnPropertyChanged(nameof(IsFilterUnwatched));
+                OnPropertyChanged(nameof(IsFilterAudio));
+                OnPropertyChanged(nameof(IsFilterDocs));
                 OnPropertyChanged(nameof(ItemCountText));
+                OnPropertyChanged(nameof(IsNoMatches));
                 ResetShuffleState();
                 RefreshPlaylistItems();
             }
@@ -414,6 +426,8 @@ public sealed class PlaylistViewModel : ViewModelBase
 
     /// <summary>True when filtering to unwatched/in-progress items (&lt;90%).</summary>
     public bool IsFilterUnwatched => _mediaFilter == PlaylistMediaFilter.Unwatched;
+    public bool IsFilterAudio => _mediaFilter == PlaylistMediaFilter.Audio;
+    public bool IsFilterDocs => _mediaFilter == PlaylistMediaFilter.Docs;
 
     /// <summary>Switches the active media category filter.</summary>
     public ICommand SetMediaFilterCommand { get; }
@@ -428,8 +442,20 @@ public sealed class PlaylistViewModel : ViewModelBase
 
     private bool HasActiveFilter => !string.IsNullOrWhiteSpace(_searchText) || _mediaFilter != PlaylistMediaFilter.All;
 
+    public bool IsNoMatches => HasActiveFilter && _playlist.Count > 0 && Items.Count == 0;
+
     /// <summary>Available sort options.</summary>
     public IReadOnlyList<SortMode> SortModes { get; } = Enum.GetValues<SortMode>();
+
+    public static string GetSortModeLabel(SortMode mode) => mode switch
+    {
+        SortMode.NameAsc => "Name (A–Z)", SortMode.NameDesc => "Name (Z–A)",
+        SortMode.SizeAsc => "Size (Smallest)", SortMode.SizeDesc => "Size (Largest)",
+        SortMode.DurationAsc => "Duration (Shortest)", SortMode.DurationDesc => "Duration (Longest)",
+        SortMode.ResolutionAsc => "Resolution (Lowest)", SortMode.ResolutionDesc => "Resolution (Highest)",
+        SortMode.Manual => "Manual Order", SortMode.DateModifiedDesc => "Date Modified (Newest)",
+        SortMode.DateModifiedAsc => "Date Modified (Oldest)", _ => mode.ToString()
+    };
 
     /// <summary>Toggles playlist shuffle.</summary>
     public ICommand ToggleShuffleCommand { get; }
@@ -448,6 +474,27 @@ public sealed class PlaylistViewModel : ViewModelBase
 
     /// <summary>Expands every currently grouped folder.</summary>
     public ICommand ExpandAllGroupsCommand { get; }
+    public ICommand LocatePlayingCommand { get; }
+
+    public void LocatePlaying()
+    {
+        var item = _playlist.CurrentItem;
+        if (item is null) return;
+        foreach (var key in _collapsedGroups.ToArray())
+        {
+            var path = key[(key.IndexOf('|') + 1)..];
+            if (IsPathAncestorOrEqual(path, item.FolderPath)) _collapsedGroups.Remove(key);
+        }
+        RefreshPlaylistItems();
+        ScrollToRowRequested?.Invoke(item);
+    }
+
+    private static bool IsPathAncestorOrEqual(string ancestor, string child)
+    {
+        if (string.Equals(ancestor, child, StringComparison.OrdinalIgnoreCase)) return true;
+        return child.StartsWith(ancestor.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+            child.StartsWith(ancestor.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
 
     public void CollapseAllGroups()
     {
@@ -769,6 +816,7 @@ public sealed class PlaylistViewModel : ViewModelBase
     /// <summary>Updates active playing row highlights across visible rows.</summary>
     public void SyncPlayingStates()
     {
+        var previousPath = _playingRow?.FilePath;
         EnsureRowIndexCurrent();
         var currentPath = _playlist.CurrentItem?.FilePath;
 
@@ -789,7 +837,19 @@ public sealed class PlaylistViewModel : ViewModelBase
         {
             SetPlayingForPath(currentPath, true);
             _playingRow = nextRow;
+            if (!string.Equals(previousPath, currentPath, StringComparison.OrdinalIgnoreCase))
+            {
+                ScrollToRowRequested?.Invoke(_playlist.CurrentItem!);
+            }
         }
+    }
+
+    /// <summary>Removes repeated paths while retaining the first occurrence and its order.</summary>
+    public int RemoveDuplicates()
+    {
+        var removed = _playlist.RemoveDuplicates();
+        if (removed > 0) RefreshPlaylistItems();
+        return removed;
     }
 
     /// <summary>Removes selected rows from the playlist using O(N) batch removal.</summary>
@@ -1265,6 +1325,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         using var scope = _perfLog?.Measure("playlist", "refresh_items");
         var descriptors = BuildDescriptors();
         ApplyDescriptors(descriptors);
+        OnPropertyChanged(nameof(IsNoMatches));
     }
 
     /// <summary>Builds sorted/grouped row descriptors on a worker thread without touching WPF UI objects.</summary>
@@ -1323,13 +1384,14 @@ public sealed class PlaylistViewModel : ViewModelBase
         string? ParentRootFolder);
 
     /// <summary>Saves the active playlist to an M3U8 file.</summary>
-    public void SavePlaylist(string m3uPath) =>
-        _playlistIo.SaveM3u(m3uPath, _playlist.Items.Select(i => i.FilePath));
+    public void SavePlaylist(string m3uPath) => _playlistIo.SaveM3u(m3uPath, _playlist.Items);
+    public void SaveSelectedPlaylist(string m3uPath, IEnumerable<string> paths) => _playlistIo.SaveM3u(m3uPath, paths);
 
     /// <summary>Loads an M3U/M3U8 playlist file.</summary>
     public void LoadPlaylist(string m3uPath)
     {
         var loadedPaths = _playlistIo.LoadM3u(m3uPath, verifyExists: false);
+        var missing = loadedPaths.Count(path => !File.Exists(path));
         var items = new List<PlaylistItem>(loadedPaths.Count);
         foreach (var path in loadedPaths)
         {
@@ -1341,6 +1403,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         }
 
         SetItems(items);
+        if (missing > 0) StatusMessage?.Invoke($"Loaded {items.Count} items ({missing} missing)");
     }
 
     /// <summary>
@@ -1393,7 +1456,8 @@ public sealed class PlaylistViewModel : ViewModelBase
                         var fi = new FileInfo(path);
                         if (fi.Exists)
                         {
-                            resolved[i] = new PlaylistItem(path, fi.Length);
+                            var item = new PlaylistItem(path, fi.Length) { LastModifiedUtc = fi.LastWriteTimeUtc };
+                            resolved[i] = item;
                         }
                     }
                 });
@@ -1431,6 +1495,8 @@ public sealed class PlaylistViewModel : ViewModelBase
             ResetUndoHistory();
             ResetShuffleState();
         }).ConfigureAwait(false);
+        var missingCount = _playlistIo.LoadM3u(m3uPath, verifyExists: false).Count(path => !File.Exists(path));
+        if (missingCount > 0) StatusMessage?.Invoke($"Loaded {preSorted.Count} items ({missingCount} missing)");
         if (!ct.IsCancellationRequested)
         {
             await RefreshPlaylistItemsAsync(ct).ConfigureAwait(false);
@@ -1460,8 +1526,9 @@ public sealed class PlaylistViewModel : ViewModelBase
                 continue;
             }
 
-            if (!hasFilter ||
-                (searchPath ? item.FilePath : item.FileName).Contains(query, StringComparison.OrdinalIgnoreCase))
+            var searchTarget = searchPath ? item.FilePath : item.FileName;
+            if (!hasFilter || query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .All(token => searchTarget.Contains(token, StringComparison.OrdinalIgnoreCase)))
             {
                 filtered.Add(item);
             }
@@ -1896,6 +1963,8 @@ public sealed class PlaylistViewModel : ViewModelBase
         PlaylistMediaFilter.Videos => item.Type == MediaType.Video,
         PlaylistMediaFilter.Images => item.Type == MediaType.Image,
         PlaylistMediaFilter.Unwatched => !watchProgress.TryGetValue(item.FilePath, out double progress) || progress < 0.90,
+        PlaylistMediaFilter.Audio => item.Type == MediaType.Audio,
+        PlaylistMediaFilter.Docs => item.Type == MediaType.Document,
         _ => true
     };
 

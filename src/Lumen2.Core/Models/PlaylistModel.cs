@@ -315,6 +315,18 @@ public sealed class PlaylistModel
         return removedCount;
     }
 
+    public int RemoveDuplicates()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var current = CurrentItem;
+        var originalCount = _items.Count;
+        _items.RemoveAll(item => !seen.Add(item.FilePath));
+        _pathIndexDirty = true;
+        _currentIndex = current is null ? (_items.Count > 0 ? 0 : -1) : IndexOfReference(current);
+        if (_currentIndex < 0 && _items.Count > 0) _currentIndex = 0;
+        return originalCount - _items.Count;
+    }
+
     /// <summary>
     /// Moves to the next item (wrapping around). Returns the new index, or -1 if empty.
     /// </summary>
@@ -372,6 +384,10 @@ public sealed class PlaylistModel
         }
 
         var snapshot = _items.ToList();
+        if (_sortMode == SortMode.Manual && !_groupByFolder && !_groupByParentFolder)
+        {
+            return;
+        }
         _items.Clear();
 
         var groupSortMode = _groupSortMode ?? _sortMode;
@@ -780,6 +796,11 @@ public sealed class PlaylistModel
                 .OrderBy(i => !i.ResolutionPixelCount.HasValue)
                 .ThenByDescending(i => i.ResolutionPixelCount ?? 0L)
                 .ThenBy(i => i.FileName, NaturalSortComparer.Instance),
+            SortMode.Manual => items,
+            SortMode.DateModifiedDesc => items.OrderBy(i => !i.LastModifiedUtc.HasValue)
+                .ThenByDescending(i => i.LastModifiedUtc).ThenBy(i => i.FileName, NaturalSortComparer.Instance),
+            SortMode.DateModifiedAsc => items.OrderBy(i => !i.LastModifiedUtc.HasValue)
+                .ThenBy(i => i.LastModifiedUtc).ThenBy(i => i.FileName, NaturalSortComparer.Instance),
             _ => items.OrderBy(i => i.FileName, NaturalSortComparer.Instance)
         };
     }

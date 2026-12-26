@@ -190,6 +190,9 @@ public sealed class KeyboardInputHandler
             case Key.Z:
                 _vm.Playlist.ExecuteUndo();
                 return true;
+            case Key.J:
+                _vm.Playlist.LocatePlayingCommand.Execute(null);
+                return true;
             case Key.O:
                 _vm.OpenFolderCommand.Execute(null);
                 return true;
@@ -198,6 +201,9 @@ public sealed class KeyboardInputHandler
                 return true;
             case Key.S:
                 _vm.SavePlaylistCommand.Execute(null);
+                return true;
+            case Key.Delete:
+                _vm.Playlist.RemoveSelected();
                 return true;
             case Key.L:
                 _vm.ToggleTranscriptDrawerCommand.Execute(null);
@@ -489,6 +495,11 @@ public sealed class KeyboardInputHandler
                 _vm.ShowShortcutsCommand.Execute(null);
                 return true;
             case Key.Delete:
+                if ((Keyboard.Modifiers & ModifierKeys.Control) != 0)
+                {
+                    _vm.Playlist.RemoveSelected();
+                    return true;
+                }
                 RecycleTargetSelection();
                 return true;
             default:

@@ -21,6 +21,9 @@ public sealed class PlaylistItem
     /// </summary>
     public double? Duration { get; set; }
 
+    /// <summary>Last filesystem modification time in UTC, when known.</summary>
+    public DateTime? LastModifiedUtc { get; set; }
+
     public int? PixelWidth { get; set; }
     public int? PixelHeight { get; set; }
 

@@ -5,6 +5,15 @@ namespace Lumen2.Tests.Core;
 
 public sealed class PlaylistSortingTests
 {
+    [Fact]
+    public void ManualSort_PreservesLoadedOrder()
+    {
+        var model = new PlaylistModel { GroupByFolder = false };
+        var items = new[] { Item("z.mp4", 1), Item("a.mp4", 2), Item("m.mp4", 3) };
+        model.SetSortMode(SortMode.Manual);
+        model.SetItems(items);
+        model.Items.Should().Equal(items);
+    }
     private static PlaylistItem Item(
         string name,
         long size,

@@ -9,6 +9,7 @@ namespace Lumen2.Services;
 public interface IPlaylistIoService
 {
     void SaveM3u(string filePath, IEnumerable<string> filePaths);
+    void SaveM3u(string filePath, IEnumerable<PlaylistItem> items);
     IReadOnlyList<string> LoadM3u(string filePath, bool verifyExists = true);
 }
 
@@ -24,9 +25,19 @@ public sealed class PlaylistIoService : IPlaylistIoService
     /// Writes <paramref name="filePaths"/> to an M3U/M3U8 file using UTF-8 encoding.
     /// </summary>
     public void SaveM3u(string filePath, IEnumerable<string> filePaths)
+        => SaveM3uCore(filePath, filePaths.Select(path => (path, (int?)null, (string?)null)));
+
+    public void SaveM3u(string filePath, IEnumerable<PlaylistItem> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        SaveM3uCore(filePath, items.Select(item =>
+            (item.FilePath, item.Duration is > 0 ? (int?)Math.Max(0, (int)Math.Round(item.Duration.Value)) : null, (string?)item.FileName)));
+    }
+
+    private static void SaveM3uCore(string filePath, IEnumerable<(string Path, int? Duration, string? Title)> entries)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
-        ArgumentNullException.ThrowIfNull(filePaths);
+        ArgumentNullException.ThrowIfNull(entries);
 
         string fullPlaylistPath = Path.GetFullPath(filePath);
         var dir = Path.GetDirectoryName(fullPlaylistPath);
@@ -35,15 +46,23 @@ public sealed class PlaylistIoService : IPlaylistIoService
             Directory.CreateDirectory(dir);
         }
 
-        using var writer = new StreamWriter(fullPlaylistPath, append: false, Utf8NoBom);
-        writer.WriteLine("#EXTM3U");
-        foreach (var path in filePaths)
+        string tempPath = Path.Combine(dir ?? Path.GetTempPath(), $".{Path.GetFileName(fullPlaylistPath)}.{Guid.NewGuid():N}.tmp");
+        using (var writer = new StreamWriter(tempPath, append: false, Utf8NoBom))
         {
-            if (!string.IsNullOrWhiteSpace(path))
+        writer.WriteLine("#EXTM3U");
+        foreach (var entry in entries)
+        {
+            if (!string.IsNullOrWhiteSpace(entry.Path))
             {
-                writer.WriteLine(path);
+                if (entry.Duration is { } seconds)
+                {
+                    writer.WriteLine($"#EXTINF:{seconds},{entry.Title ?? Path.GetFileName(entry.Path)}");
+                }
+                writer.WriteLine(entry.Path);
             }
         }
+        }
+        File.Move(tempPath, fullPlaylistPath, overwrite: true);
     }
 
     /// <summary>

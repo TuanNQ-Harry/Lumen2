@@ -646,7 +646,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     }
 
     /// <summary>Opens command-line or dropped files/folders and starts playback cleanly.</summary>
-    public async Task OpenPathsAsync(IEnumerable<string> rawPaths, bool autoplayFirst = true, CancellationToken ct = default)
+    public async Task OpenPathsAsync(IEnumerable<string> rawPaths, bool autoplayFirst = true, CancellationToken ct = default, bool append = false)
     {
         var paths = rawPaths
             .Where(p => !string.IsNullOrWhiteSpace(p))
@@ -777,7 +777,14 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             }
         }
 
-        Playlist.SetItems(collected);
+        if (append)
+        {
+            Playlist.AddItems(collected);
+        }
+        else
+        {
+            Playlist.SetItems(collected);
+        }
         ThumbnailGridRefreshRequested?.Invoke();
         StartPlaylistMetadataPipeline(folderPath: null);
         if (autoplayFirst && Playlist.Model.Count > 0)

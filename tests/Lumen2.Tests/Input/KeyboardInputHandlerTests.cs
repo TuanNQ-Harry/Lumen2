@@ -183,7 +183,7 @@ public sealed class KeyboardInputHandlerTests
 
                 headers.Should().Contain(h => h.Contains("Live", StringComparison.OrdinalIgnoreCase));
                 headers.Should().Contain(h => h.Contains("Playback Speed", StringComparison.OrdinalIgnoreCase));
-                headers.Should().NotContain(h => h.Contains("Duplicate", StringComparison.OrdinalIgnoreCase));
+                headers.Should().Contain(h => h.Contains("Duplicate", StringComparison.OrdinalIgnoreCase));
                 headers.Should().NotContain(h => h.Contains("Online", StringComparison.OrdinalIgnoreCase));
 
                 var liveSubmenu = videoMenu.Items.OfType<MenuItem>()

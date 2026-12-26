@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:views="clr-namespace:Lumen2.App.Views"
         xmlns:vm="clr-namespace:Lumen2.App.ViewModels"
+        xmlns:conv="clr-namespace:Lumen2.App.Converters"
         Title="{Binding WindowTitle}"
         Width="1280"
         Height="720"
@@ -16,6 +17,7 @@
 
     <Grid>
         <Grid.Resources>
+            <conv:SortModeLabelConverter x:Key="SortModeLabelConverter" />
             <DataTemplate x:Key="PlaylistGroupHeaderTemplate">
                 <Button Command="{Binding ToggleExpandCommand}" ToolTip="{Binding GroupSummaryTooltip}" Background="{StaticResource BgTertiaryBrush}" BorderThickness="0" HorizontalContentAlignment="Stretch" Margin="{Binding RowIndentMargin}" Padding="8,5">
                     <DockPanel LastChildFill="True">
@@ -296,12 +298,13 @@
                         <StackPanel>
                             <DockPanel LastChildFill="True" Margin="0,0,0,8">
                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                    <Button Style="{StaticResource IconButtonStyle}" Content="&#xE81E;" ToolTip="Locate Playing (Ctrl+J)" Command="{Binding Playlist.LocatePlayingCommand}" />
                                     <ToggleButton Style="{StaticResource IconToggleButtonStyle}"
                                                   Content="&#xE8B1;"
                                                   ToolTip="Shuffle Playlist"
                                                   IsChecked="{Binding Playlist.IsShuffled, Mode=TwoWay}" />
                                     <Button Style="{StaticResource IconButtonStyle}"
-                                            Content="&#xE8EE;"
+                                             Content="{Binding Playlist.RepeatGlyph}"
                                             ToolTip="{Binding Playlist.RepeatModeLabel}"
                                             Command="{Binding Playlist.CycleRepeatCommand}" />
                                     <ToggleButton Style="{StaticResource IconToggleButtonStyle}"
@@ -336,29 +339,29 @@
                                            VerticalAlignment="Center" />
                             </DockPanel>
 
-                            <!-- Ungrouped: Search + Single File Sort Row -->
+                             <DockPanel Margin="0,0,0,6">
+                                 <Button DockPanel.Dock="Right" Content="×" Padding="6,0" FontSize="16" Click="ClearPlaylistSearch_Click" />
+                                 <TextBox x:Name="PlaylistSearchBox" Text="{Binding Playlist.SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" ToolTip="Filter playlist by filename or path" />
+                             </DockPanel>
+
+                             <!-- Ungrouped: Single File Sort Row -->
                             <Grid Margin="0,0,0,6"
                                   Visibility="{Binding Playlist.IsGrouped, Converter={StaticResource BoolToVisibilityConverter}, ConverterParameter=Invert}">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <TextBox Grid.Column="0"
-                                         Text="{Binding Playlist.SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                         ToolTip="Filter playlist by filename or path"
-                                         Margin="0,0,6,0" />
                                 <ComboBox Grid.Column="1"
                                           Width="112"
                                           ItemsSource="{Binding Playlist.SortModes}"
                                           SelectedItem="{Binding Playlist.SortMode, Mode=TwoWay}"
-                                          ToolTip="File sort order" />
+                                           ToolTip="File sort order">
+                                     <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Converter={StaticResource SortModeLabelConverter}}" /></DataTemplate></ComboBox.ItemTemplate>
+                                 </ComboBox>
                             </Grid>
 
                             <!-- Grouped: Full Search + Independent Group & File Sort Controls -->
                             <StackPanel Visibility="{Binding Playlist.IsGrouped, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <TextBox Text="{Binding Playlist.SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                         ToolTip="Filter playlist by filename or path"
-                                         Margin="0,0,0,5" />
                                 <Grid Margin="0,0,0,6">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -386,7 +389,9 @@
                                         <ComboBox ItemsSource="{Binding Playlist.SortModes}"
                                                   SelectedItem="{Binding Playlist.SortMode, Mode=TwoWay}"
                                                   FontSize="11.5"
-                                                  ToolTip="Sort files inside each folder" />
+                                                   ToolTip="Sort files inside each folder">
+                                             <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Converter={StaticResource SortModeLabelConverter}}" /></DataTemplate></ComboBox.ItemTemplate>
+                                         </ComboBox>
                                     </DockPanel>
                                 </Grid>
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,4">
@@ -397,7 +402,7 @@
                                 </StackPanel>
                             </StackPanel>
 
-                            <UniformGrid Columns="4">
+                             <UniformGrid Columns="6">
                                 <ToggleButton Content="All"
                                               FontSize="11"
                                               Padding="4,3"
@@ -425,6 +430,8 @@
                                               IsChecked="{Binding Playlist.IsFilterUnwatched, Mode=OneWay}"
                                               Command="{Binding Playlist.SetMediaFilterCommand}"
                                               CommandParameter="Unwatched" />
+                                 <ToggleButton Content="Audio" IsChecked="{Binding Playlist.IsFilterAudio, Mode=OneWay}" Command="{Binding Playlist.SetMediaFilterCommand}" CommandParameter="Audio" />
+                                 <ToggleButton Content="Docs" IsChecked="{Binding Playlist.IsFilterDocs, Mode=OneWay}" Command="{Binding Playlist.SetMediaFilterCommand}" CommandParameter="Docs" />
                             </UniformGrid>
                         </StackPanel>
                     </Border>
@@ -529,6 +536,11 @@
                                                                VerticalAlignment="Center"
                                                                Margin="0,0,6,0"
                                                                Visibility="{Binding DurationText, Converter={StaticResource NotNullToVisibilityConverter}}" />
+                                                     <TextBlock Text="{Binding ResolutionText}"
+                                                                Foreground="{StaticResource TextSecondaryBrush}"
+                                                                FontSize="10.5"
+                                                                Margin="0,0,6,0"
+                                                                Visibility="{Binding ResolutionText, Converter={StaticResource NotNullToVisibilityConverter}}" />
                                                     <TextBlock Text="{Binding SizeText}"
                                                                Foreground="{StaticResource TextMutedBrush}"
                                                                FontSize="11"
@@ -555,6 +567,9 @@
                             </DataTemplate>
                         </ListBox.ItemTemplate>
                     </ListBox>
+                     <TextBlock Grid.Row="2" Text="No matches" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                Foreground="{StaticResource TextSecondaryBrush}" FontSize="13"
+                                Visibility="{Binding Playlist.IsNoMatches, Converter={StaticResource BoolToVisibilityConverter}}" />
                 </Grid>
             </Border>
 
