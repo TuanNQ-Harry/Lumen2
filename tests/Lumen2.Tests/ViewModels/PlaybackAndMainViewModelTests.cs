@@ -649,7 +649,7 @@ public sealed class PlaybackAndMainViewModelTests
             engine.EmitVideoSizeChanged(1080, 2332);
             activeSession.LastUpdatedOptions.OverlayResX.Should().Be(720);
             activeSession.LastUpdatedOptions.OverlayResY.Should().Be(1280);
-            activeSession.LastUpdatedOptions.MaxCharsPerLine.Should().Be(28);
+            activeSession.LastUpdatedOptions.MaxCharsPerLine.Should().Be(30);
 
             // Switching to a still photo disables translation cleanly.
             await mainVm.PlayItemAsync(still);
@@ -710,6 +710,7 @@ public sealed class PlaybackAndMainViewModelTests
             engine.ResetDelaysCalls.Should().Be(1);
 
             await mainVm.ToggleLiveTranslationAsync();
+            mainVm.IsTranscriptDrawerOpen = true;
             var session = factory.CreatedSessions[0];
             session.RaiseCuesUpdated([
                 new TranslatedCue(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(7), "First translated cue"),

@@ -129,6 +129,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private bool _translationEnhancedAudio;
     private int _translationTimingOffsetMs;
     private string _translationGlossaryPrompt = string.Empty;
+    private bool _translationShowBilingualOverlay;
     private TranslationInputMode _translationInputMode = TranslationInputMode.SpeechWhisper;
     private string _translationSourceLanguage = TranslationLanguages.DefaultSourceCode;
     private string _translationTargetLanguage = TranslationLanguages.DefaultTargetCode;
@@ -232,7 +233,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
 
     /// <summary>Suggested subtitle font families (user can also enter any installed font name).</summary>
     public IReadOnlyList<string> SubtitleFontSuggestions { get; } =
-        [string.Empty, "Segoe UI", "Arial", "Microsoft YaHei UI", "Noto Sans"];
+        [string.Empty, "Segoe UI", "Microsoft YaHei UI", "Yu Gothic UI", "Malgun Gothic", "Leelawadee UI", "Arial", "Noto Sans"];
 
     /// <summary>Common subtitle color hex presets (#AARRGGBB).</summary>
     public IReadOnlyList<string> SubtitleColorPresets { get; } =
@@ -564,6 +565,16 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             {
                 _configService.Update(cfg => cfg.TranslationGlossaryPrompt = normalized);
             }
+        }
+    }
+
+    public bool TranslationShowBilingualOverlay
+    {
+        get => _translationShowBilingualOverlay;
+        set
+        {
+            if (SetField(ref _translationShowBilingualOverlay, value) && !_isUpdatingFromConfig)
+                _configService.Update(cfg => cfg.TranslationShowBilingualOverlay = value);
         }
     }
 
@@ -1130,6 +1141,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             cfg.TranslationEnhancedAudio = TranslationEnhancedAudio;
             cfg.TranslationTimingOffsetMs = TranslationTimingOffsetMs;
             cfg.TranslationGlossaryPrompt = TranslationGlossaryPrompt;
+            cfg.TranslationShowBilingualOverlay = TranslationShowBilingualOverlay;
             cfg.TranslationInputMode = TranslationInputMode;
             cfg.TranslationSourceLanguage = TranslationSourceLanguage;
             cfg.TranslationTargetLanguage = TranslationTargetLanguage;
@@ -1177,6 +1189,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             TranslationEnhancedAudio = snapshot.TranslationEnhancedAudio;
             TranslationTimingOffsetMs = snapshot.TranslationTimingOffsetMs;
             TranslationGlossaryPrompt = snapshot.TranslationGlossaryPrompt ?? string.Empty;
+            TranslationShowBilingualOverlay = snapshot.TranslationShowBilingualOverlay;
             TranslationInputMode = snapshot.TranslationInputMode;
             TranslationSourceLanguage = snapshot.TranslationSourceLanguage;
             TranslationTargetLanguage = snapshot.TranslationTargetLanguage;

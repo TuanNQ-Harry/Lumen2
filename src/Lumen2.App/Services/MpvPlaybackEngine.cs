@@ -18,6 +18,7 @@ public interface IMediaPlaybackEngine : ISubtitleOverlayTarget, IDisposable
 
     /// <summary>Raised after a seek completes.</summary>
     event Action? SeekOccurred;
+    event Action? PlaybackRestarted { add { } remove { } }
 
     /// <summary>Raised periodically as playback position advances (seconds).</summary>
     event Action<double>? TimePositionChanged;
@@ -105,6 +106,7 @@ public interface IMediaPlaybackEngine : ISubtitleOverlayTarget, IDisposable
 
     /// <summary>Applies OSD subtitle font size, family, and color.</summary>
     void ApplySubtitleStyle(int fontSize = 0, string? fontName = null, string? color = null);
+    void SetSubtitleVisibility(bool visible) { }
 
     /// <summary>Sets A-B loop points (null clears).</summary>
     void SetABLoop(double? startSeconds, double? endSeconds);
@@ -161,6 +163,7 @@ public sealed class MpvPlaybackEngine : IMediaPlaybackEngine
         _player.FileLoaded += () => FileLoaded?.Invoke();
         _player.FileEnded += (reason, err) => FileEnded?.Invoke(reason, err);
         _player.SeekOccurred += () => SeekOccurred?.Invoke();
+        _player.PlaybackRestarted += () => PlaybackRestarted?.Invoke();
         _player.TimePositionChanged += pos => TimePositionChanged?.Invoke(pos);
         _player.DurationChanged += dur => DurationChanged?.Invoke(dur);
         _player.VolumeChanged += vol => VolumeChanged?.Invoke(vol);
@@ -199,6 +202,8 @@ public sealed class MpvPlaybackEngine : IMediaPlaybackEngine
 
     /// <inheritdoc />
     public event Action? SeekOccurred;
+
+    public event Action? PlaybackRestarted;
 
     /// <inheritdoc />
     public event Action<double>? TimePositionChanged;
@@ -302,6 +307,8 @@ public sealed class MpvPlaybackEngine : IMediaPlaybackEngine
     /// <inheritdoc />
     public void ApplySubtitleStyle(int fontSize = 0, string? fontName = null, string? color = null) =>
         _player.ApplySubtitleStyle(fontSize, fontName, color);
+
+    public void SetSubtitleVisibility(bool visible) => _player.SetSubtitleVisibility(visible);
 
     /// <inheritdoc />
     public void SetABLoop(double? startSeconds, double? endSeconds) => _player.SetABLoop(startSeconds, endSeconds);

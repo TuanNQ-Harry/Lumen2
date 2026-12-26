@@ -12,6 +12,8 @@ public sealed class VideoHwndHost : HwndHost
     private const int WmLButtonDblClk = 0x0203;
     private const int WmMouseWheel = 0x020A;
     private const int WmXButtonDown = 0x020B;
+    private const int WmRButtonUp = 0x0205;
+    private const int WmContextMenu = 0x007B;
     private const int HtClient = 1;
     private const int MkControl = 0x0008;
     private const int WsChild = 0x40000000;
@@ -50,6 +52,7 @@ public sealed class VideoHwndHost : HwndHost
 
     /// <summary>Raised when mouse side back/forward X-buttons are clicked over the native video surface (1=Back, 2=Forward).</summary>
     public event Action<int>? XButtonPressed;
+    public event Action? RightClicked;
 
     [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
@@ -168,6 +171,12 @@ public sealed class VideoHwndHost : HwndHost
                 handled = true;
                 return (IntPtr)1;
             }
+        }
+        else if (msg is WmRButtonUp or WmContextMenu)
+        {
+            _ = Dispatcher.BeginInvoke(() => RightClicked?.Invoke());
+            handled = true;
+            return IntPtr.Zero;
         }
 
         return base.WndProc(hwnd, msg, wParam, lParam, ref handled);

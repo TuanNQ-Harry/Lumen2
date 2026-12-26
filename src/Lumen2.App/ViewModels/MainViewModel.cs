@@ -20,7 +20,10 @@ namespace Lumen2.App.ViewModels;
 /// <param name="TimeLabel">Formatted timestamp string (<c>mm:ss</c> or <c>h:mm:ss</c>).</param>
 /// <param name="Text">Translated subtitle text in the active output language.</param>
 /// <param name="SourceText">Optional Stage-1 original or pivot line when bilingual Stage-2 translation runs.</param>
-public sealed record LiveTranscriptEntry(TimeSpan Start, string TimeLabel, string Text, string? SourceText = null);
+public sealed record LiveTranscriptEntry(TimeSpan Start, TimeSpan End, string TimeLabel, string Text, string? SourceText = null)
+{
+    public bool IsActive { get; init; }
+}
 
 /// <summary>Top-level application coordinator linking folder browsing, playlist, libmpv playback, and live ZH-to-EN translation.</summary>
 public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
@@ -96,6 +99,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private string _activeTranslationLlmKey = string.Empty;
     private string? _secondaryTranslationWarning;
     private bool _isTranscriptDrawerOpen;
+    private IReadOnlyList<LiveTranscriptEntry> _pendingTranscriptSnapshot = [];
+    private bool _followTranscript = true;
     private WhisperActiveRuntime _activeTranslationRuntime = WhisperActiveRuntime.Unknown;
     private double? _pendingResumePositionSeconds;
     private bool _suppressGroupingRescan;
@@ -194,6 +199,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ToggleLiveTranslationCommand = new RelayCommand(() => _ = ToggleLiveTranslationAsync());
         ToggleTranscriptDrawerCommand = new RelayCommand(() => IsTranscriptDrawerOpen = !IsTranscriptDrawerOpen);
         CopyTranscriptCommand = new RelayCommand(CopyTranscriptToClipboard);
+        ExportTranscriptCommand = new RelayCommand(ExportTranscript);
         LoadPlaylistCommand = new RelayCommand(() => LoadPlaylistRequested?.Invoke());
         SavePlaylistCommand = new RelayCommand(() => SavePlaylistRequested?.Invoke());
         ShowShortcutsCommand = new RelayCommand(() => ShortcutsRequested?.Invoke());
@@ -263,7 +269,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     public FolderTreeViewModel FolderTree { get; }
 
     /// <summary>Live translated cues shown in the interactive transcript drawer.</summary>
-    public ObservableCollection<LiveTranscriptEntry> LiveTranscriptCues { get; } = [];
+    public BulkObservableCollection<LiveTranscriptEntry> LiveTranscriptCues { get; } = [];
 
     /// <summary>Opens one or more media or PDF files directly via file dialog.</summary>
     public ICommand OpenFileCommand { get; }
@@ -312,6 +318,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Copies currently buffered live translation lines to the system clipboard.</summary>
     public ICommand CopyTranscriptCommand { get; }
+
+    public ICommand ExportTranscriptCommand { get; }
 
     /// <summary>Prompts to load a saved M3U/M3U8 playlist file.</summary>
     public ICommand LoadPlaylistCommand { get; }
@@ -552,7 +560,33 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     public bool IsTranscriptDrawerOpen
     {
         get => _isTranscriptDrawerOpen;
-        set => SetField(ref _isTranscriptDrawerOpen, value);
+        set
+        {
+            if (SetField(ref _isTranscriptDrawerOpen, value) && value && _pendingTranscriptSnapshot.Count > 0)
+            {
+                LiveTranscriptCues.ReplaceAll(_pendingTranscriptSnapshot);
+                _pendingTranscriptSnapshot = [];
+            }
+        }
+    }
+
+    public bool FollowTranscript
+    {
+        get => _followTranscript;
+        set => SetField(ref _followTranscript, value);
+    }
+
+    public int ActiveTranscriptIndex
+    {
+        get
+        {
+            for (int i = 0; i < LiveTranscriptCues.Count; i++)
+            {
+                var cue = LiveTranscriptCues[i];
+                if (Playback.Position >= cue.Start.TotalSeconds && Playback.Position < cue.End.TotalSeconds) return i;
+            }
+            return -1;
+        }
     }
 
     /// <summary>Badge text shown beside the Live Translate button ("Off", "Translating (Vulkan)", "Translating (CPU)", etc.).</summary>
@@ -1193,6 +1227,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             }
 
             _translationSession = session;
+            Playback.Engine.SetSubtitleVisibility(false);
             _activeTranslationModel = cfg.TranslationModel;
             _activeTranslationUseVulkan = cfg.TranslationUseVulkan;
             _activeTranslationAudioStreamIndex = audioStreamIndex;
@@ -1371,9 +1406,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             session.SecondaryStatusChanged -= OnSecondaryTranslationStatusChanged;
         }
 
-        if (!preserveErrorState)
+        if (!preserveErrorState && Playback.IsInitialized)
         {
-            UiDispatcher.Post(_uiDispatch, () => LiveTranscriptCues.Clear());
+            Playback.Engine.SetSubtitleVisibility(true);
         }
 
         return session;
@@ -2099,7 +2134,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         bool isUltraTallPortrait = isPortrait && (double)h / w >= 1.9;
         int resX = isPortrait ? 720 : 1280;
         int resY = isPortrait ? 1280 : 720;
-        int maxChars = isUltraTallPortrait ? 28 : (isPortrait ? 30 : 42);
         int defaultFontSize = isPortrait ? 38 : 42;
         var (sourceLang, targetLang, _, translateToEnglish) = WhisperLiveTranslationSessionFactory.ResolveTranslationRouting(cfg);
         bool stage1IsNative = !translateToEnglish;
@@ -2113,14 +2147,14 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             LookaheadBuffer = TimeSpan.FromSeconds(Math.Clamp(cfg.TranslationLookaheadSeconds, 5, 60)),
             FontSize = cfg.SubFontSize > 0 ? cfg.SubFontSize : defaultFontSize,
             SubColor = cfg.SubColor,
-            SubFontName = cfg.SubFontName,
+            SubFontName = string.IsNullOrWhiteSpace(cfg.SubFontName) ? SubtitleTextCleaner.GetDefaultSubtitleFont(targetLang) : cfg.SubFontName,
             SubPositionTop = cfg.SubPositionTop,
             SubBackgroundBox = cfg.SubBackgroundBox,
             SubMarginVertical = Math.Clamp(cfg.SubMarginVertical, 0, 300),
             TimingOffset = TimeSpan.FromMilliseconds(Math.Clamp(cfg.TranslationTimingOffsetMs, -5000, 5000)),
             OverlayResX = resX,
             OverlayResY = resY,
-            MaxCharsPerLine = maxChars,
+            MaxCharsPerLine = SubtitleTextCleaner.ComputeDynamicColumnBudget(resX, cfg.SubFontSize > 0 ? cfg.SubFontSize : defaultFontSize, targetLang),
             AudioStreamIndex = _activeTranslationAudioStreamIndex,
             SpeechFilter = cfg.TranslationSpeechFilter,
             EnhancedVoiceFilter = cfg.TranslationEnhancedAudio,
@@ -2128,7 +2162,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             SourceLanguage = sourceLang,
             TargetLanguage = targetLang,
             Stage1IsNativeTranscript = stage1IsNative,
-            GlossaryPrompt = cfg.TranslationGlossaryPrompt
+            GlossaryPrompt = cfg.TranslationGlossaryPrompt,
+            ShowBilingualOverlay = cfg.TranslationShowBilingualOverlay
         };
     }
 
@@ -2161,7 +2196,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         double seconds = Math.Max(0, start.TotalSeconds);
         Playback.SeekTo(seconds);
-        _translationSession?.OnSeeked(TimeSpan.FromSeconds(seconds));
     }
 
     /// <summary>Formats all currently buffered transcript cues into plain copyable timestamped lines.</summary>
@@ -2179,6 +2213,39 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         return sb.ToString().TrimEnd();
+    }
+
+    public string BuildTranscriptSrt()
+    {
+        var sb = new StringBuilder();
+        int index = 1;
+        foreach (var entry in LiveTranscriptCues)
+        {
+            sb.AppendLine(index++.ToString(CultureInfo.InvariantCulture));
+            sb.AppendLine($"{FormatSrtTime(entry.Start)} --> {FormatSrtTime(entry.End)}");
+            sb.AppendLine(entry.Text.Replace("\\N", Environment.NewLine, StringComparison.Ordinal));
+            sb.AppendLine();
+        }
+        return sb.ToString();
+    }
+
+    private static string FormatSrtTime(TimeSpan value) => value.ToString(@"hh\:mm\:ss\,fff", CultureInfo.InvariantCulture);
+
+    private void ExportTranscript()
+    {
+        var dialog = new SaveFileDialog { Filter = "SubRip (*.srt)|*.srt|ASS subtitles (*.ass)|*.ass", FileName = "transcript.srt" };
+        if (dialog.ShowDialog() != true) return;
+        string content = Path.GetExtension(dialog.FileName).Equals(".ass", StringComparison.OrdinalIgnoreCase)
+            ? BuildTranscriptAss() : BuildTranscriptSrt();
+        File.WriteAllText(dialog.FileName, content, Encoding.UTF8);
+    }
+
+    private string BuildTranscriptAss()
+    {
+        var sb = new StringBuilder("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Text\n");
+        foreach (var entry in LiveTranscriptCues)
+            sb.Append("Dialogue: 0,").Append(entry.Start.ToString(@"h\:mm\:ss\.ff", CultureInfo.InvariantCulture)).Append(',').Append(entry.End.ToString(@"h\:mm\:ss\.ff", CultureInfo.InvariantCulture)).Append(",Default,,").AppendLine(entry.Text);
+        return sb.ToString();
     }
 
     /// <summary>Copies currently buffered transcript text to the Windows clipboard safely.</summary>
@@ -2255,11 +2322,20 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ShowOsd(string.Create(CultureInfo.InvariantCulture, $"Live Subtitle Sync: {next / 1000.0:+0.0;-0.0;0.0}s"));
     }
 
+    public void ResetLiveTranslationTimingOffset() => _configService.Update(c => c.TranslationTimingOffsetMs = 0);
+
+    public void AdjustLiveTranslationFontSize(int delta)
+    {
+        int next = Math.Clamp(_configService.GetSnapshot().SubFontSize + delta, 0, 96);
+        _configService.Update(c => c.SubFontSize = next);
+    }
+
     /// <summary>Adjusts vertical subtitle margin offset in pixels (<c>0..300</c>).</summary>
     public void AdjustSubtitleVerticalMargin(int deltaPx)
     {
         int current = _configService.GetSnapshot().SubMarginVertical;
-        int next = Math.Clamp(current + deltaPx, 0, 300);
+        bool top = _configService.GetSnapshot().SubPositionTop;
+        int next = Math.Clamp(current + (top ? -deltaPx : deltaPx), 0, 300);
         _configService.Update(c => c.SubMarginVertical = next);
         ShowOsd(string.Create(CultureInfo.InvariantCulture, $"Subtitle Vertical Margin: {next} px"));
     }
@@ -2272,18 +2348,23 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     private void UpdateLiveTranscript(IReadOnlyList<TranslatedCue> cues)
     {
+        var snapshot = cues.Select(cue =>
+        {
+            string timeLabel = DisplayFormatHelper.FormatDuration(cue.Start.TotalSeconds);
+            string? sourceText = !string.IsNullOrWhiteSpace(cue.RawChineseText) &&
+                                 !string.Equals(cue.RawChineseText, cue.EnglishText, StringComparison.Ordinal)
+                ? cue.RawChineseText : null;
+            return new LiveTranscriptEntry(cue.Start, cue.End, timeLabel, cue.EnglishText, sourceText)
+            { IsActive = Playback.Position >= cue.Start.TotalSeconds && Playback.Position < cue.End.TotalSeconds };
+        }).ToArray();
+        if (!IsTranscriptDrawerOpen)
+        {
+            _pendingTranscriptSnapshot = snapshot;
+            return;
+        }
         UiDispatcher.Post(_uiDispatch, () =>
         {
-            LiveTranscriptCues.Clear();
-            foreach (var cue in cues)
-            {
-                string timeLabel = DisplayFormatHelper.FormatDuration(cue.Start.TotalSeconds);
-                string? sourceText = !string.IsNullOrWhiteSpace(cue.RawChineseText) &&
-                                     !string.Equals(cue.RawChineseText, cue.EnglishText, StringComparison.Ordinal)
-                    ? cue.RawChineseText
-                    : null;
-                LiveTranscriptCues.Add(new LiveTranscriptEntry(cue.Start, timeLabel, cue.EnglishText, sourceText));
-            }
+            LiveTranscriptCues.ReplaceAll(snapshot);
         });
     }
 
@@ -2322,7 +2403,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             var cacheNote = metrics.CacheHitOnLastSeek ? " (seek cache hit)" : string.Empty;
             var summary = string.Create(
                 CultureInfo.InvariantCulture,
-                $"{runtimeLabel} active \u2022 Cached {startStr}-{endStr} ({metrics.CachedSegmentCount} sec){timingPart}{cacheNote}");
+                $"{runtimeLabel} active \u2022 Cached {startStr}-{endStr} ({metrics.CachedSegmentCount} seg){timingPart}{cacheNote}");
             SetLiveTranslationStatsTooltip(summary);
         }
 

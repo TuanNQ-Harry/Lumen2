@@ -74,6 +74,7 @@ public sealed class AppConfig
     public bool TranslationEnhancedAudio { get; set; } = false;
     public int TranslationTimingOffsetMs { get; set; } = 0;
     public string TranslationGlossaryPrompt { get; set; } = string.Empty;
+    public bool TranslationShowBilingualOverlay { get; set; } = false;
 
     /// <summary>
     /// Returns a deep copy of this configuration with normalized favorite slots.

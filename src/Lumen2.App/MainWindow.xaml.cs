@@ -80,6 +80,12 @@ public partial class MainWindow : Window
         VideoHost.MouseWheelScrolled += OnVideoSurfaceWheel;
         VideoHost.PointerMoved += OnFullscreenPointerActivity;
         VideoHost.DoubleClicked += () => _vm.ToggleFullscreenCommand.Execute(null);
+        VideoHost.RightClicked += () =>
+        {
+            var menu = _contextMenuHandler.BuildVideoContextMenu();
+            menu.PlacementTarget = VideoHostBorder;
+            menu.IsOpen = true;
+        };
         PreviewMouseMove += (_, _) => OnFullscreenPointerActivity();
         VideoHost.XButtonPressed += button =>
         {
@@ -595,6 +601,8 @@ public partial class MainWindow : Window
         };
         slider.SetBinding(RangeBase.MaximumProperty, new Binding("Playback.Duration") { Mode = BindingMode.OneWay });
         slider.SetBinding(RangeBase.ValueProperty, new Binding("Playback.Position") { Mode = BindingMode.TwoWay });
+        slider.PreviewMouseLeftButtonDown += (_, _) => _vm.Playback.BeginSeekDrag();
+        slider.PreviewMouseLeftButtonUp += (_, _) => _vm.Playback.EndSeekDrag(slider.Value);
         row.Children.Add(slider);
 
         panel.Child = row;

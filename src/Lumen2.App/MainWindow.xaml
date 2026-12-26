@@ -560,7 +560,7 @@
                                         FontSize="11"
                                         Padding="8,3"
                                         Margin="0,0,4,0"
-                                        ToolTip="Copy buffered English transcript lines"
+                                        ToolTip="Copy buffered translated transcript lines"
                                         Command="{Binding CopyTranscriptCommand}" />
                                 <Button Style="{StaticResource IconButtonStyle}"
                                         Content="&#xE711;"
@@ -572,12 +572,15 @@
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}"
                                        VerticalAlignment="Center" />
+                            <CheckBox Content="Follow" IsChecked="{Binding FollowTranscript}" Margin="8,0,0,0" VerticalAlignment="Center" />
                         </DockPanel>
                     </Border>
 
                     <ListBox Grid.Row="1"
                              Padding="4"
                              ItemsSource="{Binding LiveTranscriptCues}"
+                             VirtualizingPanel.IsVirtualizing="True"
+                             VirtualizingPanel.VirtualizationMode="Recycling"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <ListBox.ItemTemplate>
                             <DataTemplate DataType="{x:Type vm:LiveTranscriptEntry}">

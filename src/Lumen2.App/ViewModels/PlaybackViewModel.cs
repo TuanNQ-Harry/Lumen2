@@ -41,6 +41,7 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
     private bool _isCroppedFill;
     private bool _isDialogueNormalized;
     private string _currentMediaPath = string.Empty;
+    private (PerformanceProfile Profile, int Size, string Name, string Color, bool Top, bool Box, int Margin)? _lastSubtitleConfig;
 
     /// <summary>Creates a PlaybackViewModel backed by <paramref name="engine"/> and shared <paramref name="configService"/>.</summary>
     public PlaybackViewModel(
@@ -663,16 +664,13 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
 
         _engine.SeekOccurred += () => Dispatch(() =>
         {
+            // MPV_EVENT_SEEK is only the seek request; completion is published by PlaybackRestarted.
+        });
+        _engine.PlaybackRestarted += () => Dispatch(() =>
+        {
             var pos = _engine.IsInitialized ? _engine.GetPropertyDouble("time-pos") : Position;
-            if (!double.IsNaN(pos) && pos >= 0)
-            {
-                SetPositionFromEngine(pos);
-                SeekCompleted?.Invoke(pos);
-            }
-            else
-            {
-                SeekCompleted?.Invoke(Position);
-            }
+            if (double.IsFinite(pos) && pos >= 0) SetPositionFromEngine(pos);
+            SeekCompleted?.Invoke(double.IsFinite(pos) && pos >= 0 ? pos : Position);
         });
 
         _engine.FileEnded += (reason, _) => Dispatch(() =>
@@ -704,8 +702,11 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        _engine.ApplyPerformanceProfile(cfg.PlaybackProfile);
-        ApplyConfiguredSubtitleStyle(cfg);
+        var style = (cfg.PlaybackProfile, cfg.SubFontSize, cfg.SubFontName ?? string.Empty, cfg.SubColor ?? string.Empty, cfg.SubPositionTop, cfg.SubBackgroundBox, cfg.SubMarginVertical);
+        if (_lastSubtitleConfig is not { Profile: var oldProfile } || oldProfile != cfg.PlaybackProfile)
+            _engine.ApplyPerformanceProfile(cfg.PlaybackProfile);
+        if (_lastSubtitleConfig != style) ApplyConfiguredSubtitleStyle(cfg);
+        _lastSubtitleConfig = style;
         if (_isDialogueNormalized != cfg.DialogueNormalize)
         {
             _isDialogueNormalized = cfg.DialogueNormalize;

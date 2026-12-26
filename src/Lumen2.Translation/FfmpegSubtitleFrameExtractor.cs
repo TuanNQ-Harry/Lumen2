@@ -10,7 +10,7 @@ namespace Lumen2.Translation;
 public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
 {
     public const int TargetFrameWidth = 960;
-    public const int TargetFrameHeight = 540;
+    public const int TargetFrameHeight = 192;
     public const double DefaultSampleFps = 2.0;
 
     private readonly Lazy<string?> _ffmpegPath;

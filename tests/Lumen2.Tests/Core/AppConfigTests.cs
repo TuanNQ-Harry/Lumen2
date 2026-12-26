@@ -112,7 +112,8 @@ public sealed class AppConfigTests
             nameof(AppConfig.TranslationPivotMode),
             nameof(AppConfig.TranslationLlmEndpoint),
             nameof(AppConfig.TranslationLlmModel),
-            nameof(AppConfig.TranslationLlmKey)
+            nameof(AppConfig.TranslationLlmKey),
+            nameof(AppConfig.TranslationShowBilingualOverlay)
         });
     }
 

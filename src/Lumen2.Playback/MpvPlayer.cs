@@ -374,20 +374,9 @@ public sealed class MpvPlayer : IDisposable
         IntPtr handle = AcquireHandleOrThrow();
         try
         {
-            if (fontSize > 0)
-            {
-                SetPropertyCore(handle, "sub-font-size", fontSize.ToString(CultureInfo.InvariantCulture));
-            }
-
-            if (!string.IsNullOrEmpty(fontName))
-            {
-                SetPropertyCore(handle, "sub-font", fontName);
-            }
-
-            if (!string.IsNullOrEmpty(color))
-            {
-                SetPropertyCore(handle, "sub-color", color);
-            }
+            SetPropertyCore(handle, "sub-font-size", (fontSize > 0 ? fontSize : 55).ToString(CultureInfo.InvariantCulture));
+            SetPropertyCore(handle, "sub-font", fontName ?? string.Empty);
+            SetPropertyCore(handle, "sub-color", string.IsNullOrWhiteSpace(color) ? "#FFFFFFFF" : color);
         }
         finally
         {
@@ -457,6 +446,8 @@ public sealed class MpvPlayer : IDisposable
     /// <summary>Selects a specific subtitle track by 1-based libmpv <c>sid</c>, or disables subtitles when <paramref name="trackId"/> &lt;= 0.</summary>
     public void SelectSubtitleTrack(long trackId) =>
         SetPropertyWithLease("sid", trackId <= 0 ? "no" : trackId.ToString(CultureInfo.InvariantCulture));
+
+    public void SetSubtitleVisibility(bool visible) => SetPropertyWithLease("sub-visibility", visible ? "yes" : "no");
 
     /// <summary>Enumerates all tracks reported by libmpv <c>track-list</c>.</summary>
     public IReadOnlyList<Lumen2.Core.Models.MediaTrackInfo> GetMediaTracks()

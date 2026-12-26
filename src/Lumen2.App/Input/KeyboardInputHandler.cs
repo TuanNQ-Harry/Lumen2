@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using Lumen2.App.ViewModels;
 using Lumen2.App.Views;
@@ -29,7 +30,9 @@ public sealed class KeyboardInputHandler
     public void OnKeyDown(object sender, KeyEventArgs e)
     {
         ArgumentNullException.ThrowIfNull(e);
-        var isTextFocused = Keyboard.FocusedElement is TextBox;
+        var focused = Keyboard.FocusedElement as DependencyObject;
+        var isTextFocused = focused is TextBoxBase or PasswordBox or ComboBoxItem ||
+            focused is ComboBox { IsDropDownOpen: true };
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (HandleKey(key, Keyboard.Modifiers, isTextFocused))
         {
@@ -102,6 +105,15 @@ public sealed class KeyboardInputHandler
                 return true;
             case Key.Down:
                 _vm.AdjustSubtitleVerticalMargin(-20);
+                return true;
+            case Key.D0:
+                _vm.ResetLiveTranslationTimingOffset();
+                return true;
+            case Key.OemPlus:
+                _vm.AdjustLiveTranslationFontSize(2);
+                return true;
+            case Key.OemMinus:
+                _vm.AdjustLiveTranslationFontSize(-2);
                 return true;
             default:
                 return false;

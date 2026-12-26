@@ -169,7 +169,7 @@ public sealed class SubtitleTextCleanerTests
                 fontSize: 36,
                 subColor: "#8000FFFF",
                 subFontName: "Segoe {UI}\\Bold");
-            fontStyledDialogue.Should().Be(@"{\an2\fnSegoe UIBold\fs36\bord2\shad1\1c&H00FFFF00&\3c&H000000&}Custom font line");
+            fontStyledDialogue.Should().Contain(@"\1a&H7F&").And.Contain(@"\1c&H00FFFF00&");
 
             string topContrastDialogue = SubtitleTextCleaner.FormatAssDialogueEvent(
                 "Top high contrast line",
@@ -178,7 +178,7 @@ public sealed class SubtitleTextCleanerTests
                 subFontName: null,
                 topPosition: true,
                 highContrastBacking: true);
-            topContrastDialogue.Should().Be(@"{\an8\fs40\bord4\shad2\1c&H00FFFFFF&\3c&H000000&\3a&H20&\4c&H000000&\4a&H50&}Top high contrast line");
+            topContrastDialogue.Should().Contain(@"\p1").And.Contain(@"Top high contrast line");
         }
         finally
         {

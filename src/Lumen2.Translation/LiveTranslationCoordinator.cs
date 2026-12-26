@@ -34,6 +34,7 @@ public sealed record LiveTranslationOptions
     public string TargetLanguage { get; init; } = TranslationLanguages.DefaultTargetCode;
     public bool Stage1IsNativeTranscript { get; init; }
     public string? GlossaryPrompt { get; init; }
+    public bool ShowBilingualOverlay { get; init; }
 }
 
 /// <summary>Live runtime telemetry emitted by <see cref="LiveTranslationCoordinator"/>.</summary>
@@ -90,6 +91,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
     private int _consecutiveChunkErrors;
     private bool _pausedOnError;
     private string? _lastRenderedAss;
+    private (int OverlayId, int ResX, int ResY)? _lastRenderedSurface;
     private string? _secondaryWarning;
 
     private CancellationTokenSource? _sessionCts;
@@ -551,6 +553,8 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         }
 
         TimeSpan normalizedPos = position < TimeSpan.Zero ? TimeSpan.Zero : position;
+        TimeSpan effectivePosition = normalizedPos - _options.TimingOffset;
+        if (effectivePosition < TimeSpan.Zero) effectivePosition = TimeSpan.Zero;
         bool needImmediateClear = false;
         bool needWake = false;
         string? desiredAss = null;
@@ -568,14 +572,14 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
             TimeSpan threshold = _options.SeekCancelThreshold;
             TimeSpan effectiveLookahead = ComputeEffectiveLookaheadLocked();
-            bool outsideBuffered = normalizedPos < _bufferedStart - threshold ||
-                                   normalizedPos > _bufferedEnd + threshold;
+            bool outsideBuffered = effectivePosition < _bufferedStart - threshold ||
+                                   effectivePosition > _bufferedEnd + threshold;
             bool jumped = isExplicitSeek ||
-                          Math.Abs((normalizedPos - _lastPosition).TotalSeconds) > threshold.TotalSeconds;
+                          Math.Abs((effectivePosition - _lastPosition).TotalSeconds) > threshold.TotalSeconds;
 
             if (outsideBuffered && jumped)
             {
-                CoveredSegment? cachedSegment = FindCoveringSegmentLocked(normalizedPos);
+                CoveredSegment? cachedSegment = FindCoveringSegmentLocked(effectivePosition);
                 if (cachedSegment is not null)
                 {
                     _activeSegment = cachedSegment;
@@ -589,16 +593,16 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                     chunkToCancel = _activeChunkCts;
                     _activeChunkCts = null;
 
-                    desiredAss = FindActiveAssOverlayLocked(normalizedPos);
+                    desiredAss = FindActiveAssOverlayLocked(effectivePosition);
                     overlaySequence = ++_overlaySequence;
-                    needWake = _bufferedEnd < normalizedPos + effectiveLookahead &&
+                    needWake = _bufferedEnd < effectivePosition + effectiveLookahead &&
                                (_mediaDuration is null || _nextChunkStart < _mediaDuration.Value);
                     metricsToPublish = SnapshotMetricsLocked();
                 }
                 else
                 {
-                    TimeSpan resetCursor = normalizedPos > _options.SeekPreRoll
-                        ? normalizedPos - _options.SeekPreRoll
+                    TimeSpan resetCursor = effectivePosition > _options.SeekPreRoll
+                        ? effectivePosition - _options.SeekPreRoll
                         : TimeSpan.Zero;
 
                     _activeSegment = null;
@@ -621,18 +625,18 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             else
             {
                 bool needsMoreBuffer = !_pausedOnError &&
-                                       _bufferedEnd < normalizedPos + effectiveLookahead &&
+                                       _bufferedEnd < effectivePosition + effectiveLookahead &&
                                        (_mediaDuration is null || _nextChunkStart < _mediaDuration.Value);
                 if (needsMoreBuffer)
                 {
                     needWake = true;
                 }
 
-                desiredAss = FindActiveAssOverlayLocked(normalizedPos);
+                desiredAss = FindActiveAssOverlayLocked(effectivePosition);
                 overlaySequence = ++_overlaySequence;
             }
 
-            _lastPosition = normalizedPos;
+            _lastPosition = effectivePosition;
             wakeSignal = _wakeSignal;
         }
 
@@ -1277,7 +1281,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
     private string? FindActiveAssOverlayLocked(TimeSpan position)
     {
-        TimeSpan effectivePosition = position - _options.TimingOffset;
+        TimeSpan effectivePosition = position < TimeSpan.Zero ? TimeSpan.Zero : position;
 
         if (_activeSegment is not null &&
             TryFormatSegmentCueLocked(_activeSegment, effectivePosition, out string? activeAss))
@@ -1303,41 +1307,29 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
     private bool TryFormatSegmentCueLocked(CoveredSegment segment, TimeSpan position, out string? assOverlay)
     {
-        int lo = 0;
-        int hi = segment.Cues.Count - 1;
-        while (lo <= hi)
+        var active = segment.Cues.Where(c => position >= c.Start && position < c.End).Take(2).ToArray();
+        if (active.Length == 0)
         {
-            int mid = lo + ((hi - lo) / 2);
-            TranslatedCue cue = segment.Cues[mid];
-            if (position < cue.Start)
-            {
-                hi = mid - 1;
-                continue;
-            }
-
-            if (position >= cue.End)
-            {
-                lo = mid + 1;
-                continue;
-            }
-
-            string formatted = SubtitleTextCleaner.FormatAssDialogueEvent(
-                cue,
-                _options.FontSize,
-                _options.SubColor,
-                _options.MaxCharsPerLine,
-                _options.SubFontName,
-                _options.SubPositionTop,
-                _options.SubBackgroundBox,
-                _options.SubMarginVertical,
-                _options.OverlayResX,
-                _options.OverlayResY);
-            assOverlay = formatted.Length > 0 ? formatted : null;
-            return true;
+            assOverlay = null;
+            return false;
         }
 
-        assOverlay = null;
-        return false;
+        var lines = new List<string>(active.Length);
+        foreach (TranslatedCue cue in active)
+        {
+            string formatted = SubtitleTextCleaner.FormatAssDialogueEvent(
+                    cue, _options.FontSize, _options.SubColor, _options.MaxCharsPerLine,
+                    _options.SubFontName, _options.SubPositionTop, _options.SubBackgroundBox,
+                    _options.SubMarginVertical, _options.OverlayResX, _options.OverlayResY);
+            if (_options.ShowBilingualOverlay && !string.IsNullOrWhiteSpace(cue.RawChineseText))
+            {
+                formatted += @"\N{\fs" + Math.Max(12, _options.FontSize - 10).ToString(System.Globalization.CultureInfo.InvariantCulture) + @"\1c&H00A0A0A0&}" + SubtitleTextCleaner.EscapeAssText(cue.RawChineseText);
+            }
+            if (formatted.Length > 0) lines.Add(formatted);
+        }
+
+        assOverlay = lines.Count > 0 ? string.Join(@"\N", lines) : null;
+        return assOverlay is not null;
     }
 
     private void PushOverlayIfChanged(string? desiredAss, long overlaySequence)
@@ -1350,12 +1342,14 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             }
 
             _lastAppliedOverlaySequence = overlaySequence;
-            if (string.Equals(desiredAss, _lastRenderedAss, StringComparison.Ordinal))
+            var surface = (_options.OverlayId, _options.OverlayResX, _options.OverlayResY);
+            if (string.Equals(desiredAss, _lastRenderedAss, StringComparison.Ordinal) && surface == _lastRenderedSurface)
             {
                 return;
             }
 
             _lastRenderedAss = desiredAss;
+            _lastRenderedSurface = surface;
             if (desiredAss is null)
             {
                 _overlayTarget.ClearAssOverlay(_options.OverlayId);
@@ -1378,6 +1372,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
             _lastAppliedOverlaySequence = overlaySequence;
             _lastRenderedAss = null;
+            _lastRenderedSurface = null;
             _overlayTarget.ClearAssOverlay(_options.OverlayId);
         }
     }

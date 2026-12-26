@@ -952,7 +952,7 @@ public static partial class SubtitleTextCleaner
         string alignTag = topPosition ? "\\an8" : "\\an2";
         string fontTag = safeFont.Length > 0 ? $"\\fn{safeFont}" : string.Empty;
         string borderShadowTag = highContrastBacking
-            ? $"\\bord4\\shad2\\1c{assColor}\\3c&H000000&\\3a&H20&\\4c&H000000&\\4a&H50&"
+            ? $"\\bord2\\shad1\\1c{assColor}\\3c&H000000&\\3a&H20&\\4c&H000000&\\4a&H50&"
             : $"\\bord2\\shad1\\1c{assColor}\\3c&H000000&";
 
         string posTag = string.Empty;
@@ -967,9 +967,21 @@ public static partial class SubtitleTextCleaner
             posTag = string.Create(CultureInfo.InvariantCulture, $"\\pos({centerX},{posY})");
         }
 
+        string alphaTag = GetAssAlphaTag(subColor);
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{{{alignTag}{posTag}{fontTag}\\fs{effectiveSize}{borderShadowTag}}}");
+            $"{{{alignTag}{posTag}{fontTag}\\fs{effectiveSize}{alphaTag}{borderShadowTag}}}");
+    }
+
+    private static string GetAssAlphaTag(string? color)
+    {
+        if (string.IsNullOrWhiteSpace(color)) return string.Empty;
+        string value = color.Trim();
+        if (value.StartsWith('#') && value.Length == 9 && byte.TryParse(value.AsSpan(1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte alpha) && alpha < 0xFF)
+        {
+            return $"\\1a&H{(byte)(0xFF - alpha):X2}&";
+        }
+        return string.Empty;
     }
 
     private static string SanitizeAssFontName(string? fontName)
@@ -991,6 +1003,27 @@ public static partial class SubtitleTextCleaner
         }
 
         return sb.ToString().Trim();
+    }
+
+    public static string GetDefaultSubtitleFont(string? targetLanguage) =>
+        (targetLanguage ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            var l when l.StartsWith("zh", StringComparison.Ordinal) => "Microsoft YaHei UI",
+            var l when l.StartsWith("ja", StringComparison.Ordinal) => "Yu Gothic UI",
+            var l when l.StartsWith("ko", StringComparison.Ordinal) => "Malgun Gothic",
+            var l when l.StartsWith("th", StringComparison.Ordinal) => "Leelawadee UI",
+            _ => "Segoe UI"
+        };
+
+    public static int ComputeDynamicColumnBudget(int playResX, int fontSize, string? targetLanguage = null)
+    {
+        int width = Math.Max(320, playResX);
+        int size = Math.Max(12, fontSize > 0 ? fontSize : DefaultFontSize);
+        double glyphs = width * (width < 1000 ? 1.584 : 1.38) / size;
+        bool wideScript = (targetLanguage ?? string.Empty).StartsWith("zh", StringComparison.OrdinalIgnoreCase) ||
+                          (targetLanguage ?? string.Empty).StartsWith("ja", StringComparison.OrdinalIgnoreCase) ||
+                          (targetLanguage ?? string.Empty).StartsWith("ko", StringComparison.OrdinalIgnoreCase);
+        return Math.Clamp((int)Math.Floor(glyphs / (wideScript ? 1.15 : 1.0)), 18, 60);
     }
 
     /// <summary>
@@ -1023,6 +1056,15 @@ public static partial class SubtitleTextCleaner
             subMarginVertical,
             playResX,
             playResY);
+        if (highContrastBacking)
+        {
+            int width = Math.Min(Math.Max(320, playResX - 40), Math.Max(320, maxCharsPerLine * Math.Max(12, fontSize) / 2));
+            int height = Math.Max(36, Math.Max(12, fontSize) * 2 + 16);
+            int left = Math.Max(0, (playResX - width) / 2);
+            int top = topPosition ? Math.Max(0, subMarginVertical) : Math.Max(0, playResY - height - subMarginVertical);
+            string backing = $"{{\\an7\\p1\\bord0\\shad0\\1c&H80000000&\\pos({left},{top})}}m 0 0 l {width} 0 l {width} {height} l 0 {height}{{\\p0}}";
+            style = backing + style;
+        }
         return $"{style}{wrapped}";
     }
 

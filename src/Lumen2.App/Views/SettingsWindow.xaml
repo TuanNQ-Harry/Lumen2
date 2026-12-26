@@ -123,6 +123,7 @@
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
                             <TextBlock Grid.Row="0" Grid.Column="0" Text="Recognition Source:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
@@ -232,7 +233,7 @@
                             <TextBlock Grid.Row="0" Grid.Column="0" Text="Subtitle Font Size (px):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                             <TextBox Grid.Row="0" Grid.Column="1" Margin="0,4" Width="110" HorizontalAlignment="Left"
                                      ToolTip="0 uses default automatic ASS scaling (42 at 720p)."
-                                     Text="{Binding SubFontSize, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                     Text="{Binding SubFontSize, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
 
                             <TextBlock Grid.Row="1" Grid.Column="0" Text="Subtitle Font Family:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                             <ComboBox Grid.Row="1" Grid.Column="1" Margin="0,4" Width="220" HorizontalAlignment="Left"
@@ -250,17 +251,17 @@
 
                             <TextBlock Grid.Row="3" Grid.Column="0" Text="Lookahead Buffer (seconds):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                             <TextBox Grid.Row="3" Grid.Column="1" Margin="0,4" Width="110" HorizontalAlignment="Left"
-                                     Text="{Binding TranslationLookaheadSeconds, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                     Text="{Binding TranslationLookaheadSeconds, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
 
                             <TextBlock Grid.Row="4" Grid.Column="0" Text="Vertical Margin Offset (px):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                             <TextBox Grid.Row="4" Grid.Column="1" Margin="0,4" Width="110" HorizontalAlignment="Left"
                                      ToolTip="0 = default edge margin; positive values move subtitles away from screen edges (Alt+Up/Down)."
-                                     Text="{Binding SubMarginVertical, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                     Text="{Binding SubMarginVertical, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
 
                             <TextBlock Grid.Row="5" Grid.Column="0" Text="Timing Offset (ms):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                             <TextBox Grid.Row="5" Grid.Column="1" Margin="0,4" Width="110" HorizontalAlignment="Left"
                                      ToolTip="Shift live subtitle display earlier (-) or later (+) in milliseconds (Alt+Left/Right)."
-                                     Text="{Binding TranslationTimingOffsetMs, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                     Text="{Binding TranslationTimingOffsetMs, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
 
                             <TextBlock Grid.Row="6" Grid.Column="0" Text="Name / Glossary Hints:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                             <TextBox Grid.Row="6" Grid.Column="1" Margin="0,4"
@@ -274,6 +275,7 @@
                                       SelectedItem="{Binding TranslationSecondaryBackend, Mode=TwoWay}" />
 
                             <TextBlock Grid.Row="8" Grid.Column="0" Text="Target Pivot Strategy:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <CheckBox Grid.Row="9" Grid.Column="1" Content="Show bilingual source line" IsChecked="{Binding TranslationShowBilingualOverlay, Mode=TwoWay}" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                             <ComboBox Grid.Row="8" Grid.Column="1" Margin="0,4"
                                       ToolTip="SmartNativeFirst transcribes native ZH/JA/KO before Stage-2 LLM/NMT so honorifics, pronouns, and homophones stay accurate."
                                       ItemsSource="{Binding PivotModes}"

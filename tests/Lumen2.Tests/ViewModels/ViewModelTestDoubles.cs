@@ -94,6 +94,7 @@ internal sealed class FakePlaybackEngine : IMediaPlaybackEngine
     public event Action? FileLoaded;
     public event Action<int, int>? FileEnded;
     public event Action? SeekOccurred;
+    public event Action? PlaybackRestarted;
     public event Action<double>? TimePositionChanged;
     public event Action<double>? DurationChanged;
     public event Action<double>? VolumeChanged;
@@ -130,6 +131,7 @@ internal sealed class FakePlaybackEngine : IMediaPlaybackEngine
     {
         SimulatedTimePos = Math.Max(0, positionSeconds);
         SeekOccurred?.Invoke();
+        PlaybackRestarted?.Invoke();
     }
 
     public void FrameStep() { }
@@ -209,6 +211,7 @@ internal sealed class FakePlaybackEngine : IMediaPlaybackEngine
     {
         SimulatedTimePos = newPosSeconds;
         SeekOccurred?.Invoke();
+        PlaybackRestarted?.Invoke();
     }
 
     public void EmitEof() => FileEnded?.Invoke(0, 0);
