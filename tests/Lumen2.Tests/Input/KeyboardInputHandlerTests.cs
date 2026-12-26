@@ -117,6 +117,23 @@ public sealed class KeyboardInputHandlerTests
     }
 
     [Fact]
+    public void HandleKey_EscapeWhileSearchFocused_ClearsSearchWithoutStopping()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, engine, _, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        using (mainVm)
+        using (store)
+        {
+            mainVm.Playlist.SearchText = "needle";
+            var handler = new KeyboardInputHandler(mainVm);
+
+            handler.HandleKey(Key.Escape, ModifierKeys.None, isTextInputFocused: true).Should().BeTrue();
+            mainVm.Playlist.SearchText.Should().BeEmpty();
+            engine.StopCalls.Should().Be(0);
+        }
+    }
+
+    [Fact]
     public async Task WindowInteropHandler_AppCommandMediaStop_RoutesThroughMainViewModelStopCommand()
     {
         using var scope = new TempTestScope();

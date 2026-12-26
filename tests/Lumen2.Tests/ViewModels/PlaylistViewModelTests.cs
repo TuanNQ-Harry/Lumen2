@@ -227,6 +227,64 @@ public sealed class PlaylistViewModelTests
     }
 
     [Fact]
+    public void Shuffle_None_UsesDeckWithoutRepeats_AndPreviousUsesHistory()
+    {
+        using var scope = new TempTestScope();
+        var vm = new PlaylistViewModel(new ConfigService(Path.Combine(scope.RootDir, "config.json")), new FileOperationService(), new PlaylistIoService());
+        var items = Enumerable.Range(1, 3).Select(i => new PlaylistItem(scope.CreateDummyFile($"shuffle_{i}.mp4", 1), 1)).ToList();
+        vm.SetItems(items);
+        vm.PlayAt(0);
+        vm.IsShuffled = true;
+        vm.RepeatMode = RepeatMode.None;
+
+        var first = vm.Next();
+        var second = vm.Next();
+        vm.Next().Should().BeNull();
+        first.Should().NotBeNull();
+        second.Should().NotBeNull();
+        first.Should().NotBe(second);
+        vm.Previous().Should().BeSameAs(first);
+    }
+
+    [Fact]
+    public void FilteredNavigation_UsesVisibleItemsAndReportsFilteredCount()
+    {
+        using var scope = new TempTestScope();
+        var vm = new PlaylistViewModel(new ConfigService(Path.Combine(scope.RootDir, "config.json")), new FileOperationService(), new PlaylistIoService());
+        var first = new PlaylistItem(scope.CreateDummyFile("a.mp4", 1), 1);
+        var second = new PlaylistItem(scope.CreateDummyFile("target_clip.mp4", 1), 1);
+        var image = new PlaylistItem(scope.CreateDummyFile("c.jpg", 1), 1);
+        vm.SetItems([first, second, image]);
+        vm.SearchText = "target_clip";
+
+        vm.ItemCountText.Should().Be("1 / 3 items");
+        vm.Next().Should().BeSameAs(second);
+    }
+
+    [Fact]
+    public async Task FavoriteMove_SameFolderIsNoOp_AndBatchUndoRestoresAllFiles()
+    {
+        using var scope = new TempTestScope();
+        var folder = scope.CreateSubDir("Favorites");
+        var config = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        config.Update(cfg => cfg.FavoriteFolders[0] = folder);
+        var samePath = scope.CreateDummyFile(Path.Combine("Favorites", "already.mp4"), 1);
+        var vm = new PlaylistViewModel(config, new FileOperationService(), new PlaylistIoService());
+        vm.SetItems([new PlaylistItem(samePath, 1)]);
+        (await vm.MoveToFavoriteSlotAsync(1)).Should().BeFalse();
+        vm.Model.Count.Should().Be(1);
+        vm.CanUndo.Should().BeFalse();
+
+        var one = scope.CreateDummyFile("one.mp4", 1);
+        var two = scope.CreateDummyFile("two.mp4", 1);
+        vm.SetItems([new PlaylistItem(one, 1), new PlaylistItem(two, 1)]);
+        (await vm.MoveToFavoriteSlotAsync(1, [one, two])).Should().BeTrue();
+        vm.ExecuteUndo().Should().BeTrue();
+        File.Exists(one).Should().BeTrue();
+        File.Exists(two).Should().BeTrue();
+    }
+
+    [Fact]
     public async Task MediaFilterAndPlaylistModePersistence_WorkAndSurviveReload()
     {
         using var scope = new TempTestScope();

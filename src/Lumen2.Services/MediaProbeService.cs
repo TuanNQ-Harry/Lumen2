@@ -533,6 +533,19 @@ public sealed class MediaProbeService : IDisposable
             {
                 foreach (var stream in streams.EnumerateArray())
                 {
+                    if (stream.TryGetProperty("codec_type", out var codecType) &&
+                        string.Equals(codecType.GetString(), "audio", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (stream.TryGetProperty("disposition", out var disposition) &&
+                        disposition.TryGetProperty("attached_pic", out var attachedPic) &&
+                        attachedPic.ValueKind == JsonValueKind.Number && attachedPic.GetInt32() != 0)
+                    {
+                        continue;
+                    }
+
                     width = ReadPositiveInt(stream, "width");
                     height = ReadPositiveInt(stream, "height");
                     if (width.HasValue && height.HasValue)
@@ -718,8 +731,12 @@ public sealed class MediaProbeService : IDisposable
         bool isImageOrDoc = SupportedExtensions.Image.Contains(extension) || SupportedExtensions.Document.Contains(extension);
         bool isVisual = isImageOrDoc || SupportedExtensions.Video.Contains(extension);
         bool hasDimensions = cached.PixelWidth is > 0 && cached.PixelHeight is > 0;
+        if (string.Equals(extension, ".gif", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
 
-        return (!isVisual || hasDimensions) && (isImageOrDoc || cached.Duration.HasValue);
+        return !isVisual || (hasDimensions && (isImageOrDoc || cached.Duration.HasValue));
     }
 
     private static bool TryParsePng(ReadOnlySpan<byte> bytes, out int width, out int height)

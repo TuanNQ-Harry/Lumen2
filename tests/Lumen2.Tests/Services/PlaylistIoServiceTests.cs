@@ -95,4 +95,18 @@ public sealed class PlaylistIoServiceTests : IDisposable
             Environment.CurrentDirectory = previousDir;
         }
     }
+
+    [Fact]
+    public void LoadM3u_PreservesUrls_NormalizesSlashes_SkipsMalformedAndUnsupportedEntries()
+    {
+        var media = Path.Combine(_rootDir, "Media");
+        Directory.CreateDirectory(media);
+        var clip = Path.Combine(media, "clip.mp4");
+        File.WriteAllText(clip, string.Empty);
+        var playlist = Path.Combine(_rootDir, "resilient.m3u");
+        File.WriteAllText(playlist, $"https://example.test/live\nMedia/clip.mp4\n{string.Concat('\\', ':')}bad\nnotes.txt\n");
+
+        _service.LoadM3u(playlist, verifyExists: false).Should().Equal(
+            "https://example.test/live", clip);
+    }
 }

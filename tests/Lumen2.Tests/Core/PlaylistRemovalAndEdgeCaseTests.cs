@@ -51,6 +51,17 @@ public sealed class PlaylistRemovalAndEdgeCaseTests
     }
 
     [Fact]
+    public void RemoveNonCurrentBeforeCurrent_DecrementsCurrentIndex()
+    {
+        var model = new PlaylistModel();
+        model.SetItems(new[] { Item("a.mp4"), Item("b.mp4"), Item("c.mp4") });
+        model.CurrentIndex = 2;
+
+        model.RemoveAtAndGetNext(0).Should().Be(1);
+        model.CurrentItem!.FileName.Should().Be("c.mp4");
+    }
+
+    [Fact]
     public void RemoveOnly_ReturnsNegativeOne()
     {
         var model = new PlaylistModel();

@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Media;
 using System.Windows.Input;
 using Lumen2.App.ViewModels;
 using Lumen2.App.Views;
@@ -33,19 +34,31 @@ public sealed class KeyboardInputHandler
         var focused = Keyboard.FocusedElement as DependencyObject;
         var isTextFocused = focused is TextBoxBase or PasswordBox or ComboBoxItem ||
             focused is ComboBox { IsDropDownOpen: true };
+        var isPlaylistFocused = focused is ListBox or ListBoxItem || FindVisualParent<ListBox>(focused) is not null;
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (HandleKey(key, Keyboard.Modifiers, isTextFocused))
+        if (HandleKey(key, Keyboard.Modifiers, isTextFocused, isPlaylistFocused))
         {
             e.Handled = true;
         }
     }
 
     /// <summary>Processes a key gesture deterministically (testable without an active Win32 focus loop).</summary>
-    public bool HandleKey(Key key, ModifierKeys modifiers, bool isTextInputFocused = false)
+    public bool HandleKey(Key key, ModifierKeys modifiers, bool isTextInputFocused = false, bool isPlaylistFocused = false)
     {
-        if (isTextInputFocused && key != Key.Escape)
+        if (isTextInputFocused)
         {
-            return false;
+            if (key == Key.Escape && !string.IsNullOrEmpty(_vm.Playlist.SearchText))
+            {
+                _vm.Playlist.SearchText = string.Empty;
+                return true;
+            }
+
+            return key == Key.Escape;
+        }
+
+        if (isPlaylistFocused && HandlePlaylistKey(key))
+        {
+            return true;
         }
 
         if (modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
@@ -85,6 +98,56 @@ public sealed class KeyboardInputHandler
         }
 
         return HandleUnmodifiedKey(key, modifiers);
+    }
+
+    private bool HandlePlaylistKey(Key key)
+    {
+        if (key is Key.Up or Key.Down or Key.Home or Key.End or Key.PageUp or Key.PageDown)
+        {
+            return false; // Let ListBox's native selector/navigation handle these keys.
+        }
+
+        var row = _vm.Playlist.SelectedItem;
+        if (row is null)
+        {
+            return false;
+        }
+
+        if (key == Key.Enter)
+        {
+            if (row.IsGroupHeader)
+            {
+                row.ToggleExpandCommand?.Execute(null);
+            }
+            else if (row.Item is not null)
+            {
+                _vm.Playlist.PlayItem(row.Item);
+            }
+
+            return true;
+        }
+
+        if (row.IsGroupHeader && key is (Key.Left or Key.Right))
+        {
+            row.ToggleExpandCommand?.Execute(null);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static T? FindVisualParent<T>(DependencyObject? child) where T : DependencyObject
+    {
+        while (child is not null)
+        {
+            child = VisualTreeHelper.GetParent(child);
+            if (child is T match)
+            {
+                return match;
+            }
+        }
+
+        return null;
     }
 
     private bool HandleAltShortcut(Key key)

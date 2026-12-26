@@ -173,7 +173,7 @@ public sealed class PlaylistSortingTests
         model.SetSortMode(SortMode.SizeAsc);
         model.SetItems(items);
 
-        var expectedOrder = items.Select(i => i.FileName).ToArray();
+        var expectedOrder = Enumerable.Range(1, 40).Select(i => $"clip_{i:D2}.mp4").ToArray();
         model.Items.Select(i => i.FileName).Should().Equal(expectedOrder);
 
         // Reapplying sort repeatedly must stay identical.

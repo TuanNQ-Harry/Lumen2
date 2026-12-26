@@ -1,4 +1,5 @@
 using System.Text;
+using Lumen2.Core.Models;
 
 namespace Lumen2.Services;
 
@@ -17,6 +18,7 @@ public interface IPlaylistIoService
 public sealed class PlaylistIoService : IPlaylistIoService
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly UTF8Encoding Utf8Strict = new(false, true);
 
     /// <summary>
     /// Writes <paramref name="filePaths"/> to an M3U/M3U8 file using UTF-8 encoding.
@@ -63,8 +65,20 @@ public sealed class PlaylistIoService : IPlaylistIoService
         var baseDir = Path.GetDirectoryName(fullPlaylistPath);
         var paths = new List<string>();
 
-        using var reader = new StreamReader(fullPlaylistPath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-        while (reader.ReadLine() is { } rawLine)
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        string[] lines;
+        try
+        {
+            using var reader = new StreamReader(fullPlaylistPath, Utf8Strict, detectEncodingFromByteOrderMarks: true);
+            lines = reader.ReadToEnd().Split(["\r\n", "\n", "\r"], StringSplitOptions.None);
+        }
+        catch (DecoderFallbackException)
+        {
+            using var reader = new StreamReader(fullPlaylistPath, Encoding.GetEncoding(1252), detectEncodingFromByteOrderMarks: true);
+            lines = reader.ReadToEnd().Split(["\r\n", "\n", "\r"], StringSplitOptions.None);
+        }
+
+        foreach (var rawLine in lines)
         {
             var line = rawLine.Trim();
             if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
@@ -72,23 +86,48 @@ public sealed class PlaylistIoService : IPlaylistIoService
                 continue;
             }
 
-            if (line.StartsWith("file://", StringComparison.OrdinalIgnoreCase) &&
-                Uri.TryCreate(line, UriKind.Absolute, out var fileUri) &&
-                fileUri.IsFile)
+            if ((line.Length < 2 || line[1] != ':') &&
+                Uri.TryCreate(line, UriKind.Absolute, out var uri) && !uri.IsFile && !string.IsNullOrEmpty(uri.Scheme))
             {
-                line = fileUri.LocalPath;
-            }
-            else if (!Path.IsPathRooted(line) && !string.IsNullOrEmpty(baseDir))
-            {
-                line = Path.GetFullPath(Path.Combine(baseDir, line));
+                if (!verifyExists || uri.IsWellFormedOriginalString())
+                {
+                    paths.Add(line);
+                }
+
+                continue;
             }
 
-            if (!verifyExists || File.Exists(line))
+            try
             {
-                paths.Add(line);
+                if (line.StartsWith("file://", StringComparison.OrdinalIgnoreCase) &&
+                Uri.TryCreate(line, UriKind.Absolute, out var fileUri) &&
+                fileUri.IsFile)
+                {
+                    line = fileUri.LocalPath;
+                }
+                else if (!Path.IsPathFullyQualified(line) && !string.IsNullOrEmpty(baseDir))
+                {
+                    line = Path.Combine(baseDir, line);
+                }
+
+                line = Path.GetFullPath(line);
+                if (!SupportedExtensions.IsSupported(line))
+                {
+                    continue;
+                }
+
+                if (!verifyExists || File.Exists(line))
+                {
+                    paths.Add(line);
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException or UnauthorizedAccessException)
+            {
+                // A malformed entry must not prevent the rest of the playlist from loading.
             }
         }
 
         return paths;
     }
+
 }

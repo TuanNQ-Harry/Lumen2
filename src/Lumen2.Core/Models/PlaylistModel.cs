@@ -215,9 +215,16 @@ public sealed class PlaylistModel
             return -1;
         }
 
-        int nextIndex = Math.Min(index, _items.Count - 1);
-        _currentIndex = nextIndex;
-        return nextIndex;
+        if (index == _currentIndex)
+        {
+            _currentIndex = Math.Min(index, _items.Count - 1);
+        }
+        else if (index < _currentIndex)
+        {
+            _currentIndex--;
+        }
+
+        return _currentIndex;
     }
 
     /// <summary>
@@ -521,8 +528,8 @@ public sealed class PlaylistModel
             return false;
         }
 
-        var cand = candidateFolder.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var root = rootFolder.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var cand = candidateFolder.Trim().Replace('/', '\\').TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var root = rootFolder.Trim().Replace('/', '\\').TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         if (cand.Length == 0 && root.Length == 0)
         {
             return string.Equals(candidateFolder.Trim(), rootFolder.Trim(), StringComparison.OrdinalIgnoreCase);
@@ -536,7 +543,7 @@ public sealed class PlaylistModel
         if (root.Length == 2 && root[1] == ':')
         {
             root += Path.DirectorySeparatorChar;
-            return candidateFolder.Trim().StartsWith(root, StringComparison.OrdinalIgnoreCase);
+            return cand.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         }
 
         return cand.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
@@ -642,7 +649,7 @@ public sealed class PlaylistModel
 
         return primary != 0
             ? primary
-            : NaturalSortComparer.Instance.Compare(a.SortName, b.SortName);
+            : NaturalSortComparer.Instance.Compare(a.Group.Key, b.Group.Key);
     }
 
     private static IReadOnlyList<IGrouping<string, PlaylistItem>> SortGroupsByResolution(
@@ -668,6 +675,7 @@ public sealed class PlaylistModel
                 .ThenByDescending(g => groupResolutions[g.Key]?.Width ?? 0)
                 .ThenByDescending(g => groupResolutions[g.Key]?.Height ?? 0)
                 .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
+                .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
 
@@ -677,6 +685,7 @@ public sealed class PlaylistModel
             .ThenBy(g => groupResolutions[g.Key]?.Width ?? 0)
             .ThenBy(g => groupResolutions[g.Key]?.Height ?? 0)
             .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
+            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
 
@@ -733,14 +742,16 @@ public sealed class PlaylistModel
         {
             SortMode.NameAsc => items.OrderBy(i => i.FileName, NaturalSortComparer.Instance),
             SortMode.NameDesc => items.OrderByDescending(i => i.FileName, NaturalSortComparer.Instance),
-            SortMode.SizeAsc => items.OrderBy(i => i.FileSize),
-            SortMode.SizeDesc => items.OrderByDescending(i => i.FileSize),
+            SortMode.SizeAsc => items.OrderBy(i => i.FileSize).ThenBy(i => i.FileName, NaturalSortComparer.Instance),
+            SortMode.SizeDesc => items.OrderByDescending(i => i.FileSize).ThenBy(i => i.FileName, NaturalSortComparer.Instance),
             SortMode.DurationAsc => items
                 .OrderBy(i => !i.Duration.HasValue)
-                .ThenBy(i => i.Duration ?? 0d),
+                .ThenBy(i => i.Duration ?? 0d)
+                .ThenBy(i => i.FileName, NaturalSortComparer.Instance),
             SortMode.DurationDesc => items
                 .OrderBy(i => !i.Duration.HasValue)
-                .ThenByDescending(i => i.Duration ?? 0d),
+                .ThenByDescending(i => i.Duration ?? 0d)
+                .ThenBy(i => i.FileName, NaturalSortComparer.Instance),
             SortMode.ResolutionAsc => items
                 .OrderBy(i => !i.ResolutionPixelCount.HasValue)
                 .ThenBy(i => i.ResolutionPixelCount ?? 0L)

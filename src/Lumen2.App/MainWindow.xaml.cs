@@ -179,7 +179,7 @@ public partial class MainWindow : Window
             if (_vm.IsThumbnailGridVisible)
             {
                 _thumbnailGridNeedsSync = false;
-                ThumbnailGridControl.SetItems(_vm.Playlist.Model.Items, _vm.CurrentMediaItem?.FilePath);
+                ThumbnailGridControl.SetItems(_vm.Playlist.VisibleMediaItems, _vm.CurrentMediaItem?.FilePath);
             }
             else
             {
@@ -815,7 +815,15 @@ public partial class MainWindow : Window
         }
     }
 
-    private void Window_PreviewKeyDown(object sender, KeyEventArgs e) => _keyboardHandler.OnKeyDown(sender, e);
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        var focusedTextBox = Keyboard.FocusedElement as TextBox;
+        _keyboardHandler.OnKeyDown(sender, e);
+        if (e.Handled && e.Key == Key.Escape && focusedTextBox is not null && string.IsNullOrEmpty(_vm.Playlist.SearchText))
+        {
+            StageGrid.Focus();
+        }
+    }
 
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
@@ -878,7 +886,9 @@ public partial class MainWindow : Window
 
     private void PlaylistListBox_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (PlaylistListBox.SelectedItem is PlaylistItemViewModel { IsGroupHeader: false, Item: not null } row)
+        var source = e.OriginalSource as DependencyObject;
+        var container = source is null ? null : FindAncestor<ListBoxItem>(source);
+        if (container?.DataContext is PlaylistItemViewModel { IsGroupHeader: false, Item: not null } row)
         {
             _vm.Playlist.PlayItem(row.Item);
         }

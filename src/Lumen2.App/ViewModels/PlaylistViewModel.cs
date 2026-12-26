@@ -70,11 +70,12 @@ public sealed class PlaylistViewModel : ViewModelBase
     private bool _groupByFolder;
     private bool _groupByParentFolder;
     private PlaylistMediaFilter _mediaFilter = PlaylistMediaFilter.All;
+    private readonly List<PlaylistItem> _shuffleDeck = [];
+    private readonly List<PlaylistItem> _shuffleHistory = [];
+    private int _shuffleHistoryIndex = -1;
 
-    private sealed record UndoMoveRecord(
-        FileMoveResult MoveResult,
-        PlaylistItem OriginalItem,
-        bool WasPlaying);
+    private sealed record UndoMoveEntry(FileMoveResult MoveResult, PlaylistItem OriginalItem, bool WasPlaying);
+    private sealed record UndoMoveRecord(IReadOnlyList<UndoMoveEntry> Entries);
 
     private sealed record DisplayRowDescriptor(
         bool IsGroupHeader,
@@ -195,6 +196,16 @@ public sealed class PlaylistViewModel : ViewModelBase
     /// <summary>Visible playlist rows (media items and optional folder headers).</summary>
     public ObservableCollection<PlaylistItemViewModel> Items => _items;
 
+    /// <summary>Media items currently visible under search and media filters.</summary>
+    public IReadOnlyList<PlaylistItem> VisibleMediaItems => GetFilteredMediaItems();
+
+    public void ResetUndoHistory()
+    {
+        _undoStack.Clear();
+        OnPropertyChanged(nameof(CanUndo));
+        (UndoMoveCommand as RelayCommand)?.RaiseCanExecuteChanged();
+    }
+
     /// <summary>Currently selected row in the playlist.</summary>
     public PlaylistItemViewModel? SelectedItem
     {
@@ -211,6 +222,8 @@ public sealed class PlaylistViewModel : ViewModelBase
             var normalized = value ?? string.Empty;
             if (SetField(ref _searchText, normalized))
             {
+                ResetShuffleState();
+                OnPropertyChanged(nameof(ItemCountText));
                 RefreshPlaylistItems();
             }
         }
@@ -308,6 +321,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         {
             if (SetField(ref _isShuffled, value))
             {
+                ResetShuffleState();
                 _configService.Update(c => c.PlaylistShuffle = value);
             }
         }
@@ -374,6 +388,7 @@ public sealed class PlaylistViewModel : ViewModelBase
                 OnPropertyChanged(nameof(IsFilterImages));
                 OnPropertyChanged(nameof(IsFilterUnwatched));
                 OnPropertyChanged(nameof(ItemCountText));
+                ResetShuffleState();
                 RefreshPlaylistItems();
             }
         }
@@ -398,9 +413,11 @@ public sealed class PlaylistViewModel : ViewModelBase
     public bool CanUndo => _undoStack.Count > 0;
 
     /// <summary>Summary count text shown in playlist header.</summary>
-    public string ItemCountText => _playlist.Count == 1
-        ? "1 item"
-        : string.Create(CultureInfo.InvariantCulture, $"{_playlist.Count} items");
+    public string ItemCountText => HasActiveFilter
+        ? string.Create(CultureInfo.InvariantCulture, $"{GetFilteredMediaItems().Count} / {_playlist.Count} items")
+        : _playlist.Count == 1 ? "1 item" : string.Create(CultureInfo.InvariantCulture, $"{_playlist.Count} items");
+
+    private bool HasActiveFilter => !string.IsNullOrWhiteSpace(_searchText) || _mediaFilter != PlaylistMediaFilter.All;
 
     /// <summary>Available sort options.</summary>
     public IReadOnlyList<SortMode> SortModes { get; } = Enum.GetValues<SortMode>();
@@ -495,6 +512,8 @@ public sealed class PlaylistViewModel : ViewModelBase
     /// <summary>Replaces the entire playlist contents and applies the active sort mode.</summary>
     public void SetItems(IEnumerable<PlaylistItem> items)
     {
+        _undoStack.Clear();
+        ResetShuffleState();
         _playlist.SetItems(items);
         _playlist.SetSortMode(_sortMode);
         RefreshPlaylistItems();
@@ -503,6 +522,8 @@ public sealed class PlaylistViewModel : ViewModelBase
     /// <summary>Replaces playlist items scanned from <paramref name="rootFolderPath"/>, retaining parent-folder grouping context.</summary>
     public void SetFolderItems(string rootFolderPath, IEnumerable<PlaylistItem> items)
     {
+        _undoStack.Clear();
+        ResetShuffleState();
         _playlist.SetFolderItems(rootFolderPath, items);
         _playlist.SetSortMode(_sortMode);
         RefreshPlaylistItems();
@@ -520,6 +541,8 @@ public sealed class PlaylistViewModel : ViewModelBase
     {
         var hadItems = _playlist.Count > 0;
         _playlist.SetItems([]);
+        ResetUndoHistory();
+        ResetShuffleState();
         _collapsedGroups.Clear();
         RefreshPlaylistItems();
         if (hadItems)
@@ -529,9 +552,25 @@ public sealed class PlaylistViewModel : ViewModelBase
     }
 
     /// <summary>Synchronizes the active playing row index without firing PlayRequested.</summary>
-    internal void SyncCurrentItem(string filePath)
+    internal void SyncCurrentItem(string filePath, PlaylistItem? preferredItem = null)
     {
-        var idx = FindIndexByPath(filePath);
+        var idx = -1;
+        if (preferredItem is not null)
+        {
+            for (var i = 0; i < _playlist.Items.Count; i++)
+            {
+                if (ReferenceEquals(_playlist.Items[i], preferredItem))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+        }
+
+        if (idx < 0)
+        {
+            idx = FindIndexByPath(filePath);
+        }
         if (idx >= 0)
         {
             _playlist.CurrentIndex = idx;
@@ -562,7 +601,19 @@ public sealed class PlaylistViewModel : ViewModelBase
     public bool PlayItem(PlaylistItem item)
     {
         ArgumentNullException.ThrowIfNull(item);
-        var idx = FindIndexByPath(item.FilePath);
+        var idx = -1;
+        for (var i = 0; i < _playlist.Items.Count; i++)
+        {
+            if (ReferenceEquals(_playlist.Items[i], item))
+            {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0)
+        {
+            idx = FindIndexByPath(item.FilePath);
+        }
         if (idx < 0)
         {
             return false;
@@ -586,36 +637,26 @@ public sealed class PlaylistViewModel : ViewModelBase
             return current;
         }
 
-        if (_isShuffled && _playlist.Count > 1)
-        {
-            var nextIdx = Random.Shared.Next(_playlist.Count);
-            if (nextIdx == _playlist.CurrentIndex)
-            {
-                nextIdx = (nextIdx + 1) % _playlist.Count;
-            }
-
-            return PlayAt(nextIdx);
-        }
-
-        if (RepeatMode == RepeatMode.None && _playlist.CurrentIndex + 1 >= _playlist.Count)
+        var visible = GetFilteredMediaItems();
+        if (visible.Count == 0)
         {
             return null;
         }
 
-        var movedIndex = _playlist.MoveNext();
-        if (movedIndex < 0)
+        if (_isShuffled)
+        {
+            return NextShuffled(visible);
+        }
+
+        var currentVisibleItem = _playlist.CurrentItem;
+        var currentVisibleIndex = currentVisibleItem is null ? -1 : visible.FindIndex(item => ReferenceEquals(item, currentVisibleItem));
+        if (RepeatMode == RepeatMode.None && currentVisibleIndex >= visible.Count - 1)
         {
             return null;
         }
 
-        SyncPlayingStates();
-        var next = _playlist.CurrentItem;
-        if (next is not null)
-        {
-            PlayRequested?.Invoke(next);
-        }
-
-        return next;
+        var next = visible[(currentVisibleIndex + 1 + visible.Count) % visible.Count];
+        return PlayItem(next) ? next : null;
     }
 
     /// <summary>Steps back to the previous item respecting RepeatMode.</summary>
@@ -626,25 +667,102 @@ public sealed class PlaylistViewModel : ViewModelBase
             return null;
         }
 
-        if (RepeatMode == RepeatMode.None && _playlist.CurrentIndex <= 0)
+        var visible = GetFilteredMediaItems();
+        if (visible.Count == 0)
         {
             return null;
         }
 
-        var movedIndex = _playlist.MovePrevious();
-        if (movedIndex < 0)
+        if (_isShuffled)
+        {
+            if (_shuffleHistoryIndex <= 0)
+            {
+                return null;
+            }
+
+            _shuffleHistoryIndex--;
+            var previousShuffled = _shuffleHistory[_shuffleHistoryIndex];
+            return PlayItem(previousShuffled) ? previousShuffled : null;
+        }
+
+        var currentVisibleItem = _playlist.CurrentItem;
+        var currentVisibleIndex = currentVisibleItem is null ? -1 : visible.FindIndex(item => ReferenceEquals(item, currentVisibleItem));
+        if (RepeatMode == RepeatMode.None && currentVisibleIndex <= 0)
         {
             return null;
         }
 
-        SyncPlayingStates();
-        var prev = _playlist.CurrentItem;
-        if (prev is not null)
+        var previous = visible[(currentVisibleIndex - 1 + visible.Count) % visible.Count];
+        return PlayItem(previous) ? previous : null;
+    }
+
+    private List<PlaylistItem> GetFilteredMediaItems()
+    {
+        return _playlist.Items.Where(item =>
+            MatchesMediaFilter(item) &&
+            (string.IsNullOrWhiteSpace(_searchText) ||
+             item.FileName.Contains(_searchText, StringComparison.OrdinalIgnoreCase) ||
+             item.FilePath.Contains(_searchText, StringComparison.OrdinalIgnoreCase))).ToList();
+    }
+
+    private PlaylistItem? NextShuffled(IReadOnlyList<PlaylistItem> visible)
+    {
+        if (_shuffleHistory.Count == 0)
         {
-            PlayRequested?.Invoke(prev);
+            if (_playlist.CurrentItem is { } current && visible.Contains(current))
+            {
+                _shuffleHistory.Add(current);
+                _shuffleHistoryIndex = 0;
+            }
+            else
+            {
+                _shuffleHistoryIndex = -1;
+            }
+
+            _shuffleDeck.Clear();
+            _shuffleDeck.AddRange(visible.Where(item => !_shuffleHistory.Contains(item)));
+            ShuffleInPlace(_shuffleDeck);
         }
 
-        return prev;
+        if (_shuffleHistoryIndex < _shuffleHistory.Count - 1)
+        {
+            _shuffleHistoryIndex++;
+            var forward = _shuffleHistory[_shuffleHistoryIndex];
+            return PlayItem(forward) ? forward : null;
+        }
+
+        if (_shuffleDeck.Count == 0)
+        {
+            if (RepeatMode != RepeatMode.All)
+            {
+                return null;
+            }
+
+            ResetShuffleState();
+            return NextShuffled(visible);
+        }
+
+        var next = _shuffleDeck[0];
+        _shuffleDeck.RemoveAt(0);
+        _shuffleHistory.Add(next);
+        _shuffleHistoryIndex = _shuffleHistory.Count - 1;
+        return PlayItem(next) ? next : null;
+    }
+
+    private void ResetShuffleState()
+    {
+        _shuffleDeck.Clear();
+        _shuffleHistory.Clear();
+        _shuffleHistoryIndex = -1;
+    }
+
+    private static void ShuffleInPlace(List<PlaylistItem> items)
+    {
+        for (var i = items.Count - 1; i > 0; i--)
+        {
+            var j = Random.Shared.Next(i + 1);
+            (items[i], items[j]) = (items[j], items[i]);
+        }
     }
 
     /// <summary>Updates active playing row highlights across visible rows.</summary>
@@ -782,7 +900,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         {
             PlayRequested?.Invoke(nextItem);
         }
-        else if (!hitsActive && _playlist.Count == 0)
+        else if (_playlist.Count == 0)
         {
             PlaylistEmptied?.Invoke();
         }
@@ -839,6 +957,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         }
 
         var movedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var undoEntries = new List<UndoMoveEntry>();
         foreach (var sourcePath in targets)
         {
             var itemIdx = FindIndexByPath(sourcePath);
@@ -849,8 +968,14 @@ public sealed class PlaylistViewModel : ViewModelBase
             try
             {
                 var moveResult = _fileOperations.MoveFileWithRename(sourcePath, targetFolder);
+                if (string.Equals(moveResult.SourcePath, moveResult.DestinationPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    StatusMessage?.Invoke($"'{Path.GetFileName(sourcePath)}' is already in favorite slot {slotNumber}; nothing moved.");
+                    continue;
+                }
+
                 movedSet.Add(sourcePath);
-                _undoStack.Push(new UndoMoveRecord(
+                undoEntries.Add(new UndoMoveEntry(
                     moveResult,
                     originalItem,
                     WasPlaying: hitsActive && string.Equals(sourcePath, currentPath, StringComparison.OrdinalIgnoreCase)));
@@ -871,6 +996,8 @@ public sealed class PlaylistViewModel : ViewModelBase
             return false;
         }
 
+        _undoStack.Push(new UndoMoveRecord(undoEntries));
+
         _playlist.RemoveItems(movedSet);
         RefreshPlaylistItems();
         OnPropertyChanged(nameof(CanUndo));
@@ -884,7 +1011,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         {
             PlayRequested?.Invoke(next);
         }
-        else if (!hitsActive && _playlist.Count == 0)
+        else if (_playlist.Count == 0)
         {
             PlaylistEmptied?.Invoke();
         }
@@ -914,28 +1041,40 @@ public sealed class PlaylistViewModel : ViewModelBase
             return false;
         }
 
-        var record = _undoStack.Pop();
-        OnPropertyChanged(nameof(CanUndo));
-        (UndoMoveCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        var record = _undoStack.Peek();
 
         try
         {
-            var restored = _fileOperations.UndoMove(record.MoveResult);
-            var restoredItem = CloneWithPath(record.OriginalItem, restored.DestinationPath);
-            _playlist.AddItems([restoredItem]);
-            _playlist.ReapplySort();
-            RefreshPlaylistItems();
-
-            if (_libraryStore is not null)
+            var restoredItems = new List<PlaylistItem>(record.Entries.Count);
+            PlaylistItem? restoredPlayingItem = null;
+            foreach (var entry in record.Entries.Reverse())
             {
-                _ = _libraryStore.RenamePathAsync(record.MoveResult.DestinationPath, restored.DestinationPath);
+                var restored = _fileOperations.UndoMove(entry.MoveResult);
+                var restoredItem = CloneWithPath(entry.OriginalItem, restored.DestinationPath);
+                restoredItems.Add(restoredItem);
+                if (entry.WasPlaying)
+                {
+                    restoredPlayingItem = restoredItem;
+                }
+                if (_libraryStore is not null)
+                {
+                    _ = _libraryStore.RenamePathAsync(entry.MoveResult.DestinationPath, restored.DestinationPath);
+                }
             }
 
-            StatusMessage?.Invoke($"Undo: restored {Path.GetFileName(restored.DestinationPath)}");
+            _undoStack.Pop();
+            OnPropertyChanged(nameof(CanUndo));
+            (UndoMoveCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            _playlist.AddItems(restoredItems);
+            RefreshPlaylistItems();
 
-            if (record.WasPlaying)
+            StatusMessage?.Invoke(record.Entries.Count == 1
+                ? $"Undo: restored {Path.GetFileName(restoredItems[0].FilePath)}"
+                : $"Undo: restored {record.Entries.Count} items");
+
+            if (restoredPlayingItem is not null)
             {
-                PlayItem(restoredItem);
+                PlayItem(restoredPlayingItem);
             }
 
             return true;
@@ -1237,7 +1376,12 @@ public sealed class PlaylistViewModel : ViewModelBase
             return;
         }
 
-        await UiDispatcher.InvokeAsync(_uiDispatch, () => _playlist.ReplacePreSortedItems(preSorted)).ConfigureAwait(false);
+        await UiDispatcher.InvokeAsync(_uiDispatch, () =>
+        {
+            _playlist.ReplacePreSortedItems(preSorted);
+            ResetUndoHistory();
+            ResetShuffleState();
+        }).ConfigureAwait(false);
         if (!ct.IsCancellationRequested)
         {
             await RefreshPlaylistItemsAsync(ct).ConfigureAwait(false);

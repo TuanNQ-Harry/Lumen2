@@ -957,7 +957,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
             IsPdfMode = true;
             CurrentMediaItem = item;
-            Playlist.SyncCurrentItem(item.FilePath);
+            Playlist.SyncCurrentItem(item.FilePath, item);
             PdfLoadRequested?.Invoke(item.FilePath);
             StatusText = item.FileName;
             return;
@@ -979,7 +979,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
             IsPhotoMode = true;
             CurrentMediaItem = item;
-            Playlist.SyncCurrentItem(item.FilePath);
+            Playlist.SyncCurrentItem(item.FilePath, item);
             var siblingImages = Playlist.Model.Items
                 .Where(x => x.IsImage)
                 .Select(x => x.FilePath)
@@ -1002,7 +1002,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         CurrentMediaItem = item;
-        Playlist.SyncCurrentItem(item.FilePath);
+        Playlist.SyncCurrentItem(item.FilePath, item);
 
         string playableTarget = item.FilePath;
         if (SupportedExtensions.IsLoopingAnimation(item.FilePath) &&
@@ -1516,7 +1516,10 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         Playlist.PlaylistEmptied += () =>
         {
             ResetFolderContext();
-            _ = StopPlaybackAsync();
+            if (Playback.HasActiveMedia || IsLiveTranslationEnabled)
+            {
+                _ = StopPlaybackAsync();
+            }
         };
         Playlist.StatusMessage += msg =>
         {
@@ -1568,10 +1571,22 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         Playback.VideoSizeChanged += (width, height) =>
         {
-            if (CurrentMediaItem is { IsImage: false, IsDocument: false } current && width > 0 && height > 0)
+            if (CurrentMediaItem is { IsVideo: true } current && width > 0 && height > 0)
             {
                 current.PixelWidth = width;
                 current.PixelHeight = height;
+                Playlist.RefreshRowMetadata([current.FilePath]);
+                if (Playlist.SortMode is SortMode.ResolutionAsc or SortMode.ResolutionDesc)
+                {
+                    Playlist.Model.ReapplySort();
+                    Playlist.RefreshPlaylistItems();
+                }
+
+                if (_disposed == 0 && File.Exists(current.FilePath))
+                {
+                    var entry = MediaEntryUpsert.FromPlaylistItem(current, TryGetLastWriteUtcTicks(current.FilePath));
+                    _ = PersistMetadataSafelyAsync(entry);
+                }
             }
 
             if (IsLiveTranslationEnabled && _translationSession is not null)
@@ -1740,7 +1755,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             Playlist.SetFolderItems(folderPath, allItems);
             if (activeItem is not null)
             {
-                Playlist.SyncCurrentItem(activeItem.FilePath);
+                Playlist.SyncCurrentItem(activeItem.FilePath, activeItem);
             }
 
             ThumbnailGridRefreshRequested?.Invoke();
