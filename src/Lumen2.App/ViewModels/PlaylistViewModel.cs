@@ -77,7 +77,7 @@ public sealed class PlaylistViewModel : ViewModelBase
     private sealed record UndoMoveEntry(FileMoveResult MoveResult, PlaylistItem OriginalItem, bool WasPlaying);
     private sealed record UndoMoveRecord(IReadOnlyList<UndoMoveEntry> Entries);
 
-    private sealed record DisplayRowDescriptor(
+    private readonly record struct DisplayRowDescriptor(
         bool IsGroupHeader,
         string GroupFolderPath,
         int GroupItemCount,
@@ -189,6 +189,8 @@ public sealed class PlaylistViewModel : ViewModelBase
 
     private readonly global::Lumen2.App.Helpers.BulkObservableCollection<PlaylistItemViewModel> _items = [];
     private readonly Dictionary<string, PlaylistItemViewModel> _rowsByPath = new(StringComparer.OrdinalIgnoreCase);
+    private CancellationTokenSource? _refreshCts;
+    private int _refreshGeneration;
     private Dictionary<string, List<PlaylistItemViewModel>>? _duplicateRowsByPath;
     private PlaylistItemViewModel? _playingRow;
     private int _indexedMutationVersion = -1;
@@ -224,7 +226,14 @@ public sealed class PlaylistViewModel : ViewModelBase
             {
                 ResetShuffleState();
                 OnPropertyChanged(nameof(ItemCountText));
-                RefreshPlaylistItems();
+                if (SynchronizationContext.Current is System.Windows.Threading.DispatcherSynchronizationContext)
+                {
+                    _ = DebouncedRefreshPlaylistItemsAsync();
+                }
+                else
+                {
+                    RefreshPlaylistItems();
+                }
             }
         }
     }
@@ -498,15 +507,7 @@ public sealed class PlaylistViewModel : ViewModelBase
             return -1;
         }
 
-        for (var i = 0; i < _playlist.Items.Count; i++)
-        {
-            if (string.Equals(_playlist.Items[i].FilePath, filePath, StringComparison.OrdinalIgnoreCase))
-            {
-                return i;
-            }
-        }
-
-        return -1;
+        return _playlist.FindIndexByPath(filePath);
     }
 
     /// <summary>Replaces the entire playlist contents and applies the active sort mode.</summary>
@@ -1270,14 +1271,56 @@ public sealed class PlaylistViewModel : ViewModelBase
     public async Task RefreshPlaylistItemsAsync(CancellationToken ct = default)
     {
         using var scope = _perfLog?.Measure("playlist", "refresh_items_async");
-        var descriptors = await Task.Run(() => BuildDescriptors(ct), ct).ConfigureAwait(false);
+        var generation = Interlocked.Increment(ref _refreshGeneration);
+        var snapshot = CaptureRefreshSnapshot();
+        var descriptors = await Task.Run(() => BuildDescriptors(snapshot, ct), ct).ConfigureAwait(false);
         if (ct.IsCancellationRequested)
         {
             return;
         }
 
-        await UiDispatcher.InvokeAsync(_uiDispatch, () => ApplyDescriptors(descriptors)).ConfigureAwait(false);
+        await UiDispatcher.InvokeAsync(_uiDispatch, () =>
+        {
+            if (generation == Volatile.Read(ref _refreshGeneration)) ApplyDescriptors(descriptors);
+        }).ConfigureAwait(false);
     }
+
+    private async Task DebouncedRefreshPlaylistItemsAsync()
+    {
+        _refreshCts?.Cancel();
+        _refreshCts?.Dispose();
+        _refreshCts = new CancellationTokenSource();
+        try
+        {
+            await Task.Delay(175, _refreshCts.Token).ConfigureAwait(false);
+            await RefreshPlaylistItemsAsync(_refreshCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_refreshCts.IsCancellationRequested) { }
+    }
+
+    private RefreshSnapshot CaptureRefreshSnapshot() => new(
+        _playlist.Items.ToArray(),
+        new HashSet<string>(_collapsedGroups, StringComparer.OrdinalIgnoreCase),
+        new Dictionary<string, double>(_watchProgressByPath, StringComparer.OrdinalIgnoreCase),
+        _searchText,
+        _mediaFilter,
+        _sortMode,
+        _groupSortMode,
+        _groupByFolder,
+        _groupByParentFolder,
+        _playlist.ParentRootFolder);
+
+    private sealed record RefreshSnapshot(
+        IReadOnlyList<PlaylistItem> Items,
+        HashSet<string> CollapsedGroups,
+        Dictionary<string, double> WatchProgress,
+        string SearchText,
+        PlaylistMediaFilter MediaFilter,
+        SortMode SortMode,
+        SortMode? GroupSortMode,
+        bool GroupByFolder,
+        bool GroupByParentFolder,
+        string? ParentRootFolder);
 
     /// <summary>Saves the active playlist to an M3U8 file.</summary>
     public void SavePlaylist(string m3uPath) =>
@@ -1319,6 +1362,12 @@ public sealed class PlaylistViewModel : ViewModelBase
             if (count == 0)
             {
                 return [];
+            }
+
+            if (count > 10_000 && (sortMode is SortMode.NameAsc or SortMode.NameDesc))
+            {
+                // Avoid millions of synchronous NTFS stats on giant playlists. Metadata probing can fill these later.
+                return loadedPaths.Select(path => new PlaylistItem(path, 0)).ToList();
             }
 
             var resolved = new PlaylistItem?[count];
@@ -1392,36 +1441,39 @@ public sealed class PlaylistViewModel : ViewModelBase
     public IReadOnlyList<string> ReadPlaylistEntries(string m3uPath) =>
         _playlistIo.LoadM3u(m3uPath);
 
-    private List<DisplayRowDescriptor> BuildDescriptors(CancellationToken ct = default)
+    private List<DisplayRowDescriptor> BuildDescriptors(CancellationToken ct = default) => BuildDescriptors(CaptureRefreshSnapshot(), ct);
+
+    private List<DisplayRowDescriptor> BuildDescriptors(RefreshSnapshot snapshot, CancellationToken ct = default)
     {
-        var source = _playlist.Items;
-        var hasFilter = !string.IsNullOrWhiteSpace(_searchText);
+        var source = snapshot.Items;
+        var query = snapshot.SearchText;
+        var hasFilter = !string.IsNullOrWhiteSpace(query);
+        bool searchPath = query.Contains('\\') || query.Contains('/');
         var filtered = new List<PlaylistItem>(source.Count);
 
         for (var i = 0; i < source.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
             var item = source[i];
-            if (!MatchesMediaFilter(item))
+            if (!MatchesMediaFilter(item, snapshot.MediaFilter, snapshot.WatchProgress))
             {
                 continue;
             }
 
             if (!hasFilter ||
-                item.FileName.Contains(_searchText, StringComparison.OrdinalIgnoreCase) ||
-                item.FilePath.Contains(_searchText, StringComparison.OrdinalIgnoreCase))
+                (searchPath ? item.FilePath : item.FileName).Contains(query, StringComparison.OrdinalIgnoreCase))
             {
                 filtered.Add(item);
             }
         }
 
         var rows = new List<DisplayRowDescriptor>(filtered.Count + 16);
-        if (!_groupByFolder && !_groupByParentFolder)
+        if (!snapshot.GroupByFolder && !snapshot.GroupByParentFolder)
         {
             for (var i = 0; i < filtered.Count; i++)
             {
                 var item = filtered[i];
-                _watchProgressByPath.TryGetValue(item.FilePath, out var progress);
+                snapshot.WatchProgress.TryGetValue(item.FilePath, out var progress);
                 rows.Add(new DisplayRowDescriptor(false, string.Empty, 0, true, item, i, progress));
             }
 
@@ -1430,9 +1482,9 @@ public sealed class PlaylistViewModel : ViewModelBase
 
         // Preserve PlaylistModel's SortMode-ordered groups and items rather than re-sorting alphabetically by folder path.
         var rowIdx = 0;
-        if (_groupByParentFolder)
+        if (snapshot.GroupByParentFolder)
         {
-            AppendFolderTreeRows(filtered, rows, ref rowIdx, ct);
+            AppendFolderTreeRows(filtered, rows, ref rowIdx, ct, snapshot);
             return rows;
         }
 
@@ -1441,7 +1493,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         {
             ct.ThrowIfCancellationRequested();
             var collapseKey = $"folder|{group.Key}";
-            var expanded = !_collapsedGroups.Contains(collapseKey);
+            var expanded = !snapshot.CollapsedGroups.Contains(collapseKey);
             var groupList = group.ToList();
             var groupTotalBytes = SumItemSizes(groupList);
             rows.Add(new DisplayRowDescriptor(
@@ -1463,7 +1515,7 @@ public sealed class PlaylistViewModel : ViewModelBase
 
             foreach (var item in groupList)
             {
-                _watchProgressByPath.TryGetValue(item.FilePath, out var progress);
+                snapshot.WatchProgress.TryGetValue(item.FilePath, out var progress);
                 rows.Add(new DisplayRowDescriptor(false, group.Key, groupList.Count, true, item, rowIdx++, progress, GroupDepth: 0));
             }
         }
@@ -1489,10 +1541,11 @@ public sealed class PlaylistViewModel : ViewModelBase
         IReadOnlyList<PlaylistItem> items,
         List<DisplayRowDescriptor> rows,
         ref int rowIdx,
-        CancellationToken ct)
+        CancellationToken ct,
+        RefreshSnapshot snapshot)
     {
         var folders = items.Select(i => i.FolderPath).Where(f => !string.IsNullOrWhiteSpace(f)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var baseFolder = _playlist.ParentRootFolder;
+        var baseFolder = snapshot.ParentRootFolder;
         if (string.IsNullOrWhiteSpace(baseFolder) && folders.Count > 0)
         {
             baseFolder = folders[0];
@@ -1576,17 +1629,17 @@ public sealed class PlaylistViewModel : ViewModelBase
             roots = [roots[0].Children.Values.Single()];
         }
 
-        foreach (var root in SortFolderNodes(roots))
+        foreach (var root in SortFolderNodes(roots, snapshot))
         {
-            AppendFolderTreeNode(root, rows, ref rowIdx, depth: 0, ct);
+            AppendFolderTreeNode(root, rows, ref rowIdx, depth: 0, ct, snapshot);
         }
     }
 
-    private void AppendFolderTreeNode(FolderTreeNode node, List<DisplayRowDescriptor> rows, ref int rowIdx, int depth, CancellationToken ct)
+    private void AppendFolderTreeNode(FolderTreeNode node, List<DisplayRowDescriptor> rows, ref int rowIdx, int depth, CancellationToken ct, RefreshSnapshot snapshot)
     {
         ct.ThrowIfCancellationRequested();
         var key = $"tree|{node.Path}";
-        var expanded = !_collapsedGroups.Contains(key);
+        var expanded = !snapshot.CollapsedGroups.Contains(key);
         rows.Add(new DisplayRowDescriptor(
             true,
             node.Path,
@@ -1608,19 +1661,19 @@ public sealed class PlaylistViewModel : ViewModelBase
             return;
         }
 
-        foreach (var item in SortTreeItems(node.DirectItems))
+        foreach (var item in SortTreeItems(node.DirectItems, snapshot))
         {
-            _watchProgressByPath.TryGetValue(item.FilePath, out var progress);
+            snapshot.WatchProgress.TryGetValue(item.FilePath, out var progress);
             rows.Add(new DisplayRowDescriptor(false, node.Path, node.RecursiveCount, true, item, rowIdx++, progress, depth + 1));
         }
 
-        foreach (var child in SortFolderNodes(node.Children.Values))
+        foreach (var child in SortFolderNodes(node.Children.Values, snapshot))
         {
-            AppendFolderTreeNode(child, rows, ref rowIdx, depth + 1, ct);
+            AppendFolderTreeNode(child, rows, ref rowIdx, depth + 1, ct, snapshot);
         }
     }
 
-    private IEnumerable<PlaylistItem> SortTreeItems(IEnumerable<PlaylistItem> items) => _sortMode switch
+    private IEnumerable<PlaylistItem> SortTreeItems(IEnumerable<PlaylistItem> items, RefreshSnapshot snapshot) => snapshot.SortMode switch
     {
         SortMode.NameDesc => items.OrderByDescending(i => i.FileName, NaturalSortComparer.Instance),
         SortMode.SizeAsc => items.OrderBy(i => i.FileSize).ThenBy(i => i.FileName, NaturalSortComparer.Instance),
@@ -1632,9 +1685,9 @@ public sealed class PlaylistViewModel : ViewModelBase
         _ => items.OrderBy(i => i.FileName, NaturalSortComparer.Instance)
     };
 
-    private IEnumerable<FolderTreeNode> SortFolderNodes(IEnumerable<FolderTreeNode> nodes)
+    private IEnumerable<FolderTreeNode> SortFolderNodes(IEnumerable<FolderTreeNode> nodes, RefreshSnapshot snapshot)
     {
-        var mode = _groupSortMode ?? _sortMode;
+        var mode = snapshot.GroupSortMode ?? snapshot.SortMode;
         var list = nodes.ToList();
         return mode switch
         {
@@ -1654,6 +1707,7 @@ public sealed class PlaylistViewModel : ViewModelBase
         var currentPath = _playlist.CurrentItem?.FilePath;
         var builtRows = new List<PlaylistItemViewModel>(descriptors.Count);
 
+        _rowsByPath.EnsureCapacity(descriptors.Count);
         _rowsByPath.Clear();
         _duplicateRowsByPath?.Clear();
         _playingRow = null;
@@ -1832,11 +1886,16 @@ public sealed class PlaylistViewModel : ViewModelBase
         return [];
     }
 
-    private bool MatchesMediaFilter(PlaylistItem item) => _mediaFilter switch
+    private bool MatchesMediaFilter(PlaylistItem item) => MatchesMediaFilter(item, _mediaFilter, _watchProgressByPath);
+
+    private static bool MatchesMediaFilter(
+        PlaylistItem item,
+        PlaylistMediaFilter filter,
+        IReadOnlyDictionary<string, double> watchProgress) => filter switch
     {
         PlaylistMediaFilter.Videos => item.Type == MediaType.Video,
         PlaylistMediaFilter.Images => item.Type == MediaType.Image,
-        PlaylistMediaFilter.Unwatched => !_watchProgressByPath.TryGetValue(item.FilePath, out double progress) || progress < 0.90,
+        PlaylistMediaFilter.Unwatched => !watchProgress.TryGetValue(item.FilePath, out double progress) || progress < 0.90,
         _ => true
     };
 

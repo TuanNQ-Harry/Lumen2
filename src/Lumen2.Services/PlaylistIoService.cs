@@ -63,22 +63,33 @@ public sealed class PlaylistIoService : IPlaylistIoService
         }
 
         var baseDir = Path.GetDirectoryName(fullPlaylistPath);
-        var paths = new List<string>();
-
-        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-        string[] lines;
+        int capacity = 0;
         try
         {
-            using var reader = new StreamReader(fullPlaylistPath, Utf8Strict, detectEncodingFromByteOrderMarks: true);
-            lines = reader.ReadToEnd().Split(["\r\n", "\n", "\r"], StringSplitOptions.None);
+            var length = new FileInfo(fullPlaylistPath).Length;
+            capacity = (int)Math.Min(int.MaxValue, Math.Max(16, length / 96));
+        }
+        catch (IOException) { }
+        var paths = new List<string>(capacity);
+
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        try
+        {
+            using var reader = new StreamReader(fullPlaylistPath, Utf8Strict, detectEncodingFromByteOrderMarks: true, bufferSize: 64 * 1024);
+            LoadLines(reader, paths, baseDir, verifyExists);
         }
         catch (DecoderFallbackException)
         {
-            using var reader = new StreamReader(fullPlaylistPath, Encoding.GetEncoding(1252), detectEncodingFromByteOrderMarks: true);
-            lines = reader.ReadToEnd().Split(["\r\n", "\n", "\r"], StringSplitOptions.None);
+            using var reader = new StreamReader(fullPlaylistPath, Encoding.GetEncoding(1252), detectEncodingFromByteOrderMarks: true, bufferSize: 64 * 1024);
+            paths.Clear();
+            LoadLines(reader, paths, baseDir, verifyExists);
         }
+        return paths;
+    }
 
-        foreach (var rawLine in lines)
+    private static void LoadLines(StreamReader reader, List<string> paths, string? baseDir, bool verifyExists)
+    {
+        while (reader.ReadLine() is { } rawLine)
         {
             var line = rawLine.Trim();
             if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
@@ -127,7 +138,6 @@ public sealed class PlaylistIoService : IPlaylistIoService
             }
         }
 
-        return paths;
     }
 
 }

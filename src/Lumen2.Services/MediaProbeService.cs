@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Buffers;
 using System.Globalization;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using Lumen2.Core.Models;
 
@@ -16,9 +18,11 @@ public sealed record MediaProbeResult(double? Duration, int? PixelWidth, int? Pi
 /// Reads common still-image dimensions (PNG, JPEG, GIF, BMP, WebP) directly via pure-C# binary headers
 /// without WPF or spawning <c>ffprobe</c>, falling back to <c>ffprobe</c> only when explicitly requested for videos/audio/unsupported formats.
 /// </summary>
-public sealed class MediaProbeService : IDisposable
+public sealed partial class MediaProbeService : IDisposable
 {
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
+    [GeneratedRegex(@"/MediaBox\s*\[\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\]", RegexOptions.CultureInvariant)]
+    private static partial Regex MediaBoxRegex();
 
     private readonly SemaphoreSlim _semaphore = new(4, 4);
     private readonly CancellationTokenSource _disposeCts = new();
@@ -68,7 +72,10 @@ public sealed class MediaProbeService : IDisposable
     /// Explicitly probes a single file on demand, checking the store cache (if configured),
     /// reading binary headers for common image formats, or invoking <c>ffprobe</c>.
     /// </summary>
-    public async Task<MediaProbeResult> ProbeFileAsync(string filePath, CancellationToken ct = default)
+    public Task<MediaProbeResult> ProbeFileAsync(string filePath, CancellationToken ct = default) =>
+        ProbeFileCoreAsync(filePath, ct, persistToStore: true);
+
+    private async Task<MediaProbeResult> ProbeFileCoreAsync(string filePath, CancellationToken ct, bool persistToStore)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
@@ -97,15 +104,6 @@ public sealed class MediaProbeService : IDisposable
 
         try
         {
-            if (_store is not null)
-            {
-                var cached = await _store.GetEntryAsync(filePath, effectiveCt).ConfigureAwait(false);
-                if (IsCacheComplete(extension, cached, fileSize, lastModifiedTicks))
-                {
-                    return new MediaProbeResult(cached!.Duration, cached.PixelWidth, cached.PixelHeight);
-                }
-            }
-
             if (SupportedExtensions.Document.Contains(extension) || mediaType == MediaType.Document)
             {
                 var pdfResult = await Task.Run(() => TryReadPdfHeaderDimensions(filePath), effectiveCt)
@@ -119,8 +117,10 @@ public sealed class MediaProbeService : IDisposable
 
                 if (pdfResult.PixelWidth.HasValue && pdfResult.PixelHeight.HasValue)
                 {
-                    await SaveToStoreAsync(filePath, fileSize, lastModifiedTicks, mediaType, pdfResult, effectiveCt)
-                        .ConfigureAwait(false);
+                    if (persistToStore)
+                    {
+                        await SaveToStoreAsync(filePath, fileSize, lastModifiedTicks, mediaType, pdfResult, effectiveCt).ConfigureAwait(false);
+                    }
                 }
 
                 return pdfResult;
@@ -132,8 +132,10 @@ public sealed class MediaProbeService : IDisposable
                     .ConfigureAwait(false);
                 if (headerResult.PixelWidth is > 0 && headerResult.PixelHeight is > 0)
                 {
-                    await SaveToStoreAsync(filePath, fileSize, lastModifiedTicks, mediaType, headerResult, effectiveCt)
-                        .ConfigureAwait(false);
+                    if (persistToStore)
+                    {
+                        await SaveToStoreAsync(filePath, fileSize, lastModifiedTicks, mediaType, headerResult, effectiveCt).ConfigureAwait(false);
+                    }
                     return headerResult;
                 }
             }
@@ -191,8 +193,10 @@ public sealed class MediaProbeService : IDisposable
 
                 if (merged.Duration.HasValue || merged.PixelWidth.HasValue || merged.PixelHeight.HasValue)
                 {
-                    await SaveToStoreAsync(filePath, fileSize, lastModifiedTicks, mediaType, merged, effectiveCt)
-                        .ConfigureAwait(false);
+                    if (persistToStore)
+                    {
+                        await SaveToStoreAsync(filePath, fileSize, lastModifiedTicks, mediaType, merged, effectiveCt).ConfigureAwait(false);
+                    }
                 }
 
                 return merged;
@@ -224,6 +228,7 @@ public sealed class MediaProbeService : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         using var linkedCts = CreateLinkedTokenSource(ct);
+        var pendingWrites = new System.Collections.Concurrent.ConcurrentBag<MediaEntryUpsert>();
         try
         {
             await Parallel.ForEachAsync(
@@ -238,7 +243,7 @@ public sealed class MediaProbeService : IDisposable
                     MediaProbeResult metadata;
                     try
                     {
-                        metadata = await ProbeFileAsync(item.FilePath, token).ConfigureAwait(false);
+                        metadata = await ProbeFileCoreAsync(item.FilePath, token, persistToStore: false).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (token.IsCancellationRequested)
                     {
@@ -264,7 +269,28 @@ public sealed class MediaProbeService : IDisposable
                         item.PixelWidth = metadata.PixelWidth;
                         item.PixelHeight = metadata.PixelHeight;
                     }
+
+                    if (_store is not null && (metadata.Duration.HasValue || metadata.PixelWidth.HasValue || metadata.PixelHeight.HasValue))
+                    {
+                        try
+                        {
+                            var info = new FileInfo(item.FilePath);
+                            if (info.Exists)
+                            {
+                                pendingWrites.Add(new MediaEntryUpsert(
+                                    item.FilePath, info.Length, info.LastWriteTimeUtc.Ticks,
+                                    SupportedExtensions.GetMediaType(item.FilePath), metadata.Duration,
+                                    metadata.PixelWidth, metadata.PixelHeight));
+                            }
+                        }
+                        catch (IOException) { }
+                    }
                 }).ConfigureAwait(false);
+
+            if (_store is not null && !pendingWrites.IsEmpty)
+            {
+                await _store.UpsertBatchAsync(pendingWrites, linkedCts.Token).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (_disposed && !ct.IsCancellationRequested)
         {
@@ -423,18 +449,17 @@ public sealed class MediaProbeService : IDisposable
                 bufferSize: 4096,
                 FileOptions.SequentialScan);
 
-            byte[] buf = new byte[(int)Math.Min(128 * 1024, stream.Length)];
-            int read = ReadUpTo(stream, buf);
-            if (read < 8 || !System.Text.Encoding.ASCII.GetString(buf, 0, Math.Min(read, 16)).Contains("%PDF-", StringComparison.Ordinal))
+            byte[] buf = ArrayPool<byte>.Shared.Rent((int)Math.Min(128 * 1024, Math.Max(1, stream.Length)));
+            try
             {
-                return new MediaProbeResult(null, null, null);
-            }
+                int read = ReadUpTo(stream, buf);
+                if (read < 8 || !System.Text.Encoding.ASCII.GetString(buf, 0, Math.Min(read, 16)).Contains("%PDF-", StringComparison.Ordinal))
+                {
+                    return new MediaProbeResult(null, null, null);
+                }
 
-            string text = System.Text.Encoding.Latin1.GetString(buf, 0, read);
-            var match = System.Text.RegularExpressions.Regex.Match(
-                text,
-                @"/MediaBox\s*\[\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\]",
-                System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+                string text = System.Text.Encoding.Latin1.GetString(buf, 0, read);
+                var match = MediaBoxRegex().Match(text);
 
             // Rebuilt/appended PDFs often place the /Pages /MediaBox near EOF instead of the start.
             if (!match.Success && stream.CanSeek && stream.Length > buf.Length)
@@ -445,10 +470,7 @@ public sealed class MediaProbeService : IDisposable
                 if (tailRead > 0)
                 {
                     string tailText = System.Text.Encoding.Latin1.GetString(buf, 0, tailRead);
-                    match = System.Text.RegularExpressions.Regex.Match(
-                        tailText,
-                        @"/MediaBox\s*\[\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\]",
-                        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+                    match = MediaBoxRegex().Match(tailText);
                 }
             }
 
@@ -471,7 +493,12 @@ public sealed class MediaProbeService : IDisposable
                 }
             }
 
-            return new MediaProbeResult(null, null, null);
+                return new MediaProbeResult(null, null, null);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {

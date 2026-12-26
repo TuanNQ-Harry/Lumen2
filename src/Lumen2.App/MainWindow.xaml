@@ -15,6 +15,26 @@
         Closing="Window_Closing">
 
     <Grid>
+        <Grid.Resources>
+            <DataTemplate x:Key="PlaylistGroupHeaderTemplate">
+                <Button Command="{Binding ToggleExpandCommand}" ToolTip="{Binding GroupSummaryTooltip}" Background="{StaticResource BgTertiaryBrush}" BorderThickness="0" HorizontalContentAlignment="Stretch" Margin="{Binding RowIndentMargin}" Padding="8,5">
+                    <DockPanel LastChildFill="True">
+                        <TextBlock DockPanel.Dock="Left" Text="&#xE8B7;" FontFamily="{StaticResource IconFont}" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,6,0" />
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding GroupCountText}" Foreground="{StaticResource TextSecondaryBrush}" FontSize="11" Margin="8,0,0,0" />
+                        <TextBlock Text="{Binding GroupTitle}" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                </Button>
+            </DataTemplate>
+            <DataTemplate x:Key="PlaylistMediaItemTemplate">
+                <Border Background="{Binding IsPlaying, Converter={StaticResource PlayingRowBrushConverter}}" CornerRadius="4" Margin="{Binding RowIndentMargin}" Padding="6,5">
+                    <DockPanel LastChildFill="True">
+                        <TextBlock DockPanel.Dock="Left" Text="{Binding MediaType, Converter={StaticResource MediaTypeGlyphConverter}}" FontFamily="{StaticResource IconFont}" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,8,0" />
+                        <TextBlock Text="{Binding FileName}" ToolTip="{Binding FilePath}" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                </Border>
+            </DataTemplate>
+            <views:PlaylistRowTemplateSelector x:Key="PlaylistRowTemplateSelector" GroupHeaderTemplate="{StaticResource PlaylistGroupHeaderTemplate}" MediaItemTemplate="{StaticResource PlaylistMediaItemTemplate}" />
+        </Grid.Resources>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -431,7 +451,8 @@
                              MouseDoubleClick="PlaylistListBox_MouseDoubleClick"
                              SelectionChanged="PlaylistListBox_SelectionChanged"
                              PreviewMouseRightButtonDown="PlaylistListBox_PreviewMouseRightButtonDown"
-                             MouseRightButtonUp="PlaylistListBox_MouseRightButtonUp">
+                             MouseRightButtonUp="PlaylistListBox_MouseRightButtonUp"
+                             ItemTemplateSelector="{StaticResource PlaylistRowTemplateSelector}">
                         <ListBox.ItemContainerStyle>
                             <Style TargetType="{x:Type ListBoxItem}" BasedOn="{StaticResource {x:Type ListBoxItem}}">
                                 <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}" />

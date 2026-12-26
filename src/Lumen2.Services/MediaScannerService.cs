@@ -1,4 +1,5 @@
 using Lumen2.Core.Models;
+using System.IO.Enumeration;
 
 namespace Lumen2.Services;
 
@@ -131,44 +132,31 @@ public sealed class MediaScannerService
             state.DirectoriesVisited++;
             progress?.Report(new MediaScanProgress(state.FilesFound, state.DirectoriesVisited, directory));
 
-            IEnumerable<string> files;
+            IEnumerable<ScanEntry> entries;
             try
             {
-                files = Directory.EnumerateFiles(directory, "*", localOptions);
+                entries = new FileSystemEnumerable<ScanEntry>(
+                    directory,
+                    (ref FileSystemEntry entry) => new ScanEntry(entry.ToFullPath(), entry.IsDirectory, entry.Length),
+                    localOptions);
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException or IOException)
             {
                 continue;
             }
 
-            foreach (var file in files)
+            foreach (var entry in entries)
             {
                 ct.ThrowIfCancellationRequested();
-                if (SupportedExtensions.IsSupported(file))
+                var path = entry.Path;
+                if (!entry.IsDirectory && SupportedExtensions.IsSupported(path))
                 {
-                    yield return file;
+                    yield return path;
                 }
-            }
-
-            if (!recursive)
-            {
-                continue;
-            }
-
-            IEnumerable<string> directories;
-            try
-            {
-                directories = Directory.EnumerateDirectories(directory, "*", localOptions);
-            }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or DirectoryNotFoundException or IOException)
-            {
-                continue;
-            }
-
-            foreach (var child in directories)
-            {
-                ct.ThrowIfCancellationRequested();
-                stack.Push(child);
+                if (recursive && entry.IsDirectory)
+                {
+                    stack.Push(path);
+                }
             }
 
             await Task.Yield();
@@ -196,4 +184,6 @@ public sealed class MediaScannerService
         public int FilesFound;
         public int DirectoriesVisited;
     }
+
+    private readonly record struct ScanEntry(string Path, bool IsDirectory, long Length);
 }

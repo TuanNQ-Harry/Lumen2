@@ -13,6 +13,8 @@ public sealed class PlaylistModel
     private bool _groupByParentFolder;
     private string? _parentRootFolder;
     private int _currentIndex = -1;
+    private Dictionary<string, int>? _pathIndex;
+    private bool _pathIndexDirty = true;
 
     /// <summary>Read-only view of items in current sort order.</summary>
     public IReadOnlyList<PlaylistItem> Items => _items;
@@ -111,7 +113,9 @@ public sealed class PlaylistModel
         _items.Clear();
         _items.AddRange(items);
         ApplySort();
+        _pathIndexDirty = true;
         _currentIndex = _items.Count > 0 ? 0 : -1;
+        _pathIndexDirty = true;
     }
 
     /// <summary>
@@ -140,6 +144,7 @@ public sealed class PlaylistModel
         var current = CurrentItem;
         _items.AddRange(items);
         ApplySort();
+        _pathIndexDirty = true;
 
         if (current is not null)
         {
@@ -208,6 +213,7 @@ public sealed class PlaylistModel
         }
 
         _items.RemoveAt(index);
+        _pathIndexDirty = true;
 
         if (_items.Count == 0)
         {
@@ -285,6 +291,7 @@ public sealed class PlaylistModel
         }
 
         _items.RemoveRange(writeIndex, removedCount);
+        _pathIndexDirty = true;
 
         if (_items.Count == 0)
         {
@@ -528,26 +535,34 @@ public sealed class PlaylistModel
             return false;
         }
 
-        var cand = candidateFolder.Trim().Replace('/', '\\').TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var root = rootFolder.Trim().Replace('/', '\\').TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (cand.Length == 0 && root.Length == 0)
+        var cand = candidateFolder.AsSpan().Trim();
+        var root = rootFolder.AsSpan().Trim();
+        while (cand.Length > 0 && IsSeparator(cand[^1])) cand = cand[..^1];
+        while (root.Length > 0 && IsSeparator(root[^1])) root = root[..^1];
+        if (cand.Equals(root, StringComparison.OrdinalIgnoreCase)) return true;
+        if (root.Length == 0 || cand.Length <= root.Length) return false;
+        for (int i = 0; i < root.Length; i++)
         {
-            return string.Equals(candidateFolder.Trim(), rootFolder.Trim(), StringComparison.OrdinalIgnoreCase);
+            char left = cand[i], right = root[i];
+            if (IsSeparator(left) && IsSeparator(right)) continue;
+            if (char.ToUpperInvariant(left) != char.ToUpperInvariant(right)) return false;
         }
+        return IsSeparator(cand[root.Length]);
+    }
 
-        if (string.Equals(cand, root, StringComparison.OrdinalIgnoreCase))
+    private static bool IsSeparator(char value) => value is '\\' or '/';
+
+    /// <summary>Returns the current item's index by path using a lazy case-insensitive index.</summary>
+    public int FindIndexByPath(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return -1;
+        if (_pathIndexDirty || _pathIndex is null)
         {
-            return true;
+            _pathIndex = new Dictionary<string, int>(_items.Count, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _items.Count; i++) _pathIndex.TryAdd(_items[i].FilePath, i);
+            _pathIndexDirty = false;
         }
-
-        if (root.Length == 2 && root[1] == ':')
-        {
-            root += Path.DirectorySeparatorChar;
-            return cand.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return cand.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-               cand.StartsWith(root + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        return _pathIndex.TryGetValue(filePath, out int index) ? index : -1;
     }
 
     private static string GetParentFolderKey(PlaylistItem item)
@@ -658,36 +673,41 @@ public sealed class PlaylistModel
         string? parentRootFolder)
     {
         // Pre-compute each group's representative resolution once to avoid redundant work in OrderBy/ThenBy.
-        var groupResolutions = new Dictionary<string, (long Area, int Width, int Height)?>(
-            groupList.Count,
-            StringComparer.OrdinalIgnoreCase);
-
-        foreach (var group in groupList)
+        var entries = new ResolutionGroupSortEntry[groupList.Count];
+        for (int i = 0; i < entries.Length; i++)
         {
-            groupResolutions[group.Key] = GetGroupResolution(group, descending);
+            var group = groupList[i];
+            var resolution = GetGroupResolution(group, descending);
+            entries[i] = new ResolutionGroupSortEntry(
+                group,
+                resolution?.Area ?? 0L,
+                resolution?.Width ?? 0,
+                resolution?.Height ?? 0,
+                resolution is null,
+                GetGroupSortName(group.Key, parentRootFolder));
         }
 
-        if (descending)
+        Array.Sort(entries, (a, b) =>
         {
-            return groupList
-                .OrderBy(g => groupResolutions[g.Key] is null)
-                .ThenByDescending(g => groupResolutions[g.Key]?.Area ?? 0L)
-                .ThenByDescending(g => groupResolutions[g.Key]?.Width ?? 0)
-                .ThenByDescending(g => groupResolutions[g.Key]?.Height ?? 0)
-                .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
-                .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-        }
+            int result = a.Unknown.CompareTo(b.Unknown);
+            if (result != 0) return result;
+            result = descending ? b.Area.CompareTo(a.Area) : a.Area.CompareTo(b.Area);
+            if (result != 0) return result;
+            result = descending ? b.Width.CompareTo(a.Width) : a.Width.CompareTo(b.Width);
+            if (result != 0) return result;
+            result = descending ? b.Height.CompareTo(a.Height) : a.Height.CompareTo(b.Height);
+            if (result != 0) return result;
+            result = NaturalSortComparer.Instance.Compare(a.SortName, b.SortName);
+            return result != 0 ? result : StringComparer.OrdinalIgnoreCase.Compare(a.Group.Key, b.Group.Key);
+        });
 
-        return groupList
-            .OrderBy(g => groupResolutions[g.Key] is null)
-            .ThenBy(g => groupResolutions[g.Key]?.Area ?? 0L)
-            .ThenBy(g => groupResolutions[g.Key]?.Width ?? 0)
-            .ThenBy(g => groupResolutions[g.Key]?.Height ?? 0)
-            .ThenBy(g => GetGroupSortName(g.Key, parentRootFolder), NaturalSortComparer.Instance)
-            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        var sorted = new IGrouping<string, PlaylistItem>[entries.Length];
+        for (int i = 0; i < sorted.Length; i++) sorted[i] = entries[i].Group;
+        return sorted;
     }
+
+    private readonly record struct ResolutionGroupSortEntry(
+        IGrouping<string, PlaylistItem> Group, long Area, int Width, int Height, bool Unknown, string SortName);
 
     private static string GetGroupSortName(string key, string? parentRootFolder)
     {

@@ -739,7 +739,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             }
             else if (Directory.Exists(path))
             {
-                var scanned = _scannerService.ScanFolder(path, recursive: false);
+                var scanned = await Task.Run(() => _scannerService.ScanFolder(path, recursive: false), ct).ConfigureAwait(true);
                 foreach (var discovered in scanned)
                 {
                     if (seen.Add(discovered))
@@ -849,7 +849,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         try
         {
             var allItems = new List<PlaylistItem>();
-            await _scannerService.ScanPathsAsync(
+            await Task.Run(() => _scannerService.ScanPathsAsync(
                 [folderPath],
                 batchSize: 120,
                 onBatch: (batchPaths, _) =>
@@ -861,9 +861,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
                     return Task.CompletedTask;
                 },
-                progress: null,
+                progress: new Progress<MediaScanProgress>(p => StatusText = $"Scanning {p.FilesFound:n0} files..."),
                 ct: scanCt,
-                recursive: includeSubfolders).ConfigureAwait(true);
+                recursive: includeSubfolders), scanCt).ConfigureAwait(true);
 
             if (scanCt.IsCancellationRequested)
             {
@@ -1725,7 +1725,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         try
         {
             var allItems = new List<PlaylistItem>();
-            await _scannerService.ScanPathsAsync(
+            await Task.Run(() => _scannerService.ScanPathsAsync(
                 [folderPath],
                 batchSize: 120,
                 onBatch: (batchPaths, _) =>
@@ -1737,9 +1737,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
                     return Task.CompletedTask;
                 },
-                progress: null,
+                progress: new Progress<MediaScanProgress>(p => StatusText = $"Scanning {p.FilesFound:n0} files..."),
                 ct: scanCt,
-                recursive: includeSubfolders).ConfigureAwait(true);
+                recursive: includeSubfolders), scanCt).ConfigureAwait(true);
 
             if (scanCt.IsCancellationRequested || _disposed != 0)
             {

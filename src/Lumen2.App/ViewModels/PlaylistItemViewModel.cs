@@ -14,6 +14,9 @@ public sealed class PlaylistItemViewModel : ViewModelBase
     private bool _isSelected;
     private bool _isExpanded;
     private double _watchProgress;
+    private string? _durationText;
+    private string? _resolutionText;
+    private string? _sizeText;
 
     /// <summary>Creates a media item row ViewModel.</summary>
     public PlaylistItemViewModel(PlaylistItem item, int index, double watchProgress = 0d, int groupDepth = 0)
@@ -23,9 +26,6 @@ public sealed class PlaylistItemViewModel : ViewModelBase
         VisibleIndex = index;
         GroupDepth = Math.Max(0, groupDepth);
         _watchProgress = Math.Clamp(watchProgress, 0d, 1d);
-        DurationText = FormatPlaylistDuration(item);
-        ResolutionText = DisplayFormatHelper.FormatResolution(item.PixelWidth, item.PixelHeight);
-        SizeText = Lumen2.Core.FormatHelpers.FormatSize(item.FileSize);
     }
 
     /// <summary>Creates a folder group header row ViewModel.</summary>
@@ -124,13 +124,13 @@ public sealed class PlaylistItemViewModel : ViewModelBase
     public MediaType MediaType => Item?.Type ?? MediaType.Video;
 
     /// <summary>Formatted media duration.</summary>
-    public string DurationText { get; private set; } = string.Empty;
+    public string DurationText => _durationText ??= Item is null ? string.Empty : FormatPlaylistDuration(Item);
 
     /// <summary>Formatted resolution text when known.</summary>
-    public string ResolutionText { get; private set; } = string.Empty;
+    public string ResolutionText => _resolutionText ??= Item is null ? string.Empty : DisplayFormatHelper.FormatResolution(Item.PixelWidth, Item.PixelHeight);
 
     /// <summary>Formatted file size when known.</summary>
-    public string SizeText { get; private set; } = string.Empty;
+    public string SizeText => _sizeText ??= Item is null ? string.Empty : Lumen2.Core.FormatHelpers.FormatSize(Item.FileSize);
 
     /// <summary>True when this item is currently active in the player.</summary>
     public bool IsPlaying
@@ -168,13 +168,13 @@ public sealed class PlaylistItemViewModel : ViewModelBase
             return;
         }
 
-        DurationText = FormatPlaylistDuration(Item);
+        _durationText = FormatPlaylistDuration(Item);
         OnPropertyChanged(nameof(DurationText));
 
-        ResolutionText = DisplayFormatHelper.FormatResolution(Item.PixelWidth, Item.PixelHeight);
+        _resolutionText = DisplayFormatHelper.FormatResolution(Item.PixelWidth, Item.PixelHeight);
         OnPropertyChanged(nameof(ResolutionText));
 
-        SizeText = Lumen2.Core.FormatHelpers.FormatSize(Item.FileSize);
+        _sizeText = Lumen2.Core.FormatHelpers.FormatSize(Item.FileSize);
         OnPropertyChanged(nameof(SizeText));
     }
 
