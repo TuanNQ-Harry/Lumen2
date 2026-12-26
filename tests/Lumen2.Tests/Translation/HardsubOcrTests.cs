@@ -42,7 +42,8 @@ public sealed class HardsubOcrTests
                 useHardwareDecode: true);
 
             hwArgs.Should().ContainInOrder("-hwaccel", "d3d11va", "-ss", "12.5", "-t", "8.25", "-i", @"C:\media\clip.mp4", "-an");
-            hwArgs.Should().Contain(a => a.Contains("fps=2.5,crop=iw:ih*0.40:0:ih*0.56", StringComparison.Ordinal));
+            hwArgs.Should().Contain(a => a.Contains("fps=2.5,crop=iw:ih*0.32:0:ih*0.66,scale=960:540", StringComparison.Ordinal));
+            hwArgs.Should().NotContain(a => a.Contains("pad=", StringComparison.Ordinal));
             hwArgs.Should().ContainInOrder("-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1");
 
             IReadOnlyList<string> swArgs = FfmpegSubtitleFrameExtractor.BuildArguments(

@@ -69,6 +69,15 @@ public sealed class FfmpegAudioExtractorTests
 
             enhancedArgs.Should().ContainInOrder("-af", "highpass=f=100,lowpass=f=7200");
             enhancedArgs.Should().NotContain(a => a.Contains("dynaudnorm", StringComparison.OrdinalIgnoreCase));
+
+            IReadOnlyList<string> enhancedWithoutSpeechFilter = FfmpegAudioExtractor.BuildArguments(
+                @"C:\media\clip 01.mp4",
+                TimeSpan.FromSeconds(2),
+                TimeSpan.FromSeconds(10),
+                ffmpegStreamIndex: null,
+                speechFilter: false,
+                enhancedVoice: true);
+            enhancedWithoutSpeechFilter.Should().ContainInOrder("-af", "highpass=f=100,lowpass=f=7200");
         }
         finally
         {

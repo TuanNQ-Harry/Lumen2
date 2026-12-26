@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Security.Cryptography;
 using Lumen2.Core.Models;
 
 namespace Lumen2.Translation;
@@ -15,6 +16,7 @@ namespace Lumen2.Translation;
 public sealed partial class WebNeuralTextTranslator : ITextTranslator
 {
     private const int MaxBatchSize = 12;
+    private const int MaxFallbackParallelism = 4;
     private readonly HttpClient _httpClient;
     private readonly bool _ownsHttpClient;
     private int _disposed;
@@ -102,11 +104,20 @@ public sealed partial class WebNeuralTextTranslator : ITextTranslator
 
         // Fallback cleanly to individual per-line calls if the neural model merged/split newlines.
         var individual = new string[slice.Length];
-        for (int i = 0; i < slice.Length; i++)
+        using var gate = new SemaphoreSlim(MaxFallbackParallelism, MaxFallbackParallelism);
+        Task[] tasks = Enumerable.Range(0, slice.Length).Select(async i =>
         {
-            ct.ThrowIfCancellationRequested();
-            individual[i] = await TranslateSingleLineAsync(slice[i], sourceCode, targetCode, ct).ConfigureAwait(false);
-        }
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                individual[i] = await TranslateSingleLineAsync(slice[i], sourceCode, targetCode, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }).ToArray();
+        await Task.WhenAll(tasks).ConfigureAwait(false);
 
         return individual;
     }
@@ -366,7 +377,10 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
     /// <summary>Normalizes LLM endpoints including base Google AI Studio and Vertex AI hosts.</summary>
     public static string NormalizeEndpointUrl(string rawUrl, string? modelName)
     {
-        string trimmed = rawUrl.Trim().TrimEnd('/');
+        string trimmed = rawUrl.Trim();
+        int queryIndex = trimmed.IndexOf('?');
+        string query = queryIndex >= 0 ? trimmed[queryIndex..] : string.Empty;
+        trimmed = (queryIndex >= 0 ? trimmed[..queryIndex] : trimmed).TrimEnd('/');
         if (trimmed.Length == 0)
         {
             return trimmed;
@@ -395,9 +409,10 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
 
             if (trimmed.Contains(":generateContent", StringComparison.OrdinalIgnoreCase))
             {
-                return !string.IsNullOrWhiteSpace(modelName)
+                string normalized = !string.IsNullOrWhiteSpace(modelName)
                     ? GeminiModelPathRegex().Replace(trimmed, $"/models/{resolvedModel}:generateContent")
                     : trimmed;
+                return normalized + query;
             }
 
             if (trimmed.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
@@ -406,22 +421,22 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
             }
 
             return isAiPlatformHost
-                ? $"https://aiplatform.googleapis.com/v1/publishers/google/models/{resolvedModel}:generateContent"
-                : $"https://generativelanguage.googleapis.com/v1beta/models/{resolvedModel}:generateContent";
+                ? $"https://aiplatform.googleapis.com/v1/publishers/google/models/{resolvedModel}:generateContent{query}"
+                : $"https://generativelanguage.googleapis.com/v1beta/models/{resolvedModel}:generateContent{query}";
         }
 
         if (trimmed.Contains(":generateContent", StringComparison.OrdinalIgnoreCase) ||
             trimmed.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
         {
-            return trimmed;
+            return trimmed + query;
         }
 
         if (trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
         {
-            return $"{trimmed}/chat/completions";
+            return $"{trimmed}/chat/completions{query}";
         }
 
-        return $"{trimmed}/v1/chat/completions";
+        return $"{trimmed}/v1/chat/completions{query}";
     }
 
     private static string? TryExtractModelFromGenerateContentUrl(string url)
@@ -443,6 +458,21 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
         if (lines.Count == 0)
         {
             return [];
+        }
+
+        const int maxRequestLines = 16;
+        if (lines.Count > maxRequestLines)
+        {
+            var bounded = new List<string>(lines.Count);
+            for (int offset = 0; offset < lines.Count; offset += maxRequestLines)
+            {
+                int count = Math.Min(maxRequestLines, lines.Count - offset);
+                IReadOnlyList<string> part = await TranslateBatchAsync(
+                    lines.Skip(offset).Take(count).ToArray(), sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false);
+                bounded.AddRange(part);
+            }
+
+            return bounded;
         }
 
         string systemPrompt = BuildSystemPrompt(sourceLanguage, targetLanguage, glossaryPrompt);
@@ -531,7 +561,11 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
 
         if (ready.Count == 0)
         {
-            ready.Add(earliestIdx);
+            long remaining = Math.Max(1L, earliestUntil - now);
+            throw new LlmHttpException(
+                $"All configured LLM API keys are cooling down; retry in {remaining} ms.",
+                null,
+                remaining);
         }
 
         return ready;
@@ -593,7 +627,13 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
         {
             systemInstruction = new { parts = new[] { new { text = systemPrompt } } },
             contents = new[] { new { role = "user", parts = new[] { new { text = userPrompt } } } },
-            generationConfig = new { temperature = 0.1 }
+            generationConfig = new
+            {
+                temperature = 0.1,
+                thinkingConfig = _modelName.StartsWith("gemini-2.5-", StringComparison.OrdinalIgnoreCase)
+                    ? new { thinkingBudget = 0 }
+                    : null
+            }
         };
 
         string json = JsonSerializer.Serialize(payload);
@@ -612,10 +652,15 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
 
         string responseBody = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         using JsonDocument doc = JsonDocument.Parse(responseBody);
-        JsonElement parts = doc.RootElement
-            .GetProperty("candidates")[0]
-            .GetProperty("content")
-            .GetProperty("parts");
+        if (!doc.RootElement.TryGetProperty("candidates", out JsonElement candidates) ||
+            candidates.ValueKind != JsonValueKind.Array || candidates.GetArrayLength() == 0 ||
+            !candidates[0].TryGetProperty("content", out JsonElement content) ||
+            content.ValueKind != JsonValueKind.Object ||
+            !content.TryGetProperty("parts", out JsonElement parts) ||
+            parts.ValueKind != JsonValueKind.Array)
+        {
+            return string.Empty;
+        }
 
         var sb = new StringBuilder();
         foreach (JsonElement part in parts.EnumerateArray())
@@ -650,7 +695,8 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
             if (!string.IsNullOrWhiteSpace(body))
             {
                 using JsonDocument doc = JsonDocument.Parse(body);
-                if (doc.RootElement.TryGetProperty("error", out JsonElement err) &&
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("error", out JsonElement err) &&
                     err.ValueKind == JsonValueKind.Object &&
                     err.TryGetProperty("message", out JsonElement msgEl) &&
                     msgEl.ValueKind == JsonValueKind.String)
@@ -698,7 +744,7 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
 
     private sealed class LlmHttpException(
         string message,
-        System.Net.HttpStatusCode statusCode,
+        System.Net.HttpStatusCode? statusCode,
         long suggestedCooldownMs)
         : HttpRequestException(message, null, statusCode)
     {
@@ -761,6 +807,7 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
     internal static bool TryParseNumberedLines(string rawResponse, int expectedCount, out string[] parsed)
     {
         parsed = new string[expectedCount];
+        rawResponse = StripThinkingBlocks(rawResponse);
         if (string.IsNullOrWhiteSpace(rawResponse))
         {
             return false;
@@ -804,6 +851,9 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
         return false;
     }
 
+    internal static string StripThinkingBlocks(string text) =>
+        Regex.Replace(text, @"<think>.*?</think>", string.Empty, RegexOptions.IgnoreCase | RegexOptions.Singleline).Trim();
+
     private static bool IsGeminiNativeEndpoint(string url) =>
         url.Contains(":generateContent", StringComparison.OrdinalIgnoreCase);
 
@@ -838,7 +888,7 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
     private readonly ITextTranslator? _primaryLlm;
     private readonly ITextTranslator? _webFallback;
     private readonly SecondaryTranslationBackend _mode;
-    private readonly ConcurrentDictionary<(string SourceLang, string TargetLang, string Text), (string Translated, bool FromMultiLineBatch)> _cache = new();
+    private readonly ConcurrentDictionary<(string SourceLang, string TargetLang, string GlossaryTag, string Text), (string Translated, bool FromMultiLineBatch)> _cache = new();
     private string? _lastError;
     private int _disposed;
 
@@ -880,6 +930,7 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
 
         string normSrc = TranslationLanguages.NormalizeSourceLanguage(sourceLanguage);
         string normTgt = TranslationLanguages.NormalizeTargetLanguage(targetLanguage);
+        string glossaryTag = ComputeGlossaryTag(glossaryPrompt);
         bool isBatchLlmPass = lines.Count > 1 &&
                               _mode is SecondaryTranslationBackend.Auto or SecondaryTranslationBackend.LlmEndpoint &&
                               _primaryLlm is not null;
@@ -897,7 +948,7 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
                 continue;
             }
 
-            if (_cache.TryGetValue((normSrc, normTgt, line), out var cached) &&
+            if (_cache.TryGetValue((normSrc, normTgt, glossaryTag, line), out var cached) &&
                 (!isBatchLlmPass || cached.FromMultiLineBatch))
             {
                 result[i] = cached.Translated;
@@ -914,7 +965,7 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
             return result;
         }
 
-        IReadOnlyList<string> translated = await ExecuteWithFallbackAsync(
+        (IReadOnlyList<string> translated, bool degraded) = await ExecuteWithFallbackAsync(
             uncachedLines, normSrc, normTgt, contextLines, glossaryPrompt, ct).ConfigureAwait(false);
 
         if (_cache.Count > MaxCacheEntries)
@@ -928,14 +979,17 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
             int idx = uncachedIndices[j];
             string cleanOut = string.IsNullOrWhiteSpace(translated[j]) ? uncachedLines[j] : translated[j].Trim();
             result[idx] = cleanOut;
-            _cache[(normSrc, normTgt, uncachedLines[j])] = (cleanOut, fromMultiLineBatch);
+            if (!degraded)
+            {
+                _cache[(normSrc, normTgt, glossaryTag, uncachedLines[j])] = (cleanOut, fromMultiLineBatch);
+            }
         }
 
         Volatile.Write(ref _lastError, null);
         return result;
     }
 
-    private async Task<IReadOnlyList<string>> ExecuteWithFallbackAsync(
+    private async Task<(IReadOnlyList<string> Lines, bool Degraded)> ExecuteWithFallbackAsync(
         IReadOnlyList<string> uncachedLines,
         string sourceLanguage,
         string targetLanguage,
@@ -949,8 +1003,8 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
         {
             try
             {
-                return await _primaryLlm.TranslateBatchAsync(
-                    uncachedLines, sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false);
+                return (await _primaryLlm.TranslateBatchAsync(
+                    uncachedLines, sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false), false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -971,8 +1025,8 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
         {
             try
             {
-                return await _webFallback.TranslateBatchAsync(
-                    uncachedLines, sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false);
+                return (await _webFallback.TranslateBatchAsync(
+                    uncachedLines, sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false), true);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -988,6 +1042,16 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
         }
 
         throw new InvalidOperationException("No Stage-2 text translation backend is configured.");
+    }
+
+    private static string ComputeGlossaryTag(string? glossaryPrompt)
+    {
+        if (string.IsNullOrWhiteSpace(glossaryPrompt))
+        {
+            return string.Empty;
+        }
+
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(glossaryPrompt.Trim())))[..12];
     }
 
     /// <inheritdoc />

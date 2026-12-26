@@ -84,7 +84,7 @@ public sealed class FfmpegAudioExtractor : IAudioExtractor
             args.Add(string.Create(CultureInfo.InvariantCulture, $"0:{ffmpegStreamIndex.Value}"));
         }
 
-        if (speechFilter)
+        if (speechFilter || enhancedVoice)
         {
             args.Add("-af");
             // Never run dynaudnorm/afftdn before Silero VAD: amplifying ambient silence triggers phantom speech hallucinations.
@@ -220,7 +220,7 @@ public sealed class FfmpegAudioExtractor : IAudioExtractor
         }
         finally
         {
-            await ObserveQuietlyAsync(stderrTask).ConfigureAwait(false);
+            await ObserveQuietlyAsync(stderrTask, TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
         }
 
         ct.ThrowIfCancellationRequested();
@@ -307,11 +307,11 @@ public sealed class FfmpegAudioExtractor : IAudioExtractor
         }
     }
 
-    private static async Task ObserveQuietlyAsync(Task<string> task)
+    private static async Task ObserveQuietlyAsync(Task<string> task, TimeSpan timeout)
     {
         try
         {
-            await task.ConfigureAwait(false);
+            await task.WaitAsync(timeout).ConfigureAwait(false);
         }
         catch
         {

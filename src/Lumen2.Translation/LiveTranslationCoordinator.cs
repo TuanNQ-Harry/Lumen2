@@ -454,7 +454,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                     TranslatedCue cue = incoming[j];
                     if (j == rightMid && leftCut < existing.Count && match.Matches > 0)
                     {
-                        TranslatedCue matchedLeft = leftOverlap[match.LeftStart];
+                        TranslatedCue matchedLeft = leftOverlap[leftMid];
                         if (matchedLeft.Start < cue.Start &&
                             AreOverlapCuesAligned(matchedLeft, cue))
                         {
@@ -900,8 +900,11 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                 }
 
                 List<string> chunkContextLines = CollectRecentContextLines(baseCuesSnapshot, [], maxLines: 8);
-                (IReadOnlyList<TranslatedCue> chunkCues, bool finalFallbackUsed) =
-                    await TranslateCuesIfNeededAsync(
+                IReadOnlyList<TranslatedCue> finalStage1Cues = ReuseStreamingStage2Cues(rawChunkCues, chunkPartialAccumulated);
+                bool reusedStreamingStage2 = finalStage1Cues.Count == rawChunkCues.Count && rawChunkCues.Count > 0;
+                (IReadOnlyList<TranslatedCue> chunkCues, bool finalFallbackUsed) = reusedStreamingStage2
+                    ? (finalStage1Cues, lastStage2Fallback)
+                    : await TranslateCuesIfNeededAsync(
                         rawChunkCues,
                         chunkContextLines,
                         sourceLanguage,
@@ -1164,6 +1167,25 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         }
 
         TimeSpan seamTolerance = TimeSpan.FromMilliseconds(500);
+        while (activeIndex > 0)
+        {
+            CoveredSegment previous = _segments[activeIndex - 1];
+            if (previous.End + seamTolerance < active.Start)
+            {
+                break;
+            }
+
+            TimeSpan overlapStart = active.Start > seamTolerance ? active.Start - seamTolerance : TimeSpan.Zero;
+            TimeSpan overlapEnd = previous.End + seamTolerance;
+            bool allowNativeFallback = _options.Stage1IsNativeTranscript && !string.IsNullOrEmpty(_secondaryWarning);
+            previous.Cues = MergeAndDeduplicateCues(previous.Cues, active.Cues, overlapStart, overlapEnd,
+                _options.SourceLanguage, _options.TargetLanguage, allowNativeFallback).ToList();
+            previous.End = previous.End > active.End ? previous.End : active.End;
+            _segments.RemoveAt(activeIndex);
+            active = previous;
+            activeIndex--;
+        }
+
         while (activeIndex + 1 < _segments.Count)
         {
             CoveredSegment next = _segments[activeIndex + 1];
@@ -1228,6 +1250,15 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
             _segments.RemoveAt(farthestIdx);
         }
+
+        if (CountTotalCuesLocked() > MaxRetainedCues && _activeSegment is not null)
+        {
+            int remove = CountTotalCuesLocked() - MaxRetainedCues;
+            if (remove > 0)
+            {
+                _activeSegment.Cues.RemoveRange(0, Math.Min(remove, _activeSegment.Cues.Count));
+            }
+        }
     }
 
     private int CountTotalCuesLocked()
@@ -1272,10 +1303,21 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
 
     private bool TryFormatSegmentCueLocked(CoveredSegment segment, TimeSpan position, out string? assOverlay)
     {
-        foreach (TranslatedCue cue in segment.Cues)
+        int lo = 0;
+        int hi = segment.Cues.Count - 1;
+        while (lo <= hi)
         {
-            if (!cue.Contains(position))
+            int mid = lo + ((hi - lo) / 2);
+            TranslatedCue cue = segment.Cues[mid];
+            if (position < cue.Start)
             {
+                hi = mid - 1;
+                continue;
+            }
+
+            if (position >= cue.End)
+            {
+                lo = mid + 1;
                 continue;
             }
 
@@ -1367,7 +1409,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                 }
             }
 
-            double score = (double)matches / i + epsilon;
+            double score = sliceLen > 0 ? (double)matches / sliceLen + epsilon : 0.0;
             if (matches >= 1 && score > bestScore)
             {
                 bestScore = score;
@@ -1411,6 +1453,11 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             {
                 spaceCount++;
             }
+        }
+
+        if (spaceCount == 0 && shorter.Length >= 3 && longer.StartsWith(shorter, StringComparison.Ordinal))
+        {
+            return true;
         }
 
         if (spaceCount < 1 || !longer.StartsWith(shorter, StringComparison.Ordinal))
@@ -1572,6 +1619,39 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             UpdateSecondaryWarning($"Stage-2 offline ({ex.Message})");
             return (cues, true);
         }
+    }
+
+    private static IReadOnlyList<TranslatedCue> ReuseStreamingStage2Cues(
+        IReadOnlyList<TranslatedCue> rawCues,
+        IReadOnlyList<TranslatedCue> translatedCues)
+    {
+        if (rawCues.Count == 0 || translatedCues.Count == 0)
+        {
+            return [];
+        }
+
+        var result = new List<TranslatedCue>(rawCues.Count);
+        foreach (TranslatedCue raw in rawCues)
+        {
+            TranslatedCue? match = translatedCues.FirstOrDefault(c =>
+                Math.Abs((c.Start - raw.Start).TotalMilliseconds) < 350 &&
+                string.Equals(c.RawChineseText ?? string.Empty, raw.EnglishText, StringComparison.Ordinal));
+            if (match is null)
+            {
+                match = translatedCues.FirstOrDefault(c =>
+                    Math.Abs((c.Start - raw.Start).TotalMilliseconds) < 350 &&
+                    string.Equals(c.RawChineseText ?? string.Empty, raw.RawChineseText ?? string.Empty, StringComparison.Ordinal));
+            }
+
+            if (match is null)
+            {
+                return [];
+            }
+
+            result.Add(match with { Start = raw.Start, End = raw.End });
+        }
+
+        return result;
     }
 
     private void UpdateSecondaryWarning(string? warning)

@@ -1198,6 +1198,25 @@ public static partial class SubtitleTextCleaner
             }
         }
 
+        string compact = string.Concat(tokens[..validCount]);
+        for (int phraseLength = 1; phraseLength <= Math.Min(8, compact.Length / 4); phraseLength++)
+        {
+            string phrase = compact[..phraseLength];
+            int repeats = 1;
+            int cursor = phraseLength;
+            while (cursor + phraseLength <= compact.Length &&
+                   string.Equals(compact.Substring(cursor, phraseLength), phrase, StringComparison.Ordinal))
+            {
+                repeats++;
+                cursor += phraseLength;
+            }
+
+            if (repeats >= 4)
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 

@@ -71,7 +71,7 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         _ownedOcr = ocr;
 
         RapidOcrOptions ocrOpts = config.UsesPPOCRv6
-            ? RapidOcrOptions.PPOCRv6 with { LimitSideLen = 384, DoAngle = false, TextScore = MinCharScore }
+            ? RapidOcrOptions.PPOCRv6 with { LimitSideLen = 960, DoAngle = false, TextScore = MinCharScore }
             : RapidOcrOptions.Default with { ImgResize = 480, Padding = 20, DoAngle = false, TextScore = MinCharScore };
 
         _recognizeFrameBlocks = (frame, ct) => RunRapidOcrOnFrame(ocr, ocrOpts, frame, ct);
@@ -215,9 +215,13 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         {
             int prevLuma = (prevBgra[i + 2] + prevBgra[i + 1] + prevBgra[i + 1] + prevBgra[i]) >> 2;
             int currLuma = (currBgra[i + 2] + currBgra[i + 1] + currBgra[i + 1] + currBgra[i]) >> 2;
-            int prevBright = prevLuma >= 165 ? prevLuma : 0;
-            int currBright = currLuma >= 165 ? currLuma : 0;
-            diff += Math.Abs(prevBright - currBright);
+            int prevMax = Math.Max(prevBgra[i], Math.Max(prevBgra[i + 1], prevBgra[i + 2]));
+            int currMax = Math.Max(currBgra[i], Math.Max(currBgra[i + 1], currBgra[i + 2]));
+            bool subtitleLike = prevLuma >= 100 || currLuma >= 100 || prevMax >= 140 || currMax >= 140;
+            if (subtitleLike)
+            {
+                diff += Math.Abs(currLuma - prevLuma) + Math.Abs(currMax - prevMax) / 2;
+            }
             samples++;
         }
 
@@ -240,6 +244,10 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         TimeSpan activeLast = observations[0].Timestamp;
         string activeText = observations[0].Text;
         float activeScore = observations[0].Confidence;
+        var activeVotes = new Dictionary<string, (int Count, float Score, string Text)>(StringComparer.OrdinalIgnoreCase)
+        {
+            [StripPunctuationAndSpaces(activeText)] = (1, activeScore, activeText)
+        };
 
         for (int i = 1; i < observations.Count; i++)
         {
@@ -248,12 +256,18 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             if (gap <= maxContinuationGap && AreMatchingOcrLines(activeText, obs.Text))
             {
                 activeLast = obs.Timestamp;
-                // Prefer cleaner/longer reading if OCR dropped a leading/trailing punctuation mark on one frame.
-                if (obs.Text.Length > activeText.Length ||
-                    (obs.Text.Length == activeText.Length && obs.Confidence > activeScore))
+                string voteKey = StripPunctuationAndSpaces(obs.Text);
+                activeVotes.TryGetValue(voteKey, out (int Count, float Score, string Text) vote);
+                activeVotes[voteKey] = (vote.Count + 1, vote.Score + obs.Confidence, obs.Text);
+                var winner = activeVotes.Values
+                    .OrderByDescending(static v => v.Count)
+                    .ThenByDescending(static v => v.Score / v.Count)
+                    .ThenByDescending(static v => v.Text.Length)
+                    .First();
+                if (!string.Equals(winner.Text, activeText, StringComparison.Ordinal))
                 {
-                    activeText = obs.Text;
-                    activeScore = obs.Confidence;
+                    activeText = winner.Text;
+                    activeScore = winner.Score / winner.Count;
                 }
             }
             else
@@ -265,6 +279,10 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
                 activeLast = obs.Timestamp;
                 activeText = obs.Text;
                 activeScore = obs.Confidence;
+                activeVotes = new Dictionary<string, (int Count, float Score, string Text)>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [StripPunctuationAndSpaces(activeText)] = (1, activeScore, activeText)
+                };
             }
         }
 
@@ -287,7 +305,7 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             return (string.Empty, 0f);
         }
 
-        var kept = new List<(float TopY, string Text, float Score)>(blocks.Count);
+        var kept = new List<(float TopY, float CenterX, string Text, float Score)>(blocks.Count);
         foreach (OcrDetectedBlock block in blocks)
         {
             if (string.IsNullOrWhiteSpace(block.Text))
@@ -301,7 +319,7 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
                 continue;
             }
 
-            kept.Add((block.TopY, clean, block.Score));
+            kept.Add((block.TopY, block.CenterX, clean, block.Score));
         }
 
         if (kept.Count == 0)
@@ -309,27 +327,55 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             return (string.Empty, 0f);
         }
 
-        kept.Sort(static (a, b) => a.TopY.CompareTo(b.TopY));
-        var sb = new StringBuilder();
-        float scoreSum = 0f;
-        foreach ((_, string text, float score) in kept)
+        var lines = new List<(float Top, float Bottom, List<(float TopY, float CenterX, string Text, float Score)> Blocks)>();
+        foreach (var block in kept)
         {
-            if (sb.Length > 0)
+            int lineIndex = lines.FindIndex(line =>
             {
-                char prevLast = sb[^1];
-                char nextFirst = text[0];
-                bool bothEastAsian = IsCjkOrKanaOrHangul(prevLast) && IsCjkOrKanaOrHangul(nextFirst);
-                if (!bothEastAsian)
-                {
-                    sb.Append(' ');
-                }
+                float overlap = Math.Min(line.Bottom, block.TopY + 0.08f) - Math.Max(line.Top, block.TopY - 0.08f);
+                return overlap > 0f;
+            });
+            if (lineIndex < 0)
+            {
+                lines.Add((block.TopY, block.TopY, [block]));
             }
-
-            sb.Append(text);
-            scoreSum += score;
+            else
+            {
+                var line = lines[lineIndex];
+                line.Blocks.Add(block);
+                line.Top = Math.Min(line.Top, block.TopY);
+                line.Bottom = Math.Max(line.Bottom, block.TopY);
+                lines[lineIndex] = line;
+            }
         }
 
-        return (sb.ToString().Trim(), scoreSum / kept.Count);
+        lines.Sort(static (a, b) => a.Top.CompareTo(b.Top));
+        var sb = new StringBuilder();
+        float scoreSum = 0f;
+        int keptCount = 0;
+        foreach (var line in lines)
+        {
+            line.Blocks.Sort(static (a, b) => a.CenterX.CompareTo(b.CenterX));
+            foreach ((_, _, string text, float score) in line.Blocks)
+            {
+                if (sb.Length > 0)
+                {
+                    char prevLast = sb[^1];
+                    char nextFirst = text[0];
+                    bool bothEastAsian = IsCjkOrKanaOrHangul(prevLast) && IsCjkOrKanaOrHangul(nextFirst);
+                    if (!bothEastAsian)
+                    {
+                        sb.Append(' ');
+                    }
+                }
+
+                sb.Append(text);
+                scoreSum += score;
+                keptCount++;
+            }
+        }
+
+        return (sb.ToString().Trim(), keptCount > 0 ? scoreSum / keptCount : 0f);
     }
 
     internal static bool IsLikelyWatermarkText(string text)
@@ -475,6 +521,12 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             TimeSpan timestamp,
             IReadOnlyList<OcrDetectedBlock> rawBlocks)
         {
+            if (_candidates.Count > 0 && timestamp - _candidates.Max(static c => c.MaxTimestamp) > TimeSpan.FromSeconds(1.8))
+            {
+                _candidates.Clear();
+                _suppressed.Clear();
+            }
+
             if (rawBlocks.Count == 0)
             {
                 return [];
@@ -668,12 +720,6 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             }
 
             if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            if (a.Length >= 4 && b.Length >= 4 &&
-                (a.Contains(b, StringComparison.OrdinalIgnoreCase) || b.Contains(a, StringComparison.OrdinalIgnoreCase)))
             {
                 return true;
             }

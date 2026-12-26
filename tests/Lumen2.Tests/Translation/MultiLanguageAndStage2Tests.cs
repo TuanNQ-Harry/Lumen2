@@ -184,11 +184,11 @@ public sealed class MultiLanguageAndStage2Tests
         llmCalls.Should().Be(1);
         webCalls.Should().Be(1);
 
-        // Second call hits in-memory cache without re-invoking failing LLM or Web
+        // Degraded Web fallback results are intentionally not stored under LLM cache keys.
         IReadOnlyList<string> second = await resilient.TranslateBatchAsync(["안녕", "잘 가"], "ko", "vi");
         second.Should().Equal("VI:안녕", "VI:잘 가");
-        llmCalls.Should().Be(1);
-        webCalls.Should().Be(1);
+        llmCalls.Should().Be(2);
+        webCalls.Should().Be(2);
     }
 
     [Fact]
@@ -547,11 +547,14 @@ public sealed class MultiLanguageAndStage2Tests
         observedUri!.ToString().Should().Be("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent");
         observedKeyHeader.Should().Be("AQ.dummy-aistudio-test-key");
         observedBody.Should().Contain("\"role\":\"user\"");
+        observedBody.Should().Contain("\"thinkingBudget\":0");
 
         LlmDialogueTextTranslator.NormalizeEndpointUrl("https://aiplatform.googleapis.com", "gemini-2.5-flash")
             .Should().Be("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent");
         LlmDialogueTextTranslator.NormalizeEndpointUrl("generativelanguage.googleapis.com", "")
             .Should().Be("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent");
+        LlmDialogueTextTranslator.NormalizeEndpointUrl("https://api.example.test/v1/chat/completions?api-version=2024-10-21", "model")
+            .Should().Be("https://api.example.test/v1/chat/completions?api-version=2024-10-21");
 
         returnNotFound = true;
         Func<Task> act = () => llm.TranslateBatchAsync(["测试"], "zh", "en");
@@ -623,6 +626,10 @@ public sealed class MultiLanguageAndStage2Tests
         allRateLimited = true;
         Func<Task> act = () => llm.TranslateBatchAsync(["测试"], "zh", "vi");
         await act.Should().ThrowAsync<HttpRequestException>().WithMessage("HTTP 429:*");
+        usedKeys.Clear();
+        Func<Task> cooldownAct = () => llm.TranslateBatchAsync(["再次测试"], "zh", "vi");
+        await cooldownAct.Should().ThrowAsync<HttpRequestException>().WithMessage("*cooling down*");
+        usedKeys.Should().BeEmpty();
     }
 
     [Fact]

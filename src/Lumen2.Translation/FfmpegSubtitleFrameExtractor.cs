@@ -9,11 +9,12 @@ namespace Lumen2.Translation;
 /// </summary>
 public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
 {
-    public const int TargetFrameWidth = 540;
-    public const int TargetFrameHeight = 360;
+    public const int TargetFrameWidth = 960;
+    public const int TargetFrameHeight = 540;
     public const double DefaultSampleFps = 2.0;
 
     private readonly Lazy<string?> _ffmpegPath;
+    private int _d3d11vaDisabled;
 
     public FfmpegSubtitleFrameExtractor(string? ffmpegPath = null)
     {
@@ -45,7 +46,7 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
 
         string vf = string.Create(
             CultureInfo.InvariantCulture,
-            $"fps={fps:0.###},crop=iw:ih*0.40:0:ih*0.56,scale={TargetFrameWidth}:{TargetFrameHeight}:force_original_aspect_ratio=decrease,pad={TargetFrameWidth}:{TargetFrameHeight}:(ow-iw)/2:(oh-ih)/2:black");
+            $"fps={fps:0.###},crop=iw:ih*0.32:0:ih*0.66,scale={TargetFrameWidth}:{TargetFrameHeight}");
 
         var args = new List<string>(22)
         {
@@ -103,7 +104,7 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
         {
             rawBytes = await RunFfmpegExtractAsync(
                 ffmpeg,
-                BuildArguments(mediaPath, start, duration, fps, useHardwareDecode: !isRemoteUri),
+                BuildArguments(mediaPath, start, duration, fps, useHardwareDecode: !isRemoteUri && Volatile.Read(ref _d3d11vaDisabled) == 0),
                 ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -112,6 +113,7 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
         }
         catch when (!isRemoteUri)
         {
+            Volatile.Write(ref _d3d11vaDisabled, 1);
             // Retry transparently without d3d11va if driver/codec declines hardware video decode.
             rawBytes = await RunFfmpegExtractAsync(
                 ffmpeg,

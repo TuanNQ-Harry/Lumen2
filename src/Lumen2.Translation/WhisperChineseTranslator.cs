@@ -310,6 +310,11 @@ public sealed class WhisperChineseTranslator : IStreamingChineseSpeechTranslator
                         continue;
                     }
 
+                    if (seg.NoSpeechProbability > 0.75f && seg.Probability < 0.50f)
+                    {
+                        continue;
+                    }
+
                     string segmentLang = !string.IsNullOrWhiteSpace(seg.Language)
                         ? seg.Language.Trim()
                         : SourceLanguage;
@@ -452,8 +457,9 @@ public sealed class WhisperChineseTranslator : IStreamingChineseSpeechTranslator
                 .WithNoContext()
                 .WithProbabilities()
                 .WithBeamSearchSamplingStrategy(b => b
-                    .WithBeamSize(4)
+                    .WithBeamSize(useGpu ? 4 : 2)
                     .WithPatience(1.0f))
+                .WithMaxTokensPerSegment(128)
                 .WithTemperature(0.0f)
                 .WithTemperatureInc(0.2f)
                 .WithNoSpeechThreshold(0.55f)

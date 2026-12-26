@@ -10,7 +10,7 @@ public sealed record VadSegmenterOptions
     public static VadSegmenterOptions Default { get; } = new();
 
     public int SampleRateHz { get; init; } = FfmpegAudioExtractor.TargetSampleRateHz;
-    public float SileroThreshold { get; init; } = 0.45f;
+    public float SileroThreshold { get; init; } = 0.48f;
     public float RmsThreshold { get; init; } = 0.015f;
     public TimeSpan FrameDuration { get; init; } = TimeSpan.FromMilliseconds(20);
     public TimeSpan MinSpeechDuration { get; init; } = TimeSpan.FromMilliseconds(250);
@@ -32,6 +32,8 @@ public sealed class AudioVadSegmenter : IAsyncDisposable
     private readonly SemaphoreSlim _vadGate = new(1, 1);
     private readonly Action<string>? _log;
     private int _disposed;
+    private int _vadFailureCount;
+    private int _vadCircuitOpen;
 
     /// <summary>
     /// Initializes an <see cref="AudioVadSegmenter"/> using Silero VAD if <paramref name="vadModelPath"/>
@@ -82,7 +84,7 @@ public sealed class AudioVadSegmenter : IAsyncDisposable
             return [];
         }
 
-        if (_vadProcessor is null)
+        if (_vadProcessor is null || Volatile.Read(ref _vadCircuitOpen) != 0)
         {
             return DetectSpeechByRmsEnergy(pcm16kMono.Span, _options);
         }
@@ -111,6 +113,12 @@ public sealed class AudioVadSegmenter : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            if (Interlocked.Increment(ref _vadFailureCount) >= 3)
+            {
+                Volatile.Write(ref _vadCircuitOpen, 1);
+                _log?.Invoke("Silero VAD circuit opened after repeated failures; using RMS energy VAD.");
+            }
+
             _log?.Invoke($"Silero VAD inference failed ({ex.GetType().Name}: {ex.Message}); falling back to RMS energy VAD.");
             return DetectSpeechByRmsEnergy(pcm16kMono.Span, _options);
         }
