@@ -162,7 +162,7 @@ internal sealed class FakePlaybackEngine : IMediaPlaybackEngine
     public void AdjustAudioDelay(double deltaSeconds) { }
     public void Screenshot() { }
     public void LoadExternalSubtitle(string subtitlePath) { }
-    public void ApplySubtitleStyle(int fontSize = 0, string? fontName = null, string? color = null) { }
+    public void ApplySubtitleStyle(int fontSize = 0, string? fontName = null, string? color = null, int subVerticalPositionPercent = 0) { }
     public void SetABLoop(double? startSeconds, double? endSeconds) { }
     public void ApplyPerformanceProfile(PerformanceProfile profile) { }
     public double GetPropertyDouble(string name) => name == "time-pos" ? SimulatedTimePos : double.NaN;

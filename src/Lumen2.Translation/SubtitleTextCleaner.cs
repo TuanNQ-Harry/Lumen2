@@ -777,6 +777,34 @@ public static partial class SubtitleTextCleaner
             return EscapeAssText(normalized);
         }
 
+        if (normalized.Length > maxCharsPerLine * 2)
+        {
+            var longLines = new List<string>();
+            var currentLine = new StringBuilder();
+            foreach (string word in words)
+            {
+                if (currentLine.Length > 0 && currentLine.Length + 1 + word.Length > maxCharsPerLine)
+                {
+                    longLines.Add(EscapeAssText(currentLine.ToString()));
+                    currentLine.Clear();
+                }
+
+                if (currentLine.Length > 0)
+                {
+                    currentLine.Append(' ');
+                }
+
+                currentLine.Append(word);
+            }
+
+            if (currentLine.Length > 0)
+            {
+                longLines.Add(EscapeAssText(currentLine.ToString()));
+            }
+
+            return string.Join(@"\N", longLines);
+        }
+
         int bestSplitIndex = -1;
         int bestBothFitDiff = int.MaxValue;
         int bestFallbackScore = int.MaxValue;
@@ -932,7 +960,8 @@ public static partial class SubtitleTextCleaner
         bool highContrastBacking = false,
         int subMarginVertical = 0,
         int playResX = 1280,
-        int playResY = 720)
+        int playResY = 720,
+        int verticalPositionPercent = 0)
     {
         int effectiveSize = fontSize > 0 ? fontSize : DefaultFontSize;
         string assColor = ToAssColorTag(subColor);
@@ -944,26 +973,41 @@ public static partial class SubtitleTextCleaner
             safeFont.Length == 0 &&
             !topPosition &&
             !highContrastBacking &&
-            clampedMargin == 0)
+            clampedMargin == 0 &&
+            verticalPositionPercent == 0)
         {
             return DefaultAssStyleOverride;
         }
 
-        string alignTag = topPosition ? "\\an8" : "\\an2";
+        int safeResXForPosition = Math.Max(320, playResX);
+        int safeResYForPosition = Math.Max(240, playResY);
+        int effectiveVerticalPercent = Math.Clamp(verticalPositionPercent, 0, 100);
+        string alignTag = effectiveVerticalPercent is >= 1 and <= 50 || (effectiveVerticalPercent == 0 && topPosition)
+            ? "\\an8"
+            : "\\an2";
         string fontTag = safeFont.Length > 0 ? $"\\fn{safeFont}" : string.Empty;
         string borderShadowTag = highContrastBacking
             ? $"\\bord2\\shad1\\1c{assColor}\\3c&H000000&\\3a&H20&\\4c&H000000&\\4a&H50&"
             : $"\\bord2\\shad1\\1c{assColor}\\3c&H000000&";
 
         string posTag = string.Empty;
-        if (clampedMargin > 0)
+        if (effectiveVerticalPercent is >= 1 and <= 100)
         {
-            int safeResX = Math.Max(320, playResX);
-            int safeResY = Math.Max(240, playResY);
-            int maxOffset = Math.Max(0, safeResY - 60);
+            int centerX = safeResXForPosition / 2;
+            int rawPosY = (int)Math.Round(safeResYForPosition * (effectiveVerticalPercent / 100.0));
+            int minY = effectiveVerticalPercent <= 50 ? 4 : effectiveSize + 4;
+            int maxY = effectiveVerticalPercent <= 50
+                ? Math.Max(4, safeResYForPosition - effectiveSize - 4)
+                : Math.Max(effectiveSize + 4, safeResYForPosition - 4);
+            int posY = Math.Clamp(rawPosY, minY, maxY);
+            posTag = string.Create(CultureInfo.InvariantCulture, $"\\pos({centerX},{posY})");
+        }
+        else if (clampedMargin > 0)
+        {
+            int maxOffset = Math.Max(0, safeResYForPosition - 60);
             int boundedOffset = Math.Min(clampedMargin, maxOffset);
-            int centerX = safeResX / 2;
-            int posY = topPosition ? (24 + boundedOffset) : (safeResY - 24 - boundedOffset);
+            int centerX = safeResXForPosition / 2;
+            int posY = topPosition ? (24 + boundedOffset) : (safeResYForPosition - 24 - boundedOffset);
             posTag = string.Create(CultureInfo.InvariantCulture, $"\\pos({centerX},{posY})");
         }
 
@@ -1039,7 +1083,8 @@ public static partial class SubtitleTextCleaner
         bool highContrastBacking = false,
         int subMarginVertical = 0,
         int playResX = 1280,
-        int playResY = 720)
+        int playResY = 720,
+        int verticalPositionPercent = 0)
     {
         string wrapped = WrapEnglishBalanced(englishText, maxCharsPerLine);
         if (wrapped.Length == 0)
@@ -1055,18 +1100,58 @@ public static partial class SubtitleTextCleaner
             highContrastBacking,
             subMarginVertical,
             playResX,
-            playResY);
+            playResY,
+            verticalPositionPercent);
         if (highContrastBacking)
         {
-            int width = Math.Min(Math.Max(320, playResX - 40), Math.Max(320, maxCharsPerLine * Math.Max(12, fontSize) / 2));
-            int height = Math.Max(36, Math.Max(12, fontSize) * 2 + 16);
-            int left = Math.Max(0, (playResX - width) / 2);
-            int top = topPosition ? Math.Max(0, subMarginVertical) : Math.Max(0, playResY - height - subMarginVertical);
-            string backing = $"{{\\an7\\p1\\bord0\\shad0\\1c&H80000000&\\pos({left},{top})}}m 0 0 l {width} 0 l {width} {height} l 0 {height}{{\\p0}}";
-            style = backing + style;
+            int safeResX = Math.Max(320, playResX);
+            int safeResY = Math.Max(240, playResY);
+            int size = Math.Max(12, fontSize > 0 ? fontSize : DefaultFontSize);
+            string[] wrappedLines = wrapped.Split(@"\N", StringSplitOptions.None);
+            int lineCount = Math.Max(1, wrappedLines.Length);
+            double widestLine = wrappedLines.Max(line => line.Sum(ch => IsWideSubtitleGlyph(ch) ? 1.0 : 0.54));
+            int width = Math.Clamp((int)Math.Ceiling(widestLine * size + 24), 120, Math.Max(120, safeResX - 24));
+            int height = Math.Clamp((int)Math.Ceiling(lineCount * size * 1.25 + 16), 36, Math.Max(36, safeResY - 8));
+            int centerX = safeResX / 2;
+            int posY = ResolveSubtitlePositionY(size, topPosition, subMarginVertical, verticalPositionPercent, safeResY);
+            int top = verticalPositionPercent is >= 1 and <= 50
+                ? posY
+                : verticalPositionPercent > 50
+                    ? posY - height
+                    : topPosition
+                        ? (subMarginVertical > 0 ? posY : 0)
+                        : (subMarginVertical > 0 ? posY - height : safeResY - height);
+            top = Math.Clamp(top, 0, Math.Max(0, safeResY - height));
+            int left = Math.Max(0, centerX - width / 2);
+            string backing = $"{{\\an7\\pos({left},{top})\\p1\\bord0\\shad0\\1c&H000000&\\1a&H66&}}m 0 0 l {width} 0 l {width} {height} l 0 {height}{{\\p0}}";
+            return $"{backing}\n{style}{wrapped}";
         }
         return $"{style}{wrapped}";
     }
+
+    private static int ResolveSubtitlePositionY(int fontSize, bool topPosition, int subMarginVertical, int verticalPositionPercent, int safeResY)
+    {
+        if (verticalPositionPercent is >= 1 and <= 100)
+        {
+            int raw = (int)Math.Round(safeResY * (Math.Clamp(verticalPositionPercent, 1, 100) / 100.0));
+            int min = verticalPositionPercent <= 50 ? 4 : fontSize + 4;
+            int max = verticalPositionPercent <= 50 ? Math.Max(4, safeResY - fontSize - 4) : Math.Max(fontSize + 4, safeResY - 4);
+            return Math.Clamp(raw, min, max);
+        }
+
+        int maxOffset = Math.Max(0, safeResY - 60);
+        int boundedOffset = Math.Min(Math.Max(0, subMarginVertical), maxOffset);
+        return topPosition ? 24 + boundedOffset : safeResY - 24 - boundedOffset;
+    }
+
+    private static bool IsWideSubtitleGlyph(char ch) =>
+        ch is >= '\u1100' and <= '\u11FF' or
+            >= '\u2E80' and <= '\uA4CF' or
+            >= '\uAC00' and <= '\uD7AF' or
+            >= '\uF900' and <= '\uFAFF' or
+            >= '\uFE10' and <= '\uFE6F' or
+            >= '\uFF01' and <= '\uFF60' or
+            >= '\uFFE0' and <= '\uFFE6';
 
     /// <summary>
     /// Formats a <see cref="TranslatedCue"/> as an ASS <c>Dialogue:</c> event line ready for libmpv <c>osd-overlay</c>.
@@ -1081,7 +1166,8 @@ public static partial class SubtitleTextCleaner
         bool highContrastBacking = false,
         int subMarginVertical = 0,
         int playResX = 1280,
-        int playResY = 720)
+        int playResY = 720,
+        int verticalPositionPercent = 0)
     {
         ArgumentNullException.ThrowIfNull(cue);
         return FormatAssDialogueEvent(
@@ -1094,7 +1180,8 @@ public static partial class SubtitleTextCleaner
             highContrastBacking,
             subMarginVertical,
             playResX,
-            playResY);
+            playResY,
+            verticalPositionPercent);
     }
 
     internal static bool AreEquivalentLines(string first, string second) =>

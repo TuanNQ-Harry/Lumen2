@@ -41,7 +41,7 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
     private bool _isCroppedFill;
     private bool _isDialogueNormalized;
     private string _currentMediaPath = string.Empty;
-    private (PerformanceProfile Profile, int Size, string Name, string Color, bool Top, bool Box, int Margin)? _lastSubtitleConfig;
+    private (PerformanceProfile Profile, int Size, string Name, string Color, bool Top, bool Box, int Margin, int PositionPercent)? _lastSubtitleConfig;
 
     /// <summary>Creates a PlaybackViewModel backed by <paramref name="engine"/> and shared <paramref name="configService"/>.</summary>
     public PlaybackViewModel(
@@ -702,7 +702,7 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        var style = (cfg.PlaybackProfile, cfg.SubFontSize, cfg.SubFontName ?? string.Empty, cfg.SubColor ?? string.Empty, cfg.SubPositionTop, cfg.SubBackgroundBox, cfg.SubMarginVertical);
+        var style = (cfg.PlaybackProfile, cfg.SubFontSize, cfg.SubFontName ?? string.Empty, cfg.SubColor ?? string.Empty, cfg.SubPositionTop, cfg.SubBackgroundBox, cfg.SubMarginVertical, cfg.SubVerticalPositionPercent);
         if (_lastSubtitleConfig is not { Profile: var oldProfile } || oldProfile != cfg.PlaybackProfile)
             _engine.ApplyPerformanceProfile(cfg.PlaybackProfile);
         if (_lastSubtitleConfig != style) ApplyConfiguredSubtitleStyle(cfg);
@@ -719,7 +719,8 @@ public sealed class PlaybackViewModel : ViewModelBase, IDisposable
         _engine.ApplySubtitleStyle(
             cfg.SubFontSize,
             string.IsNullOrWhiteSpace(cfg.SubFontName) ? null : cfg.SubFontName,
-            string.IsNullOrWhiteSpace(cfg.SubColor) ? null : cfg.SubColor);
+            string.IsNullOrWhiteSpace(cfg.SubColor) ? null : cfg.SubColor,
+            cfg.SubVerticalPositionPercent is >= 1 and <= 100 ? cfg.SubVerticalPositionPercent : (cfg.SubPositionTop ? 0 : 100));
 
     private void Dispatch(Action action) => UiDispatcher.Post(_uiDispatch, action);
 

@@ -2173,6 +2173,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             SubPositionTop = cfg.SubPositionTop,
             SubBackgroundBox = cfg.SubBackgroundBox,
             SubMarginVertical = Math.Clamp(cfg.SubMarginVertical, 0, 300),
+            SubVerticalPositionPercent = cfg.SubVerticalPositionPercent > 0 ? Math.Clamp(cfg.SubVerticalPositionPercent, 1, 100) : 0,
             TimingOffset = TimeSpan.FromMilliseconds(Math.Clamp(cfg.TranslationTimingOffsetMs, -5000, 5000)),
             OverlayResX = resX,
             OverlayResY = resY,
@@ -2355,11 +2356,35 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Adjusts vertical subtitle margin offset in pixels (<c>0..300</c>).</summary>
     public void AdjustSubtitleVerticalMargin(int deltaPx)
     {
-        int current = _configService.GetSnapshot().SubMarginVertical;
-        bool top = _configService.GetSnapshot().SubPositionTop;
-        int next = Math.Clamp(current + (top ? -deltaPx : deltaPx), 0, 300);
+        var cfg = _configService.GetSnapshot();
+        if (cfg.SubVerticalPositionPercent is >= 1 and <= 100)
+        {
+            AdjustSubtitleVerticalPositionPercent(deltaPx > 0 ? -2 : 2);
+            return;
+        }
+
+        int current = cfg.SubMarginVertical;
+        int next = Math.Clamp(current + (cfg.SubPositionTop ? -deltaPx : deltaPx), 0, 300);
         _configService.Update(c => c.SubMarginVertical = next);
         ShowOsd(string.Create(CultureInfo.InvariantCulture, $"Subtitle Vertical Margin: {next} px"));
+    }
+
+    public void AdjustSubtitleVerticalPositionPercent(int deltaPercent)
+    {
+        var cfg = _configService.GetSnapshot();
+        int current = cfg.SubVerticalPositionPercent is >= 1 and <= 100
+            ? cfg.SubVerticalPositionPercent
+            : (cfg.SubPositionTop ? 10 : 92);
+        int next = Math.Clamp(current + deltaPercent, 1, 100);
+        _configService.Update(c => c.SubVerticalPositionPercent = next);
+        ShowOsd(string.Create(CultureInfo.InvariantCulture, $"Subtitle Position: {next}%"));
+    }
+
+    public void SetSubtitleVerticalPositionPercent(int percent)
+    {
+        int next = percent == 0 ? 0 : Math.Clamp(percent, 1, 100);
+        _configService.Update(c => c.SubVerticalPositionPercent = next);
+        ShowOsd(next == 0 ? "Subtitle Position: Auto" : string.Create(CultureInfo.InvariantCulture, $"Subtitle Position: {next}%"));
     }
 
     private void OnTranslationCuesUpdated(IReadOnlyList<TranslatedCue> cues)

@@ -168,6 +168,33 @@ public sealed class PlaybackAndMainViewModelTests
     }
 
     [Fact]
+    public void SubtitleVerticalPosition_AdjustsSeedsAndClamps_AndAltMarginPreservesLegacyMode()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, _, _, config, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        using (store)
+        {
+            mainVm.SetSubtitleVerticalPositionPercent(0);
+            mainVm.AdjustSubtitleVerticalPositionPercent(1);
+            config.GetSnapshot().SubVerticalPositionPercent.Should().Be(93);
+
+            mainVm.AdjustSubtitleVerticalPositionPercent(1000);
+            config.GetSnapshot().SubVerticalPositionPercent.Should().Be(100);
+            mainVm.AdjustSubtitleVerticalPositionPercent(-1000);
+            config.GetSnapshot().SubVerticalPositionPercent.Should().Be(1);
+
+            mainVm.SetSubtitleVerticalPositionPercent(50);
+            mainVm.AdjustSubtitleVerticalMargin(20);
+            config.GetSnapshot().SubVerticalPositionPercent.Should().Be(48);
+            config.GetSnapshot().SubMarginVertical.Should().Be(0);
+
+            mainVm.SetSubtitleVerticalPositionPercent(0);
+            mainVm.AdjustSubtitleVerticalMargin(20);
+            config.GetSnapshot().SubMarginVertical.Should().Be(20);
+        }
+    }
+
+    [Fact]
     public async Task Dispose_SynchronouslyStopsAndDisposesActiveTranslationBeforeEngineDispose_AndSavesPosition()
     {
         using var scope = new TempTestScope();

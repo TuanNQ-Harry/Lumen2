@@ -38,6 +38,7 @@ public sealed class AppConfig
     public bool SubPositionTop { get; set; } = false;
     public bool SubBackgroundBox { get; set; } = false;
     public int SubMarginVertical { get; set; } = 0;
+    public int SubVerticalPositionPercent { get; set; } = 0;
 
     // Window layout
     public double WindowLeft { get; set; } = double.NaN;

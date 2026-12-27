@@ -641,6 +641,7 @@ public sealed class WhisperLiveTranslationSessionFactory : ILiveTranslationSessi
             SubPositionTop = config.SubPositionTop,
             SubBackgroundBox = config.SubBackgroundBox,
             SubMarginVertical = Math.Clamp(config.SubMarginVertical, 0, 300),
+            SubVerticalPositionPercent = config.SubVerticalPositionPercent > 0 ? Math.Clamp(config.SubVerticalPositionPercent, 1, 100) : 0,
             TimingOffset = TimeSpan.FromMilliseconds(Math.Clamp(config.TranslationTimingOffsetMs, -5000, 5000)),
             AudioStreamIndex = audioStreamIndex,
             SpeechFilter = config.TranslationSpeechFilter,

@@ -105,7 +105,7 @@ public interface IMediaPlaybackEngine : ISubtitleOverlayTarget, IDisposable
     void LoadExternalSubtitle(string subtitlePath);
 
     /// <summary>Applies OSD subtitle font size, family, and color.</summary>
-    void ApplySubtitleStyle(int fontSize = 0, string? fontName = null, string? color = null);
+    void ApplySubtitleStyle(int fontSize = 0, string? fontName = null, string? color = null, int subVerticalPositionPercent = 0);
     void SetSubtitleVisibility(bool visible) { }
 
     /// <summary>Sets A-B loop points (null clears).</summary>
@@ -305,8 +305,8 @@ public sealed class MpvPlaybackEngine : IMediaPlaybackEngine
     public void LoadExternalSubtitle(string subtitlePath) => _player.LoadExternalSubtitle(subtitlePath);
 
     /// <inheritdoc />
-    public void ApplySubtitleStyle(int fontSize = 0, string? fontName = null, string? color = null) =>
-        _player.ApplySubtitleStyle(fontSize, fontName, color);
+    public void ApplySubtitleStyle(int fontSize = 0, string? fontName = null, string? color = null, int subVerticalPositionPercent = 0) =>
+        _player.ApplySubtitleStyle(fontSize, fontName, color, subVerticalPositionPercent);
 
     public void SetSubtitleVisibility(bool visible) => _player.SetSubtitleVisibility(visible);
 

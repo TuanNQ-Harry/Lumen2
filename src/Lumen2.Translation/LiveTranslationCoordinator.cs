@@ -28,6 +28,7 @@ public sealed record LiveTranslationOptions
     public bool SubPositionTop { get; init; }
     public bool SubBackgroundBox { get; init; }
     public int SubMarginVertical { get; init; }
+    public int SubVerticalPositionPercent { get; init; }
     public TimeSpan TimingOffset { get; init; } = TimeSpan.Zero;
     public double PlaybackSpeed { get; init; } = 1.0;
     public string SourceLanguage { get; init; } = TranslationLanguages.DefaultSourceCode;
@@ -1320,7 +1321,8 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             string formatted = SubtitleTextCleaner.FormatAssDialogueEvent(
                     cue, _options.FontSize, _options.SubColor, _options.MaxCharsPerLine,
                     _options.SubFontName, _options.SubPositionTop, _options.SubBackgroundBox,
-                    _options.SubMarginVertical, _options.OverlayResX, _options.OverlayResY);
+                    _options.SubMarginVertical, _options.OverlayResX, _options.OverlayResY,
+                    _options.SubVerticalPositionPercent);
             if (_options.ShowBilingualOverlay && !string.IsNullOrWhiteSpace(cue.RawChineseText))
             {
                 formatted += @"\N{\fs" + Math.Max(12, _options.FontSize - 10).ToString(System.Globalization.CultureInfo.InvariantCulture) + @"\1c&H00A0A0A0&}" + SubtitleTextCleaner.EscapeAssText(cue.RawChineseText);
@@ -1680,6 +1682,10 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.OverlayResY, 0);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxCharsPerLine, 8);
         ArgumentOutOfRangeException.ThrowIfNegative(options.SubMarginVertical);
+        if (options.SubVerticalPositionPercent is < 0 or > 100)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options.SubVerticalPositionPercent), "Subtitle vertical position must be 0..100.");
+        }
         if (!double.IsFinite(options.PlaybackSpeed) || options.PlaybackSpeed <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(options), "PlaybackSpeed must be positive and finite.");

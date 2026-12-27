@@ -228,6 +228,7 @@
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
                             <TextBlock Grid.Row="0" Grid.Column="0" Text="Subtitle Font Size (px):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
@@ -258,41 +259,48 @@
                                      ToolTip="0 = default edge margin; positive values move subtitles away from screen edges (Alt+Up/Down)."
                                      Text="{Binding SubMarginVertical, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
 
-                            <TextBlock Grid.Row="5" Grid.Column="0" Text="Timing Offset (ms):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <TextBox Grid.Row="5" Grid.Column="1" Margin="0,4" Width="110" HorizontalAlignment="Left"
+                            <TextBlock Grid.Row="5" Grid.Column="0" Text="Subtitle Position (%):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <StackPanel Grid.Row="5" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,4">
+                                <Slider Width="220" Minimum="1" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True"
+                                        Value="{Binding SubVerticalPositionPercent, Mode=TwoWay}" />
+                                <TextBlock Text="{Binding SubVerticalPositionLabel}" Width="42" Margin="10,0,0,0" VerticalAlignment="Center" />
+                                <Button Content="Auto" Command="{Binding ResetSubVerticalPositionCommand}" Margin="8,0,0,0" Padding="8,2" />
+                            </StackPanel>
+
+                            <TextBlock Grid.Row="6" Grid.Column="0" Text="Timing Offset (ms):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <TextBox Grid.Row="6" Grid.Column="1" Margin="0,4" Width="110" HorizontalAlignment="Left"
                                      ToolTip="Shift live subtitle display earlier (-) or later (+) in milliseconds (Alt+Left/Right)."
                                      Text="{Binding TranslationTimingOffsetMs, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
 
-                            <TextBlock Grid.Row="6" Grid.Column="0" Text="Name / Glossary Hints:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <TextBox Grid.Row="6" Grid.Column="1" Margin="0,4"
+                            <TextBlock Grid.Row="7" Grid.Column="0" Text="Name / Glossary Hints:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <TextBox Grid.Row="7" Grid.Column="1" Margin="0,4"
                                      ToolTip="Character names, genders, and Vietnamese pronoun pairs to lock across scenes — e.g.: Mingyue (she, em), Lin Feng (he, anh), Boss (ngài/tôi)."
                                      Text="{Binding TranslationGlossaryPrompt, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
 
-                            <TextBlock Grid.Row="7" Grid.Column="0" Text="Stage-2 Translator:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <ComboBox Grid.Row="7" Grid.Column="1" Margin="0,4"
+                            <TextBlock Grid.Row="8" Grid.Column="0" Text="Stage-2 Translator:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <ComboBox Grid.Row="8" Grid.Column="1" Margin="0,4"
                                       ToolTip="Auto uses configured LLM (improving EN homophones/slang and VI dialogue), else Web Neural MT for non-English targets."
                                       ItemsSource="{Binding SecondaryBackends}"
                                       SelectedItem="{Binding TranslationSecondaryBackend, Mode=TwoWay}" />
 
-                            <TextBlock Grid.Row="8" Grid.Column="0" Text="Target Pivot Strategy:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <CheckBox Grid.Row="9" Grid.Column="1" Content="Show bilingual source line" IsChecked="{Binding TranslationShowBilingualOverlay, Mode=TwoWay}" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <ComboBox Grid.Row="8" Grid.Column="1" Margin="0,4"
+                            <TextBlock Grid.Row="9" Grid.Column="0" Text="Target Pivot Strategy:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <ComboBox Grid.Row="9" Grid.Column="1" Margin="0,4"
                                       ToolTip="SmartNativeFirst transcribes native ZH/JA/KO before Stage-2 LLM/NMT so honorifics, pronouns, and homophones stay accurate."
                                       ItemsSource="{Binding PivotModes}"
                                       SelectedItem="{Binding TranslationPivotMode, Mode=TwoWay}" />
 
-                            <TextBlock Grid.Row="9" Grid.Column="0" Text="LLM Endpoint (Optional):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <TextBox Grid.Row="9" Grid.Column="1" Margin="0,4"
+                            <TextBlock Grid.Row="10" Grid.Column="0" Text="LLM Endpoint (Optional):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <TextBox Grid.Row="10" Grid.Column="1" Margin="0,4"
                                      ToolTip="Optional Gemini AI Studio (https://generativelanguage.googleapis.com — supports both AQ.* and AIza* free-tier keys), Ollama (http://localhost:11434), LM Studio (http://localhost:1234), OpenAI, or Vertex AI (https://aiplatform.googleapis.com)."
                                      Text="{Binding TranslationLlmEndpoint, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
 
-                            <TextBlock Grid.Row="10" Grid.Column="0" Text="LLM Model (Optional):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <TextBox Grid.Row="10" Grid.Column="1" Margin="0,4" Width="260" HorizontalAlignment="Left"
+                            <TextBlock Grid.Row="11" Grid.Column="0" Text="LLM Model (Optional):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <TextBox Grid.Row="11" Grid.Column="1" Margin="0,4" Width="260" HorizontalAlignment="Left"
                                      ToolTip="e.g. gemini-2.5-flash, qwen2.5:3b, gpt-4o-mini"
                                      Text="{Binding TranslationLlmModel, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" />
 
-                            <TextBlock Grid.Row="11" Grid.Column="0" Text="LLM API Keys (Optional):" VerticalAlignment="Top" Margin="0,10,0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                            <StackPanel Grid.Row="11" Grid.Column="1" Margin="0,4">
+                            <TextBlock Grid.Row="12" Grid.Column="0" Text="LLM API Keys (Optional):" VerticalAlignment="Top" Margin="0,10,0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                            <StackPanel Grid.Row="12" Grid.Column="1" Margin="0,4">
                                 <TextBox AcceptsReturn="True"
                                          TextWrapping="Wrap"
                                          MinHeight="34"
@@ -307,7 +315,7 @@
                                            Foreground="{StaticResource TextMutedBrush}" />
                             </StackPanel>
 
-                            <StackPanel Grid.Row="12" Grid.Column="1" Margin="0,6,0,2">
+                            <StackPanel Grid.Row="13" Grid.Column="1" Margin="0,6,0,2">
                                 <Button Content="Test LLM"
                                         Command="{Binding TestLlmCommand}"
                                         HorizontalAlignment="Left"
@@ -321,6 +329,9 @@
                             </StackPanel>
                         </Grid>
 
+                        <CheckBox Content="Show bilingual source line"
+                                  IsChecked="{Binding TranslationShowBilingualOverlay, Mode=TwoWay}"
+                                  Margin="190,6,0,4" />
                         <CheckBox Content="Keep live translation enabled when switching playlist videos"
                                   IsChecked="{Binding TranslationKeepEnabledAcrossVideos, Mode=TwoWay}"
                                   Margin="190,8,0,4" />

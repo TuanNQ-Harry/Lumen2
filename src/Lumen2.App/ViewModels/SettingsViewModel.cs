@@ -123,6 +123,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private bool _subPositionTop;
     private bool _subBackgroundBox;
     private int _subMarginVertical;
+    private int _subVerticalPositionPercent;
     private int _translationLookaheadSeconds = 20;
     private bool _translationKeepEnabledAcrossVideos;
     private bool _translationSpeechFilter = true;
@@ -206,6 +207,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         DownloadOcrModelCommand = new RelayCommand(ExecuteDownloadOcrModel, () => !IsDownloading);
         CancelDownloadCommand = new RelayCommand(ExecuteCancelDownload, () => IsDownloading);
         TestLlmCommand = new RelayCommand(ExecuteTestLlm, () => !IsTestingLlm);
+        ResetSubVerticalPositionCommand = new RelayCommand(() => SubVerticalPositionPercent = 0);
         SetDefaultMediaAppCommand = new RelayCommand(ExecuteSetDefaultMediaApp);
         SaveCommand = new RelayCommand(() =>
         {
@@ -259,6 +261,8 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
 
     /// <summary>Sends a lightweight test translation request to the configured LLM endpoint.</summary>
     public ICommand TestLlmCommand { get; }
+
+    public ICommand ResetSubVerticalPositionCommand { get; }
 
     /// <summary>Registers Lumen2 file associations and opens Windows Default Apps settings when needed.</summary>
     public ICommand SetDefaultMediaAppCommand { get; }
@@ -539,6 +543,24 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             }
         }
     }
+
+    public int SubVerticalPositionPercent
+    {
+        get => _subVerticalPositionPercent;
+        set
+        {
+            int clamped = value == 0 ? 0 : Math.Clamp(value, 1, 100);
+            if (SetField(ref _subVerticalPositionPercent, clamped) && !_isUpdatingFromConfig)
+            {
+                _configService.Update(cfg => cfg.SubVerticalPositionPercent = clamped);
+            }
+            OnPropertyChanged(nameof(SubVerticalPositionLabel));
+        }
+    }
+
+    public string SubVerticalPositionLabel => _subVerticalPositionPercent == 0
+        ? "Auto"
+        : string.Create(CultureInfo.InvariantCulture, $"{_subVerticalPositionPercent}%");
 
     /// <summary>Live subtitle timing offset in milliseconds (<c>-5000..5000</c>).</summary>
     public int TranslationTimingOffsetMs
@@ -1135,6 +1157,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             cfg.SubPositionTop = SubPositionTop;
             cfg.SubBackgroundBox = SubBackgroundBox;
             cfg.SubMarginVertical = SubMarginVertical;
+            cfg.SubVerticalPositionPercent = SubVerticalPositionPercent;
             cfg.TranslationLookaheadSeconds = TranslationLookaheadSeconds;
             cfg.TranslationKeepEnabledAcrossVideos = TranslationKeepEnabledAcrossVideos;
             cfg.TranslationSpeechFilter = TranslationSpeechFilter;
@@ -1183,6 +1206,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             SubPositionTop = snapshot.SubPositionTop;
             SubBackgroundBox = snapshot.SubBackgroundBox;
             SubMarginVertical = snapshot.SubMarginVertical;
+            SubVerticalPositionPercent = snapshot.SubVerticalPositionPercent > 0 ? Math.Clamp(snapshot.SubVerticalPositionPercent, 1, 100) : 0;
             TranslationLookaheadSeconds = snapshot.TranslationLookaheadSeconds;
             TranslationKeepEnabledAcrossVideos = snapshot.TranslationKeepEnabledAcrossVideos;
             TranslationSpeechFilter = snapshot.TranslationSpeechFilter;

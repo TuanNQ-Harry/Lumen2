@@ -85,6 +85,7 @@ public sealed class AppConfigTests
             nameof(AppConfig.SubPositionTop),
             nameof(AppConfig.SubBackgroundBox),
             nameof(AppConfig.SubMarginVertical),
+            nameof(AppConfig.SubVerticalPositionPercent),
             nameof(AppConfig.WindowLeft),
             nameof(AppConfig.WindowTop),
             nameof(AppConfig.WindowWidth),

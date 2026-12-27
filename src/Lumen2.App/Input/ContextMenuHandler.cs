@@ -350,7 +350,7 @@ public sealed class ContextMenuHandler
             () =>
             {
                 bool next = !_vm.ConfigService.GetSnapshot().SubPositionTop;
-                _vm.ConfigService.Update(c => c.SubPositionTop = next);
+                _vm.ConfigService.Update(c => { c.SubPositionTop = next; c.SubVerticalPositionPercent = 0; });
                 _vm.ShowOsd(next ? "Live Subtitles: Top" : "Live Subtitles: Bottom");
             }));
         liveMenu.Items.Add(CreateCheckableItem(
@@ -396,7 +396,23 @@ public sealed class ContextMenuHandler
 
         liveMenu.Items.Add(new Separator());
 
-        var positionMenu = new MenuItem { Header = "Vertical Margin" };
+        var positionMenu = new MenuItem { Header = "Subtitle Position" };
+        positionMenu.Items.Add(CreateItem("Move Up (-5%)", null, () => _vm.AdjustSubtitleVerticalPositionPercent(-5)));
+        positionMenu.Items.Add(CreateItem("Move Down (+5%)", null, () => _vm.AdjustSubtitleVerticalPositionPercent(5)));
+        positionMenu.Items.Add(CreateItem("Move Up (-1%)", null, () => _vm.AdjustSubtitleVerticalPositionPercent(-1)));
+        positionMenu.Items.Add(CreateItem("Move Down (+1%)", null, () => _vm.AdjustSubtitleVerticalPositionPercent(1)));
+        foreach (var preset in new (string Label, int Percent)[]
+        {
+            ("1% (Top Edge)", 1), ("10% (Top)", 10), ("25%", 25), ("50% (Middle)", 50),
+            ("75%", 75), ("85%", 85), ("92% (Bottom)", 92), ("100% (Bottom Edge)", 100)
+        })
+        {
+            int percent = preset.Percent;
+            positionMenu.Items.Add(CreateCheckableItem(preset.Label, null, cfg.SubVerticalPositionPercent == percent,
+                () => _vm.SetSubtitleVerticalPositionPercent(percent)));
+        }
+        positionMenu.Items.Add(CreateItem("Reset to Auto (0)", null, () => _vm.SetSubtitleVerticalPositionPercent(0)));
+        positionMenu.Items.Add(new Separator());
         positionMenu.Items.Add(CreateItem("Move Higher (+20 px)", "Alt+Up", () => _vm.AdjustSubtitleVerticalMargin(20)));
         positionMenu.Items.Add(CreateItem("Move Lower (-20 px)", "Alt+Down", () => _vm.AdjustSubtitleVerticalMargin(-20)));
         positionMenu.Items.Add(CreateItem("Reset Default Edge (0 px)", null, () =>

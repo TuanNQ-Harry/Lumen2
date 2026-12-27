@@ -369,7 +369,7 @@ public sealed class MpvPlayer : IDisposable
     }
 
     /// <summary>Applies subtitle font size, font family, and color overrides.</summary>
-    public void ApplySubtitleStyle(int fontSize = 0, string? fontName = null, string? color = null)
+    public void ApplySubtitleStyle(int fontSize = 0, string? fontName = null, string? color = null, int subVerticalPositionPercent = 0)
     {
         IntPtr handle = AcquireHandleOrThrow();
         try
@@ -377,6 +377,7 @@ public sealed class MpvPlayer : IDisposable
             SetPropertyCore(handle, "sub-font-size", (fontSize > 0 ? fontSize : 55).ToString(CultureInfo.InvariantCulture));
             SetPropertyCore(handle, "sub-font", fontName ?? string.Empty);
             SetPropertyCore(handle, "sub-color", string.IsNullOrWhiteSpace(color) ? "#FFFFFFFF" : color);
+            SetPropertyCore(handle, "sub-pos", Math.Clamp(subVerticalPositionPercent, 0, 100).ToString(CultureInfo.InvariantCulture));
         }
         finally
         {

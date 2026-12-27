@@ -238,4 +238,43 @@ public sealed class SubtitleTextCleanerTests
             playResY: 1280);
         topPortraitOffset.Should().Contain(@"\an8\pos(360,104)\fs38");
     }
+
+    [Fact]
+    public void FormatAssDialogueEvent_UsesSeparateValidBackingEventSizedForThreeLines()
+    {
+        string output = SubtitleTextCleaner.FormatAssDialogueEvent(
+            "one two three four five six seven eight nine ten eleven twelve",
+            fontSize: 40,
+            maxCharsPerLine: 24,
+            highContrastBacking: true,
+            playResX: 1280,
+            playResY: 720);
+
+        output.Should().NotContain(@"\1c&H80000000&");
+        output.Should().Contain(@"\1c&H000000&\1a&H66&");
+        output.Should().Contain("\n");
+        output.IndexOf(@"\p1", StringComparison.Ordinal).Should().BeLessThan(output.IndexOf("\n", StringComparison.Ordinal));
+        output.Split('\n')[1].Should().NotContain(@"\p1");
+        output.Split('\n')[0].Should().Contain("l 0 166");
+    }
+
+    [Theory]
+    [InlineData(1, "\\an8\\pos(640,7)")]
+    [InlineData(50, "\\an8\\pos(640,360)")]
+    [InlineData(100, "\\an2\\pos(640,716)")]
+    public void FormatAssDialogueEvent_PercentagePositionUsesClippedSafeAnchorAndAlignedBacking(int percent, string expectedTextPosition)
+    {
+        string output = SubtitleTextCleaner.FormatAssDialogueEvent(
+            "Positioned subtitle",
+            fontSize: 42,
+            highContrastBacking: true,
+            playResX: 1280,
+            playResY: 720,
+            verticalPositionPercent: percent);
+
+        output.Should().Contain(expectedTextPosition);
+        output.Should().NotContain(@"\1c&H80000000&");
+        output.Split('\n').Should().HaveCount(2);
+        output.Split('\n')[1].Should().Contain("Positioned subtitle");
+    }
 }
