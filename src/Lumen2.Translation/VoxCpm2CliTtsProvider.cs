@@ -27,7 +27,7 @@ public sealed class VoxCpm2CliTtsProvider : IDubbingTtsProvider
         var directory = string.IsNullOrWhiteSpace(modelsDirectory) ? DefaultModelsDirectory : modelsDirectory;
         BaseLmPath = Path.Combine(directory, DefaultBaseLmFileName);
         AcousticPath = Path.Combine(directory, DefaultAcousticFileName);
-        RequestTimeout = requestTimeout ?? TimeSpan.FromSeconds(90);
+        RequestTimeout = requestTimeout ?? TimeSpan.FromSeconds(120);
     }
 
     /// <inheritdoc />

@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Security.Cryptography;
 using System.Text;
 using FluentAssertions;
 using Lumen2.Translation;
@@ -19,19 +18,20 @@ public sealed class DubbingFoundationTests
     [Fact]
     public void BuildProtocolMessages_MatchEdgeReadAloudHeaders()
     {
-        const ulong timestamp = 133_000_000_000_000_000UL;
+        const string jsDate = "Tue Dec 27 2026 12:34:56 GMT+0000 (Coordinated Universal Time)";
         const string requestId = "request-id";
         const string ssml = "<speak>payload</speak>";
 
-        var speechConfig = EdgeWsTtsProvider.BuildSpeechConfigMessage(timestamp);
-        var ssmlMessage = EdgeWsTtsProvider.BuildSsmlMessage(requestId, ssml);
+        var speechConfig = EdgeWsTtsProvider.BuildSpeechConfigMessage(jsDate);
+        var ssmlMessage = EdgeWsTtsProvider.BuildSsmlMessage(requestId, jsDate, ssml);
 
-        speechConfig.Should().StartWith($"X-Timestamp:{timestamp}")
+        speechConfig.Should().StartWith($"X-Timestamp:{jsDate}")
             .And.Contain("Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n")
+            .And.Contain("\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"true\"")
             .And.Contain(EdgeWsTtsProvider.OutputFormat)
             .And.NotContain("||");
         ssmlMessage.Should().StartWith($"X-RequestId:{requestId}")
-            .And.Contain("Content-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n")
+            .And.Contain($"Content-Type:application/ssml+xml\r\nX-Timestamp:{jsDate}Z\r\nPath:ssml\r\n\r\n")
             .And.EndWith(ssml)
             .And.NotContain("||");
     }
@@ -44,11 +44,26 @@ public sealed class DubbingFoundationTests
     }
 
     [Fact]
-    public void ComputeSecMsGec_MatchesExpectedUppercaseSha256()
+    public void ComputeSecMsGecV2_MatchesGoldenVectors()
     {
-        const ulong timestamp = 133_000_000_000_000_000UL;
-        var expected = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{timestamp}{EdgeWsTtsProvider.TrustedClientToken}")));
-        EdgeWsTtsProvider.ComputeSecMsGec(timestamp).Should().Be(expected);
+        EdgeWsTtsProvider.ComputeSecMsGecV2(ComputeTimestamp(1700000000))
+            .Should().Be("2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2");
+        EdgeWsTtsProvider.ComputeSecMsGecV2(ComputeTimestamp(1798412000))
+            .Should().Be("76F9C3DB1CEC53F9-34E1FFC608174D2AB2EBC4998970461B25A21FD65A722A8DC43CCBDD533BF83E");
+    }
+
+    [Fact]
+    public void FormatEdgeDate_UsesUtcJavascriptFormat()
+    {
+        EdgeWsTtsProvider.FormatEdgeDate(new DateTimeOffset(2026, 12, 27, 14, 34, 56, TimeSpan.FromHours(2)))
+            .Should().Be("Sun Dec 27 2026 12:34:56 GMT+0000 (Coordinated Universal Time)");
+    }
+
+    [Fact]
+    public void GenerateMuid_Returns32UppercaseHexChars()
+    {
+        var muid = EdgeWsTtsProvider.GenerateMuid();
+        muid.Should().MatchRegex("^[0-9A-F]{32}$");
     }
 
     [Fact]
@@ -131,5 +146,12 @@ public sealed class DubbingFoundationTests
         BinaryPrimitives.WriteUInt16BigEndian(result, (ushort)headerBytes.Length);
         headerBytes.CopyTo(result, 2); payload.CopyTo(result, 2 + headerBytes.Length);
         return result;
+    }
+
+    private static ulong ComputeTimestamp(long unixSeconds)
+    {
+        var winSecs = (ulong)(unixSeconds + EdgeWsTtsProvider.WindowsEpochOffsetSeconds);
+        var rounded = winSecs - winSecs % 300UL;
+        return rounded * 10_000_000UL;
     }
 }
