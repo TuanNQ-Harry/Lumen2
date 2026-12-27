@@ -1,0 +1,420 @@
+using System.Diagnostics;
+using Lumen2.Core.Models;
+
+namespace Lumen2.Translation;
+
+/// <summary>Runtime settings for live translated dubbing.</summary>
+public sealed record LiveDubbingSettings(
+    string TargetLanguage = "vi",
+    string? VoiceId = null,
+    double DuckLevel = 0.15,
+    double DubVolumePercent = 100.0,
+    double MaxDubSpeed = 1.35,
+    double LookaheadSeconds = 18.0,
+    double BaseRate = 1.0,
+    double PlaybackSpeed = 1.0,
+    int MaxConcurrentSyntheses = 2,
+    int DuckRampMs = 200,
+    string? ReferenceAudioPath = null);
+
+/// <summary>Coordinates cached TTS synthesis, timed clip playback, and smooth source-audio ducking.</summary>
+public sealed class LiveDubbingCoordinator : IAsyncDisposable
+{
+    private sealed class CueState
+    {
+        public required TranslatedCue Cue { get; init; }
+        public required string Key { get; init; }
+        public DubbedClip? Clip { get; set; }
+        public Task? SynthesisTask { get; set; }
+        public bool Failed { get; set; }
+    }
+
+    private readonly IDubbingTtsProvider _provider;
+    private readonly DubbingClipCache _cache;
+    private readonly IDubAudioPlayer _audioPlayer;
+    private readonly IDuckingVolumeTarget _duckTarget;
+    private readonly Func<double> _clockSeconds;
+    private readonly object _gate = new();
+    private readonly List<CueState> _cues = [];
+    private readonly HashSet<string> _playedCueKeys = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource _lifetimeCts = new();
+    private readonly SemaphoreSlim _synthesisSlots;
+    private readonly Timer _rampTimer;
+    private LiveDubbingSettings _settings = new();
+    private CancellationTokenSource _synthesisCts = new();
+    private double _positionSeconds;
+    private string? _activeKey;
+    private bool _paused;
+    private bool _stopped = true;
+    private double _rampStart;
+    private double _rampTarget;
+    private double _rampStartedSeconds;
+    private double _rampDurationMs;
+    private bool _rampActive;
+    private int _rampUpdatesInFlight;
+    private int _disposed;
+    private int _pendingSynthesis;
+
+    /// <summary>Creates a live dubbing coordinator.</summary>
+    public LiveDubbingCoordinator(
+        IDubbingTtsProvider provider,
+        DubbingClipCache cache,
+        IDubAudioPlayer audioPlayer,
+        IDuckingVolumeTarget duckTarget,
+        Func<double>? clockSeconds = null)
+    {
+        _provider = provider ?? throw new ArgumentNullException(nameof(provider));
+        _cache = cache ?? throw new ArgumentNullException(nameof(cache));
+        _audioPlayer = audioPlayer ?? throw new ArgumentNullException(nameof(audioPlayer));
+        _duckTarget = duckTarget ?? throw new ArgumentNullException(nameof(duckTarget));
+        _clockSeconds = clockSeconds ?? (() => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
+        int slots = string.Equals(provider.BackendName, "VoxCpm2Local", StringComparison.OrdinalIgnoreCase) ? 1 : 2;
+        _synthesisSlots = new SemaphoreSlim(slots, slots);
+        _rampTimer = new Timer(_ => UpdateRamp(), null, Timeout.Infinite, Timeout.Infinite);
+        _audioPlayer.ClipFinished += OnClipFinished;
+    }
+
+    /// <summary>Gets the number of synthesis operations currently in flight.</summary>
+    public int PendingSynthesisCount => Volatile.Read(ref _pendingSynthesis);
+
+    /// <summary>Gets whether a dubbing clip is currently active.</summary>
+    public bool IsActive { get { lock (_gate) return _activeKey is not null; } }
+
+    /// <summary>Raised for non-fatal synthesis or scheduling diagnostics.</summary>
+    public event Action<string>? DiagnosticMessage;
+
+    /// <summary>Updates settings used for subsequent synthesis and playback.</summary>
+    public void UpdateSettings(LiveDubbingSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        lock (_gate) _settings = settings;
+        if (_activeKey is not null)
+        {
+            _audioPlayer.SetVolume(Math.Clamp(settings.DubVolumePercent, 0.0, 150.0));
+        }
+    }
+
+    /// <summary>Stores an ordered cue snapshot and schedules its lookahead window.</summary>
+    public void UpdateCues(IReadOnlyList<TranslatedCue> cues)
+    {
+        ArgumentNullException.ThrowIfNull(cues);
+        lock (_gate)
+        {
+            _cues.Clear();
+            foreach (TranslatedCue cue in cues.OrderBy(c => c.Start))
+            {
+                _cues.Add(CreateState(cue));
+            }
+            _stopped = false;
+        }
+
+        QueueLookahead(_positionSeconds);
+    }
+
+    /// <summary>Advances lookahead scheduling and starts any ready cue at the supplied position.</summary>
+    public void OnPositionChanged(double positionSeconds)
+    {
+        if (!double.IsFinite(positionSeconds)) return;
+        lock (_gate) _positionSeconds = Math.Max(0.0, positionSeconds);
+        QueueLookahead(positionSeconds);
+        TryStartReadyCue(positionSeconds);
+    }
+
+    /// <summary>Forwards the source pause state to the active dub player.</summary>
+    public void OnPauseChanged(bool paused)
+    {
+        lock (_gate) _paused = paused;
+        _audioPlayer.SetPaused(paused);
+    }
+
+    /// <summary>Cancels active work and requeues cues at a new position, reusing cached clips.</summary>
+    public void OnSeeked(double newPositionSeconds)
+    {
+        CancelSynthesis();
+        _audioPlayer.Stop();
+        StopRampTimer();
+        _duckTarget.ResetDuck();
+        lock (_gate)
+        {
+            _positionSeconds = Math.Max(0.0, newPositionSeconds);
+            _activeKey = null;
+            foreach (CueState state in _cues.Where(s => s.Cue.Start.TotalSeconds >= newPositionSeconds - 0.25))
+            {
+                _playedCueKeys.Remove(state.Key);
+                state.Failed = false;
+            }
+        }
+
+        QueueLookahead(newPositionSeconds, cacheOnly: true);
+    }
+
+    /// <summary>Stops playback and all synthesis work, resetting ducking immediately.</summary>
+    public void Stop()
+    {
+        CancelSynthesis();
+        _audioPlayer.Stop();
+        StopRampTimer();
+        _duckTarget.ResetDuck();
+        lock (_gate)
+        {
+            _activeKey = null;
+            _stopped = true;
+            _cues.Clear();
+        }
+    }
+
+    /// <summary>Stops the coordinator and clears its played-cue history.</summary>
+    public void ResetForNewMedia()
+    {
+        Stop();
+        lock (_gate) _playedCueKeys.Clear();
+    }
+
+    /// <inheritdoc />
+    public ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return ValueTask.CompletedTask;
+        StopRampTimer();
+        Stop();
+        _audioPlayer.ClipFinished -= OnClipFinished;
+        _rampTimer.Dispose();
+        _synthesisCts.Dispose();
+        _lifetimeCts.Dispose();
+        _synthesisSlots.Dispose();
+        return ValueTask.CompletedTask;
+    }
+
+    internal static double ComputeSlotFitSpeed(TimeSpan clipDuration, TimeSpan availableSlot, double playbackSpeed, double maxDubSpeed)
+    {
+        double slotSec = Math.Max(0.4, availableSlot.TotalSeconds);
+        double needed = clipDuration.TotalSeconds > 0 ? clipDuration.TotalSeconds / slotSec : 1.0;
+        double effective = Math.Max(1.0, needed) * Math.Clamp(playbackSpeed, 0.25, 3.0);
+        double cap = Math.Max(1.0, maxDubSpeed) * Math.Clamp(playbackSpeed, 0.25, 3.0);
+        return Math.Clamp(effective, 0.5, Math.Min(2.5, cap));
+    }
+
+    internal static bool IsCueStale(TranslatedCue cue, double positionSeconds, double maxDriftSeconds = 1.5) =>
+        positionSeconds - cue.Start.TotalSeconds > maxDriftSeconds;
+
+    internal static double ComputeDuckRampFactor(double startFactor, double targetFactor, double elapsedMs, double rampMs)
+    {
+        if (rampMs <= 0) return Math.Clamp(targetFactor, 0.0, 1.0);
+        double progress = Math.Clamp(elapsedMs / rampMs, 0.0, 1.0);
+        return Math.Clamp(startFactor + ((targetFactor - startFactor) * progress), 0.0, 1.0);
+    }
+
+    private CueState CreateState(TranslatedCue cue) => new()
+    {
+        Cue = cue,
+        Key = DubbingClipCache.ComputeKey(_provider.BackendName, _settings.VoiceId ?? string.Empty, _settings.TargetLanguage, cue.EnglishText, _settings.BaseRate, _settings.ReferenceAudioPath),
+    };
+
+    private void QueueLookahead(double positionSeconds, bool cacheOnly = false)
+    {
+        LiveDubbingSettings settings;
+        CueState[] candidates;
+        lock (_gate)
+        {
+            if (_stopped) return;
+            settings = _settings;
+            candidates = _cues.Where(s => !s.Failed && s.Clip is null && s.SynthesisTask is null && !_playedCueKeys.Contains(s.Key) &&
+                s.Cue.Start.TotalSeconds <= positionSeconds + Math.Max(0.0, settings.LookaheadSeconds)).ToArray();
+        }
+
+        foreach (CueState state in candidates)
+        {
+            if (_cache.TryGet(state.Key, out string cachedPath))
+            {
+                lock (_gate) state.Clip = new DubbedClip(cachedPath, state.Cue.Duration, _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
+            }
+            else if (!cacheOnly)
+            {
+                StartSynthesis(state, settings);
+            }
+        }
+    }
+
+    private void StartSynthesis(CueState state, LiveDubbingSettings settings)
+    {
+        CancellationToken token;
+        lock (_gate)
+        {
+            if (state.SynthesisTask is not null || state.Clip is not null || _stopped) return;
+            token = _synthesisCts.Token;
+            Interlocked.Increment(ref _pendingSynthesis);
+            state.SynthesisTask = Task.Run(() => SynthesizeAsync(state, settings, token), token);
+        }
+    }
+
+    private async Task SynthesizeAsync(CueState state, LiveDubbingSettings settings, CancellationToken token)
+    {
+        try
+        {
+            await _synthesisSlots.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                string path = _cache.GetCachePath(state.Key);
+                DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(state.Cue.EnglishText, settings.TargetLanguage, settings.VoiceId, settings.BaseRate, settings.ReferenceAudioPath), path, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                _cache.Register(state.Key, path);
+                lock (_gate) state.Clip = clip with { AudioPath = path, FromCache = false };
+            }
+            finally { _synthesisSlots.Release(); }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            lock (_gate) state.Failed = true;
+            DiagnosticMessage?.Invoke($"Dubbing synthesis failed: {ex.Message}");
+        }
+        finally
+        {
+            lock (_gate) state.SynthesisTask = null;
+            DecrementPendingSynthesis();
+        }
+    }
+
+    private void TryStartReadyCue(double positionSeconds)
+    {
+        CueState? next;
+        LiveDubbingSettings settings;
+        lock (_gate)
+        {
+            if (_stopped || _paused || _activeKey is not null) return;
+            next = _cues.FirstOrDefault(s => !_playedCueKeys.Contains(s.Key) && !s.Failed && s.Clip is not null);
+            settings = _settings;
+        }
+
+        if (next is null) return;
+        if (IsCueStale(next.Cue, positionSeconds))
+        {
+            lock (_gate) _playedCueKeys.Add(next.Key);
+            DiagnosticMessage?.Invoke($"Skipped stale dubbing cue at {next.Cue.Start.TotalSeconds:F2}s.");
+            TryStartReadyCue(positionSeconds);
+            return;
+        }
+
+        if (positionSeconds < next.Cue.Start.TotalSeconds - 0.10) return;
+        TimeSpan slot = GetSlot(next);
+        double speed = ComputeSlotFitSpeed(next.Clip!.EstimatedDuration, slot, settings.PlaybackSpeed, settings.MaxDubSpeed);
+        lock (_gate)
+        {
+            _activeKey = next.Key;
+            _playedCueKeys.Add(next.Key);
+        }
+        _audioPlayer.PlayClip(next.Clip.AudioPath, Math.Clamp(settings.DubVolumePercent, 0.0, 150.0), speed);
+        BeginRamp(_duckTarget.DuckFactor, Math.Clamp(settings.DuckLevel, 0.0, 1.0), settings.DuckRampMs);
+    }
+
+    private TimeSpan GetSlot(CueState state)
+    {
+        lock (_gate)
+        {
+            TranslatedCue? following = _cues.Select(s => s.Cue).FirstOrDefault(c => c.Start > state.Cue.Start);
+            return following is not null ? following.Start - state.Cue.Start : state.Cue.Duration > TimeSpan.Zero ? state.Cue.Duration : state.Clip!.EstimatedDuration;
+        }
+    }
+
+    private void OnClipFinished()
+    {
+        double position;
+        lock (_gate)
+        {
+            _activeKey = null;
+            position = _positionSeconds;
+        }
+        TryStartReadyCue(position);
+        lock (_gate)
+        {
+            if (_activeKey is not null) return;
+        }
+        BeginRamp(_duckTarget.DuckFactor, 1.0, _settings.DuckRampMs);
+    }
+
+    private void BeginRamp(double start, double target, int rampMs)
+    {
+        double targetFactor;
+        bool rampActive;
+        lock (_gate)
+        {
+            _rampStart = Math.Clamp(start, 0.0, 1.0);
+            _rampTarget = Math.Clamp(target, 0.0, 1.0);
+            _rampStartedSeconds = _clockSeconds();
+            _rampDurationMs = Math.Max(0, rampMs);
+            _rampActive = _rampDurationMs > 0;
+            targetFactor = _rampTarget;
+            rampActive = _rampActive;
+        }
+
+        if (!rampActive)
+        {
+            _duckTarget.SetDuckFactor(targetFactor);
+            return;
+        }
+
+        _rampTimer.Change(0, 20);
+    }
+
+    private void UpdateRamp()
+    {
+        double factor;
+        bool completed;
+        lock (_gate)
+        {
+            if (!_rampActive) return;
+            _rampUpdatesInFlight++;
+            double elapsed = (_clockSeconds() - _rampStartedSeconds) * 1000.0;
+            factor = ComputeDuckRampFactor(_rampStart, _rampTarget, elapsed, _rampDurationMs);
+            completed = elapsed >= _rampDurationMs;
+            if (completed) _rampActive = false;
+        }
+
+        try
+        {
+            _duckTarget.SetDuckFactor(factor);
+            if (completed) _rampTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _rampUpdatesInFlight--;
+                Monitor.PulseAll(_gate);
+            }
+        }
+    }
+
+    private void StopRampTimer()
+    {
+        lock (_gate)
+        {
+            _rampActive = false;
+            while (_rampUpdatesInFlight > 0) Monitor.Wait(_gate);
+        }
+
+        _rampTimer.Change(Timeout.Infinite, Timeout.Infinite);
+    }
+
+    private void CancelSynthesis()
+    {
+        _synthesisCts.Cancel();
+        _synthesisCts.Dispose();
+        _synthesisCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        lock (_gate)
+        {
+            foreach (CueState state in _cues) state.SynthesisTask = null;
+        }
+        Interlocked.Exchange(ref _pendingSynthesis, 0);
+    }
+
+    private void DecrementPendingSynthesis()
+    {
+        int current;
+        do
+        {
+            current = Volatile.Read(ref _pendingSynthesis);
+            if (current <= 0) return;
+        }
+        while (Interlocked.CompareExchange(ref _pendingSynthesis, current - 1, current) != current);
+    }
+}

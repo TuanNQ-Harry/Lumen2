@@ -10,7 +10,7 @@ namespace Lumen2.Playback;
 /// Managed wrapper for <c>libmpv-2.dll</c> lifecycle, playback control, typed property observation,
 /// and native ASS <c>osd-overlay</c> rendering.
 /// </summary>
-public sealed class MpvPlayer : IDisposable
+public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
 {
     private const ulong ObserveIdPause = 1;
     private const ulong ObserveIdTimePos = 2;
@@ -28,6 +28,7 @@ public sealed class MpvPlayer : IDisposable
     private readonly object _lifecycleLock = new();
     private readonly object _callLock = new();
     private readonly object _teardownLock = new();
+    private readonly object _volumeLock = new();
 
     private IntPtr _mpvHandle;
     private IntPtr _pendingDestroyHandle;
@@ -38,6 +39,8 @@ public sealed class MpvPlayer : IDisposable
     private int _activeCalls;
     private int _lastEofReached;
     private int _eofEmittedForCurrentFile;
+    private double _baseVolume = 100.0;
+    private double _duckFactor = 1.0;
 
     /// <summary>Raised when mpv finishes reading headers and starts decoding a media file.</summary>
     public event Action? FileLoaded;
@@ -84,6 +87,9 @@ public sealed class MpvPlayer : IDisposable
 
     /// <summary>Raw <c>mpv_handle*</c> pointer, or <see cref="IntPtr.Zero"/> when uninitialized or disposed.</summary>
     public IntPtr Handle => Volatile.Read(ref _mpvHandle);
+
+    /// <summary>Gets the temporary ducking multiplier applied to the base volume.</summary>
+    public double DuckFactor { get { lock (_volumeLock) return _duckFactor; } }
 
     /// <summary>
     /// Initializes the underlying libmpv instance, configures options, observes key properties,
@@ -253,27 +259,58 @@ public sealed class MpvPlayer : IDisposable
     public void SetVolume(double volume)
     {
         ValidateFinite(volume, nameof(volume));
-        double clamped = Math.Clamp(volume, 0.0, 150.0);
-        SetPropertyWithLease("volume", FormatDouble(clamped));
+        double effective;
+        lock (_volumeLock)
+        {
+            _baseVolume = Math.Clamp(volume, 0.0, 150.0);
+            effective = EffectiveVolumeUnsafe();
+        }
+
+        SetPropertyWithLease("volume", FormatDouble(effective));
     }
 
     /// <summary>Adjusts current volume by <paramref name="delta"/>.</summary>
     public void AdjustVolume(double delta)
     {
         ValidateFinite(delta, nameof(delta));
-        IntPtr handle = AcquireHandleOrThrow();
+        double effective;
+        lock (_volumeLock)
+        {
+            _baseVolume = Math.Clamp(_baseVolume + delta, 0.0, 150.0);
+            effective = EffectiveVolumeUnsafe();
+        }
+
+        SetPropertyWithLease("volume", FormatDouble(effective));
+    }
+
+    /// <summary>Applies a temporary ducking multiplier without changing the user's base volume.</summary>
+    public void SetDuckFactor(double factor)
+    {
+        ValidateFinite(factor, nameof(factor));
+        double effective;
+        lock (_volumeLock)
+        {
+            _duckFactor = Math.Clamp(factor, 0.0, 1.0);
+            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _mpvHandle) == IntPtr.Zero)
+            {
+                return;
+            }
+
+            effective = EffectiveVolumeUnsafe();
+        }
+
         try
         {
-            int err = MpvNative.mpv_get_property(handle, "volume", MpvNative.MPV_FORMAT_DOUBLE, out double current);
-            double currentVolume = err >= 0 && double.IsFinite(current) ? current : 100.0;
-            double clamped = Math.Clamp(currentVolume + delta, 0.0, 150.0);
-            SetPropertyCore(handle, "volume", FormatDouble(clamped));
+            SetPropertyWithLease("volume", FormatDouble(effective));
         }
-        finally
+        catch (ObjectDisposedException)
         {
-            ReleaseHandle();
+            // Dispose may race with the lease acquisition; the requested volume is no longer relevant.
         }
     }
+
+    /// <summary>Restores the temporary ducking multiplier to 1.0.</summary>
+    public void ResetDuck() => SetDuckFactor(1.0);
 
     /// <summary>Sets playback speed clamped to <c>[0.25, 4.0]</c> using invariant formatting.</summary>
     public void SetSpeed(double speed)
@@ -1126,6 +1163,8 @@ public sealed class MpvPlayer : IDisposable
     private static void SetPropertyCore(IntPtr handle, string name, string value) =>
         MpvNative.mpv_set_property_string(handle, name, value);
 
+    private double EffectiveVolumeUnsafe() => Math.Clamp(_baseVolume * _duckFactor, 0.0, 150.0);
+
     private static void StopCore(IntPtr handle)
     {
         MpvNative.mpv_command_string(handle, "stop");
@@ -1254,6 +1293,16 @@ public sealed class MpvPlayer : IDisposable
             case ObserveIdVolume:
                 if (prop.Format == MpvNative.MPV_FORMAT_DOUBLE && TryReadDouble(prop.Data, out double volume))
                 {
+                    lock (_volumeLock)
+                    {
+                        if (_duckFactor < 0.999)
+                        {
+                            break;
+                        }
+
+                        _baseVolume = Math.Clamp(volume, 0.0, 150.0);
+                    }
+
                     InvokeSafely(VolumeChanged, volume);
                 }
 

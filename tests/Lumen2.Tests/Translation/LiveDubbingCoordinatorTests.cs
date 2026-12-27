@@ -1,0 +1,197 @@
+using System.Collections.Concurrent;
+using FluentAssertions;
+using Lumen2.Core.Models;
+using Lumen2.Playback;
+using Lumen2.Translation;
+
+namespace Lumen2.Tests.Translation;
+
+public sealed class LiveDubbingCoordinatorTests
+{
+    [Fact]
+    public void ComputeSlotFitSpeed_ScalesWithinCapAndRespectsPlaybackSpeed() =>
+        LiveDubbingCoordinator.ComputeSlotFitSpeed(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(2), 1.1, 1.35).Should().BeApproximately(1.485, 0.001);
+
+    [Fact]
+    public void IsCueStale_SkipsBeyondMaxDrift()
+    {
+        var cue = Cue(10, 12);
+        LiveDubbingCoordinator.IsCueStale(cue, 11.4).Should().BeFalse();
+        LiveDubbingCoordinator.IsCueStale(cue, 11.51).Should().BeTrue();
+    }
+
+    [Fact]
+    public void ComputeDuckRampFactor_InterpolatesAndHandlesZeroRamp()
+    {
+        LiveDubbingCoordinator.ComputeDuckRampFactor(1, 0.2, 100, 200).Should().BeApproximately(0.6, 0.001);
+        LiveDubbingCoordinator.ComputeDuckRampFactor(1, 0.2, 20, 0).Should().Be(0.2);
+    }
+
+    [Fact]
+    public async Task Coordinator_SynthesizesLookahead_PlaysAtCueStart_AndDucksThenRestores()
+    {
+        var provider = new FakeProvider();
+        var player = new FakePlayer();
+        var duck = new FakeDuck();
+        await using var coordinator = NewCoordinator(provider, player, duck);
+        coordinator.UpdateSettings(new LiveDubbingSettings(LookaheadSeconds: 18, DuckRampMs: 0, DuckLevel: 0.2));
+        coordinator.UpdateCues([Cue(2, 4)]);
+        coordinator.OnPositionChanged(0);
+        await WaitUntil(() => provider.CallCount == 1 && coordinator.PendingSynthesisCount == 0);
+        coordinator.OnPositionChanged(2);
+
+        player.PlayCalls.Should().ContainSingle();
+        duck.Values.Should().Contain(0.2);
+        player.Finish();
+        duck.Values.Last().Should().Be(1.0);
+    }
+
+    [Fact]
+    public async Task Coordinator_ReusesCacheWithoutResynthesis_OnSeekBack()
+    {
+        var provider = new FakeProvider();
+        var player = new FakePlayer();
+        var duck = new FakeDuck();
+        await using var coordinator = NewCoordinator(provider, player, duck);
+        coordinator.UpdateSettings(new LiveDubbingSettings(DuckRampMs: 0));
+        coordinator.UpdateCues([Cue(1, 2)]);
+        coordinator.OnPositionChanged(0);
+        await WaitUntil(() => provider.CallCount == 1 && coordinator.PendingSynthesisCount == 0);
+        coordinator.OnPositionChanged(1);
+        coordinator.OnSeeked(0);
+        coordinator.OnPositionChanged(1);
+        await Task.Delay(50);
+        provider.CallCount.Should().Be(1);
+        player.PlayCalls.Count.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Coordinator_OnSeeked_CancelsInFlight_StopsAudio_AndResetsDuckImmediately()
+    {
+        var provider = new FakeProvider { Delay = TimeSpan.FromSeconds(5) };
+        var player = new FakePlayer();
+        var duck = new FakeDuck { Current = 0.2 };
+        await using var coordinator = NewCoordinator(provider, player, duck);
+        coordinator.UpdateCues([Cue(1, 2)]);
+        coordinator.OnPositionChanged(0);
+        await WaitUntil(() => coordinator.PendingSynthesisCount == 1);
+        coordinator.OnSeeked(0);
+        player.StopCount.Should().Be(1);
+        duck.Values.Last().Should().Be(1.0);
+        coordinator.PendingSynthesisCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Coordinator_StopDuringDuckRamp_StaysAtFullVolume()
+    {
+        var provider = new FakeProvider();
+        var player = new FakePlayer();
+        var duck = new FakeDuck();
+        await using var coordinator = NewCoordinator(provider, player, duck);
+        coordinator.UpdateSettings(new LiveDubbingSettings(DuckRampMs: 200, DuckLevel: 0.2));
+        coordinator.UpdateCues([Cue(0, 1)]);
+        coordinator.OnPositionChanged(0);
+        await WaitUntil(() => provider.CallCount == 1 && coordinator.PendingSynthesisCount == 0);
+        coordinator.OnPositionChanged(0);
+
+        coordinator.Stop();
+        int writesAtStop = duck.Values.Count;
+        await Task.Delay(80);
+
+        duck.DuckFactor.Should().Be(1.0);
+        duck.Values.Skip(writesAtStop).Should().OnlyContain(value => value == 1.0);
+    }
+
+    [Fact]
+    public async Task Coordinator_SkipsStaleCueBeyondDriftLimit()
+    {
+        var provider = new FakeProvider();
+        var player = new FakePlayer();
+        var duck = new FakeDuck();
+        await using var coordinator = NewCoordinator(provider, player, duck);
+        coordinator.UpdateCues([Cue(1, 2)]);
+        coordinator.OnPositionChanged(0);
+        await WaitUntil(() => provider.CallCount == 1 && coordinator.PendingSynthesisCount == 0);
+        coordinator.OnPositionChanged(3);
+        player.PlayCalls.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Coordinator_OnPauseChanged_ForwardsToAudioPlayer()
+    {
+        var player = new FakePlayer();
+        await using var coordinator = NewCoordinator(new FakeProvider(), player, new FakeDuck());
+        coordinator.OnPauseChanged(true);
+        coordinator.OnPauseChanged(false);
+        player.Pauses.Should().Equal(true, false);
+    }
+
+    [Fact]
+    public void MpvPlayer_DuckFactor_DoesNotClobberBaseVolume_AndResetRestores()
+    {
+        using var player = new MpvPlayer();
+        player.Initialize(headless: true);
+        player.SetVolume(80);
+        player.SetDuckFactor(0.25);
+        player.DuckFactor.Should().Be(0.25);
+        player.GetPropertyDouble("volume").Should().BeApproximately(20, 0.5);
+        player.ResetDuck();
+        player.GetPropertyDouble("volume").Should().BeApproximately(80, 0.5);
+    }
+
+    private static LiveDubbingCoordinator NewCoordinator(FakeProvider provider, FakePlayer player, FakeDuck duck) =>
+        new(provider, new DubbingClipCache(Path.Combine(Path.GetTempPath(), "Lumen2Tests", Guid.NewGuid().ToString("N"))), player, duck);
+
+    private static TranslatedCue Cue(double start, double end) =>
+        new(TimeSpan.FromSeconds(start), TimeSpan.FromSeconds(end), "hello");
+
+    private static async Task WaitUntil(Func<bool> condition)
+    {
+        for (int i = 0; i < 100 && !condition(); i++) await Task.Delay(20);
+        condition().Should().BeTrue();
+    }
+
+    private sealed class FakeProvider : IDubbingTtsProvider
+    {
+        public string BackendName => "EdgeWs";
+        public bool IsAvailable => true;
+        public int CallCount { get; private set; }
+        public TimeSpan Delay { get; init; }
+
+        public async Task<DubbedClip> SynthesizeAsync(DubbingOptions options, string outputPath, CancellationToken ct = default)
+        {
+            CallCount++;
+            await Task.Delay(Delay, ct);
+            Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+            await File.WriteAllBytesAsync(outputPath, [1, 2, 3], ct);
+            return new DubbedClip(outputPath, TimeSpan.FromSeconds(1), "voice", BackendName, [], false);
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class FakePlayer : IDubAudioPlayer
+    {
+        public bool IsPlaying { get; private set; }
+        public List<(string Path, double Volume, double Speed)> PlayCalls { get; } = [];
+        public List<bool> Pauses { get; } = [];
+        public int StopCount { get; private set; }
+        public event Action? ClipFinished;
+        public void PlayClip(string audioPath, double volumePercent, double speed) { IsPlaying = true; PlayCalls.Add((audioPath, volumePercent, speed)); }
+        public void SetPaused(bool paused) => Pauses.Add(paused);
+        public void Stop() { IsPlaying = false; StopCount++; }
+        public void SetVolume(double volumePercent) { }
+        public void SetSpeed(double speed) { }
+        public void Finish() { IsPlaying = false; ClipFinished?.Invoke(); }
+        public void Dispose() { }
+    }
+
+    private sealed class FakeDuck : IDuckingVolumeTarget
+    {
+        public double Current { get; set; } = 1.0;
+        public ConcurrentQueue<double> Values { get; } = new();
+        public double DuckFactor => Current;
+        public void SetDuckFactor(double factor) { Current = factor; Values.Enqueue(factor); }
+        public void ResetDuck() { Current = 1.0; Values.Enqueue(1.0); }
+    }
+}
