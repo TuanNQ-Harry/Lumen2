@@ -88,6 +88,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private IDubbingTtsProvider? _dubbingProvider;
     private IDubAudioPlayer? _dubAudioPlayer;
     private DubbingClipCache? _dubClipCache;
+    private string _activeDubbingBackend = string.Empty;
     private string _liveTranslationStatusText = "Off";
     private string? _liveTranslationErrorTooltip;
     private string? _liveTranslationStatsTooltip;
@@ -2500,6 +2501,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     private void ApplyDubbingConfig(AppConfig cfg)
     {
+        if (_dubbingCoordinator is not null &&
+            !string.Equals(_activeDubbingBackend, cfg.DubbingBackend, StringComparison.OrdinalIgnoreCase))
+        {
+            DisposeDubbingResources();
+        }
+
         bool enabled = cfg.DubbingEnabled;
         IsLiveDubbingEnabled = enabled;
         if (!enabled || CurrentMediaItem is not { IsImage: false, IsDocument: false } || string.Equals(cfg.DubbingOutputMode, "SubtitlesOnly", StringComparison.OrdinalIgnoreCase))
@@ -2524,7 +2531,26 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private void EnsureDubbingCoordinator(AppConfig cfg)
     {
         if (_dubbingCoordinator is not null) return;
-        _dubbingProvider = new EdgeWsTtsProvider();
+        if (string.Equals(cfg.DubbingBackend, "VoxCpm2Local", StringComparison.OrdinalIgnoreCase))
+        {
+            var vox = new VoxCpm2CliTtsProvider();
+            if (vox.IsAvailable)
+            {
+                _dubbingProvider = vox;
+            }
+            else
+            {
+                vox.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                _dubbingProvider = new EdgeWsTtsProvider();
+                StatusText = "VoxCPM2 binary/weights not found; falling back to EdgeWs.";
+            }
+        }
+        else
+        {
+            _dubbingProvider = new EdgeWsTtsProvider();
+        }
+
+        _activeDubbingBackend = cfg.DubbingBackend;
         var dubAudioPlayer = new DubAudioPlayer();
         dubAudioPlayer.Initialize();
         _dubAudioPlayer = dubAudioPlayer;
@@ -2532,8 +2558,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         var duckTarget = _overlayTarget as IDuckingVolumeTarget ?? new PassiveDuckTarget();
         _dubbingCoordinator = new LiveDubbingCoordinator(_dubbingProvider, _dubClipCache, _dubAudioPlayer, duckTarget);
         _dubbingCoordinator.DiagnosticMessage += message => StatusText = message;
-        if (string.Equals(cfg.DubbingBackend, "VoxCpm2Local", StringComparison.OrdinalIgnoreCase))
-            StatusText = "VoxCpm2Local is not available yet; using EdgeWs.";
     }
 
     private void UpdateDubbingSettings(AppConfig cfg)
@@ -2785,6 +2809,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _dubAudioPlayer = null;
         _dubbingProvider = null;
         _dubClipCache = null;
+        _activeDubbingBackend = string.Empty;
     }
 
     private void ClearOverlaySafely()
