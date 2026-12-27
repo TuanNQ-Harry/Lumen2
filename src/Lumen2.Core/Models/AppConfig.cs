@@ -77,6 +77,16 @@ public sealed class AppConfig
     public string TranslationGlossaryPrompt { get; set; } = string.Empty;
     public bool TranslationShowBilingualOverlay { get; set; } = false;
 
+    // Live dubbing (kept as primitives so Core does not reference Translation)
+    public bool DubbingEnabled { get; set; } = false;
+    public string DubbingOutputMode { get; set; } = "DubbingAndSubtitles";
+    public string DubbingBackend { get; set; } = "EdgeWs";
+    public string DubbingVoiceId { get; set; } = string.Empty;
+    public int DubbingDuckLevelPercent { get; set; } = 15;
+    public int DubbingVolumePercent { get; set; } = 100;
+    public double DubbingMaxSpeed { get; set; } = 1.35;
+    public string DubbingRefAudioPath { get; set; } = string.Empty;
+
     /// <summary>
     /// Returns a deep copy of this configuration with normalized favorite slots.
     /// </summary>

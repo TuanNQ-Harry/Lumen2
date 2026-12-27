@@ -114,7 +114,15 @@ public sealed class AppConfigTests
             nameof(AppConfig.TranslationLlmEndpoint),
             nameof(AppConfig.TranslationLlmModel),
             nameof(AppConfig.TranslationLlmKey),
-            nameof(AppConfig.TranslationShowBilingualOverlay)
+            nameof(AppConfig.TranslationShowBilingualOverlay),
+            nameof(AppConfig.DubbingEnabled),
+            nameof(AppConfig.DubbingOutputMode),
+            nameof(AppConfig.DubbingBackend),
+            nameof(AppConfig.DubbingVoiceId),
+            nameof(AppConfig.DubbingDuckLevelPercent),
+            nameof(AppConfig.DubbingVolumePercent),
+            nameof(AppConfig.DubbingMaxSpeed),
+            nameof(AppConfig.DubbingRefAudioPath)
         });
     }
 

@@ -12,6 +12,7 @@ using Lumen2.App.Services;
 using Lumen2.Core.Models;
 using Lumen2.Services;
 using Lumen2.Translation;
+using Lumen2.Playback;
 using Microsoft.Win32;
 
 namespace Lumen2.App.ViewModels;
@@ -41,6 +42,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private readonly PerformanceLogService _perfLog;
     private readonly ILiveTranslationSessionFactory _translationFactory;
     private readonly ISubtitleOverlayTarget _overlayTarget;
+    private readonly ISubtitleOverlayTarget _translationOverlayTarget;
     private readonly Func<string?> _folderPicker;
     private readonly Func<IReadOnlyList<string>> _filePicker;
     private readonly Action<Action>? _uiDispatch;
@@ -81,6 +83,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private bool _isMiniPlayer;
     private bool _isScanning;
     private bool _isLiveTranslationEnabled;
+    private bool _isLiveDubbingEnabled;
+    private LiveDubbingCoordinator? _dubbingCoordinator;
+    private IDubbingTtsProvider? _dubbingProvider;
+    private IDubAudioPlayer? _dubAudioPlayer;
+    private DubbingClipCache? _dubClipCache;
     private string _liveTranslationStatusText = "Off";
     private string? _liveTranslationErrorTooltip;
     private string? _liveTranslationStatsTooltip;
@@ -155,12 +162,18 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _perfLog = perfLog;
         _translationFactory = translationFactory;
         _overlayTarget = overlayTargetOverride ?? playback.Engine;
+        _translationOverlayTarget = new DubbingAwareOverlayTarget(_overlayTarget, () =>
+        {
+            var cfg = _configService.GetSnapshot();
+            return cfg.DubbingEnabled && string.Equals(cfg.DubbingOutputMode, "DubbingOnly", StringComparison.OrdinalIgnoreCase);
+        });
         _folderPicker = folderPickerOverride ?? DefaultOpenFolderDialog;
         _filePicker = filePickerOverride ?? DefaultOpenFileDialog;
         _uiDispatch = uiDispatch;
 
         WireSubViewModels();
         _configService.ConfigChanged += OnConfigChanged;
+        ApplyDubbingConfig(_configService.GetSnapshot());
 
         if (_uiDispatch is null &&
             Application.Current?.Dispatcher is { HasShutdownStarted: false, HasShutdownFinished: false } appDispatcher &&
@@ -198,6 +211,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ToggleFullscreenCommand = new RelayCommand(() => IsFullscreen = !IsFullscreen);
         ToggleMiniPlayerCommand = new RelayCommand(() => IsMiniPlayer = !IsMiniPlayer);
         ToggleLiveTranslationCommand = new RelayCommand(() => _ = ToggleLiveTranslationAsync());
+        ToggleLiveDubbingCommand = new RelayCommand(ToggleLiveDubbing);
         ToggleTranscriptDrawerCommand = new RelayCommand(() => IsTranscriptDrawerOpen = !IsTranscriptDrawerOpen);
         CopyTranscriptCommand = new RelayCommand(CopyTranscriptToClipboard);
         ExportTranscriptCommand = new RelayCommand(ExportTranscript);
@@ -313,6 +327,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Toggles real-time offline ZH-to-EN subtitle translation (shortcut: T).</summary>
     public ICommand ToggleLiveTranslationCommand { get; }
+
+    /// <summary>Toggles live translated audio dubbing.</summary>
+    public ICommand ToggleLiveDubbingCommand { get; }
 
     /// <summary>Toggles the interactive Live Transcript drawer.</summary>
     public ICommand ToggleTranscriptDrawerCommand { get; }
@@ -633,6 +650,25 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>True when live translation can be toggled for the active media.</summary>
     public bool CanToggleLiveTranslation =>
         CurrentMediaItem is not null && !CurrentMediaItem.IsImage && !CurrentMediaItem.IsDocument;
+
+    /// <summary>True when live translated audio dubbing is enabled.</summary>
+    public bool IsLiveDubbingEnabled
+    {
+        get => _isLiveDubbingEnabled;
+        private set => SetField(ref _isLiveDubbingEnabled, value);
+    }
+
+    public void ToggleLiveDubbing()
+    {
+        bool next = !IsLiveDubbingEnabled;
+        _configService.Update(c => c.DubbingEnabled = next);
+        ShowOsd(next ? "Live Dubbing: On" : "Live Dubbing: Off");
+    }
+
+    public void SetDubbingOutputMode(string mode) => _configService.Update(c => c.DubbingOutputMode = mode);
+    public void SetDubbingDuckLevel(int percent) => _configService.Update(c => c.DubbingDuckLevelPercent = Math.Clamp(percent, 0, 100));
+    public void SetDubbingVoiceId(string voiceId) => _configService.Update(c => c.DubbingVoiceId = voiceId ?? string.Empty);
+    public void SetDubbingVolumePercent(int percent) => _configService.Update(c => c.DubbingVolumePercent = Math.Clamp(percent, 0, 150));
 
     /// <summary>Shows a brief HUD overlay banner.</summary>
     public void ShowOsd(string message)
@@ -982,6 +1018,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         await SaveActivePlaybackPositionAsync().ConfigureAwait(true);
         await StopTranslationSessionAsync().ConfigureAwait(true);
+        _dubbingCoordinator?.ResetForNewMedia();
 
         if (itemCt.IsCancellationRequested ||
             requestGeneration != Volatile.Read(ref _playRequestGeneration) ||
@@ -1606,6 +1643,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             {
                 _translationSession.UpdateOptions(BuildLiveTranslationOptions(_configService.GetSnapshot()));
             }
+
+            if (e.PropertyName == nameof(PlaybackViewModel.Speed))
+                UpdateDubbingSettings(_configService.GetSnapshot());
+            else if (e.PropertyName == nameof(PlaybackViewModel.IsPaused))
+                _dubbingCoordinator?.OnPauseChanged(Playback.IsPaused);
         };
 
         Playback.AudioTrackChanged += aid =>
@@ -1654,15 +1696,26 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         Playback.PositionObserved += pos =>
         {
             _translationSession?.OnPositionChanged(TimeSpan.FromSeconds(pos));
+            if (IsDubbingAudioActive && CurrentMediaItem is { IsImage: false, IsDocument: false })
+                _dubbingCoordinator?.OnPositionChanged(pos);
         };
 
         Playback.SeekCompleted += pos =>
         {
             _translationSession?.OnSeeked(TimeSpan.FromSeconds(pos));
+            if (IsDubbingAudioActive)
+                _dubbingCoordinator?.OnSeeked(pos);
         };
 
         Playback.MediaLoaded += () =>
         {
+            if (IsLiveDubbingEnabled && CurrentMediaItem is { IsImage: false, IsDocument: false })
+            {
+                EnsureDubbingCoordinator(_configService.GetSnapshot());
+                UpdateDubbingSettings(_configService.GetSnapshot());
+                _dubbingCoordinator?.OnPauseChanged(Playback.IsPaused);
+            }
+
             TimeSpan? resumedPosition = null;
             if (_pendingResumePositionSeconds is { } resumePos && resumePos > 3.0)
             {
@@ -2159,6 +2212,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         OnPropertyChanged(nameof(LiveTranslationShortPair));
         OnPropertyChanged(nameof(LiveTranslationButtonLabel));
+        ApplyDubbingConfig(cfg);
         if (_translationSession is null)
         {
             if ((IsLiveTranslationEnabled || _stickyTranslationIntent) &&
@@ -2440,6 +2494,77 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     {
         Interlocked.Exchange(ref _consecutiveTranslationErrors, 0);
         UpdateLiveTranscript(cues);
+        if (IsDubbingAudioActive)
+            _dubbingCoordinator?.UpdateCues(cues);
+    }
+
+    private void ApplyDubbingConfig(AppConfig cfg)
+    {
+        bool enabled = cfg.DubbingEnabled;
+        IsLiveDubbingEnabled = enabled;
+        if (!enabled || CurrentMediaItem is not { IsImage: false, IsDocument: false } || string.Equals(cfg.DubbingOutputMode, "SubtitlesOnly", StringComparison.OrdinalIgnoreCase))
+        {
+            _dubbingCoordinator?.Stop();
+            if (enabled && string.Equals(cfg.DubbingOutputMode, "DubbingOnly", StringComparison.OrdinalIgnoreCase))
+                _overlayTarget.ClearAssOverlay(TranslationOverlayId);
+            return;
+        }
+
+        EnsureDubbingCoordinator(cfg);
+        UpdateDubbingSettings(cfg);
+        if (enabled && string.Equals(cfg.DubbingOutputMode, "DubbingOnly", StringComparison.OrdinalIgnoreCase))
+            _overlayTarget.ClearAssOverlay(TranslationOverlayId);
+        if (_translationSession is not null)
+            _dubbingCoordinator?.UpdateCues(_translationSession.GetBufferedCuesSnapshot());
+    }
+
+    private bool IsDubbingAudioActive => IsLiveDubbingEnabled &&
+        !string.Equals(_configService.GetSnapshot().DubbingOutputMode, "SubtitlesOnly", StringComparison.OrdinalIgnoreCase);
+
+    private void EnsureDubbingCoordinator(AppConfig cfg)
+    {
+        if (_dubbingCoordinator is not null) return;
+        _dubbingProvider = new EdgeWsTtsProvider();
+        var dubAudioPlayer = new DubAudioPlayer();
+        dubAudioPlayer.Initialize();
+        _dubAudioPlayer = dubAudioPlayer;
+        _dubClipCache = new DubbingClipCache();
+        var duckTarget = _overlayTarget as IDuckingVolumeTarget ?? new PassiveDuckTarget();
+        _dubbingCoordinator = new LiveDubbingCoordinator(_dubbingProvider, _dubClipCache, _dubAudioPlayer, duckTarget);
+        _dubbingCoordinator.DiagnosticMessage += message => StatusText = message;
+        if (string.Equals(cfg.DubbingBackend, "VoxCpm2Local", StringComparison.OrdinalIgnoreCase))
+            StatusText = "VoxCpm2Local is not available yet; using EdgeWs.";
+    }
+
+    private void UpdateDubbingSettings(AppConfig cfg)
+    {
+        if (_dubbingCoordinator is null) return;
+        _dubbingCoordinator.UpdateSettings(new LiveDubbingSettings(
+            TargetLanguage: TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage),
+            VoiceId: string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId,
+            DuckLevel: Math.Clamp(cfg.DubbingDuckLevelPercent, 0, 100) / 100.0,
+            DubVolumePercent: Math.Clamp(cfg.DubbingVolumePercent, 0, 150),
+            MaxDubSpeed: Math.Clamp(cfg.DubbingMaxSpeed, 1.0, 2.0),
+            PlaybackSpeed: Playback.Speed,
+            ReferenceAudioPath: string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath));
+    }
+
+    private sealed class PassiveDuckTarget : IDuckingVolumeTarget
+    {
+        public double DuckFactor { get; private set; } = 1.0;
+        public void SetDuckFactor(double factor) => DuckFactor = factor;
+        public void ResetDuck() => DuckFactor = 1.0;
+    }
+
+    private sealed class DubbingAwareOverlayTarget(ISubtitleOverlayTarget inner, Func<bool> suppress) : ISubtitleOverlayTarget
+    {
+        public void SetAssOverlay(int overlayId, string assEventsData, int resX = 1280, int resY = 720)
+        {
+            if (suppress()) inner.ClearAssOverlay(overlayId);
+            else inner.SetAssOverlay(overlayId, assEventsData, resX, resY);
+        }
+
+        public void ClearAssOverlay(int overlayId) => inner.ClearAssOverlay(overlayId);
     }
 
     private void UpdateLiveTranscript(IReadOnlyList<TranslatedCue> cues)
@@ -2606,6 +2731,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         ClearOverlaySafely();
+        DisposeDubbingResources();
         DisposeOwnedResources();
     }
 
@@ -2645,7 +2771,20 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         ClearOverlaySafely();
+        DisposeDubbingResources();
         DisposeOwnedResources();
+    }
+
+    private void DisposeDubbingResources()
+    {
+        try { _dubbingCoordinator?.Stop(); } catch { }
+        try { _dubbingCoordinator?.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
+        try { _dubAudioPlayer?.Dispose(); } catch { }
+        try { _dubbingProvider?.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
+        _dubbingCoordinator = null;
+        _dubAudioPlayer = null;
+        _dubbingProvider = null;
+        _dubClipCache = null;
     }
 
     private void ClearOverlaySafely()

@@ -335,6 +335,22 @@ public sealed class ContextMenuHandler
         }
 
         liveMenu.Items.Add(targetMenu);
+        var dubbingMenu = new MenuItem { Header = "Dubbing" };
+        dubbingMenu.Items.Add(CreateCheckableItem("Enable Live Dubbing", null, _vm.IsLiveDubbingEnabled, _vm.ToggleLiveDubbing));
+        var outputMenu = new MenuItem { Header = "Output Mode" };
+        foreach (var mode in new[] { ("Dubbing + Subtitles", "DubbingAndSubtitles"), ("Dubbing Only", "DubbingOnly"), ("Subtitles Only", "SubtitlesOnly") })
+            outputMenu.Items.Add(CreateCheckableItem(mode.Item1, null, cfg.DubbingOutputMode == mode.Item2, () => _vm.SetDubbingOutputMode(mode.Item2)));
+        dubbingMenu.Items.Add(outputMenu);
+        var duckMenu = new MenuItem { Header = "Ducking Level" };
+        foreach (var preset in new[] { ("Subtle (-18 dB / 15%)", 15), ("Strong (-28 dB / 4%)", 4), ("Full Mute (0%)", 0), ("None (100%)", 100) })
+            duckMenu.Items.Add(CreateCheckableItem(preset.Item1, null, cfg.DubbingDuckLevelPercent == preset.Item2, () => _vm.SetDubbingDuckLevel(preset.Item2)));
+        dubbingMenu.Items.Add(duckMenu);
+        var voiceMenu = new MenuItem { Header = "Voice" };
+        voiceMenu.Items.Add(CreateCheckableItem("Auto (Language Default)", null, string.IsNullOrWhiteSpace(cfg.DubbingVoiceId), () => _vm.SetDubbingVoiceId(string.Empty)));
+        foreach (var voice in VoiceCatalog.GetVoicesForLanguage(cfg.TranslationTargetLanguage))
+            voiceMenu.Items.Add(CreateCheckableItem(voice.DisplayName, null, string.Equals(cfg.DubbingVoiceId, voice.VoiceId, StringComparison.OrdinalIgnoreCase), () => _vm.SetDubbingVoiceId(voice.VoiceId)));
+        dubbingMenu.Items.Add(voiceMenu);
+        liveMenu.Items.Add(dubbingMenu);
         liveMenu.Items.Add(new Separator());
 
         liveMenu.Items.Add(CreateCheckableItem(

@@ -1,10 +1,12 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.IO;
 using System.Windows.Input;
 using Lumen2.App.Helpers;
 using Lumen2.Core.Models;
 using Lumen2.Services;
 using Lumen2.Translation;
+using Lumen2.Playback;
 using Microsoft.Win32;
 
 namespace Lumen2.App.ViewModels;
@@ -140,6 +142,15 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private string _translationLlmModel = string.Empty;
     private string _translationLlmKey = string.Empty;
     private bool _dialogueNormalize;
+    private bool _dubbingEnabled;
+    private string _dubbingOutputMode = "DubbingAndSubtitles";
+    private string _dubbingBackend = "EdgeWs";
+    private string _dubbingVoiceId = string.Empty;
+    private int _dubbingDuckLevelPercent = 15;
+    private int _dubbingVolumePercent = 100;
+    private double _dubbingMaxSpeed = 1.35;
+    private string _dubbingRefAudioPath = string.Empty;
+    private string _testVoiceStatusText = string.Empty;
     private bool _isDownloading;
     private double _downloadProgress;
     private string _downloadStatusText = string.Empty;
@@ -207,6 +218,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         DownloadOcrModelCommand = new RelayCommand(ExecuteDownloadOcrModel, () => !IsDownloading);
         CancelDownloadCommand = new RelayCommand(ExecuteCancelDownload, () => IsDownloading);
         TestLlmCommand = new RelayCommand(ExecuteTestLlm, () => !IsTestingLlm);
+        TestVoiceCommand = new RelayCommand(() => _ = ExecuteTestVoiceAsync());
         ResetSubVerticalPositionCommand = new RelayCommand(() => SubVerticalPositionPercent = 0);
         SetDefaultMediaAppCommand = new RelayCommand(ExecuteSetDefaultMediaApp);
         SaveCommand = new RelayCommand(() =>
@@ -261,6 +273,21 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
 
     /// <summary>Sends a lightweight test translation request to the configured LLM endpoint.</summary>
     public ICommand TestLlmCommand { get; }
+    public ICommand TestVoiceCommand { get; }
+
+    public IReadOnlyList<string> DubbingOutputModes { get; } = ["DubbingAndSubtitles", "DubbingOnly", "SubtitlesOnly"];
+    public IReadOnlyList<string> DubbingBackends { get; } = ["EdgeWs", "VoxCpm2Local"];
+    public ObservableCollection<VoiceInfo> DubbingVoices { get; } = [];
+
+    public bool DubbingEnabled { get => _dubbingEnabled; set { if (SetField(ref _dubbingEnabled, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingEnabled = value); } }
+    public string DubbingOutputMode { get => _dubbingOutputMode; set { if (SetField(ref _dubbingOutputMode, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingOutputMode = value); } }
+    public string DubbingBackend { get => _dubbingBackend; set { if (SetField(ref _dubbingBackend, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingBackend = value); } }
+    public string DubbingVoiceId { get => _dubbingVoiceId; set { if (SetField(ref _dubbingVoiceId, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVoiceId = _dubbingVoiceId); } }
+    public int DubbingDuckLevelPercent { get => _dubbingDuckLevelPercent; set { var v = Math.Clamp(value, 0, 100); if (SetField(ref _dubbingDuckLevelPercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingDuckLevelPercent = v); } }
+    public int DubbingVolumePercent { get => _dubbingVolumePercent; set { var v = Math.Clamp(value, 0, 150); if (SetField(ref _dubbingVolumePercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVolumePercent = v); } }
+    public double DubbingMaxSpeed { get => _dubbingMaxSpeed; set { var v = double.IsFinite(value) ? Math.Clamp(value, 1.0, 2.0) : 1.35; if (SetField(ref _dubbingMaxSpeed, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingMaxSpeed = v); } }
+    public string DubbingRefAudioPath { get => _dubbingRefAudioPath; set { if (SetField(ref _dubbingRefAudioPath, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingRefAudioPath = _dubbingRefAudioPath); } }
+    public string TestVoiceStatusText { get => _testVoiceStatusText; private set => SetField(ref _testVoiceStatusText, value); }
 
     public ICommand ResetSubVerticalPositionCommand { get; }
 
@@ -655,6 +682,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             var normalized = TranslationLanguages.NormalizeTargetLanguage(value);
             if (SetField(ref _translationTargetLanguage, normalized) && !_isUpdatingFromConfig)
             {
+                RefreshDubbingVoices();
                 _configService.Update(cfg => cfg.TranslationTargetLanguage = normalized);
             }
         }
@@ -1004,6 +1032,43 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         return $"{translator.BackendName}{keySlot} -> \"{line}\"";
     }
 
+    private void RefreshDubbingVoices()
+    {
+        var selected = DubbingVoiceId;
+        DubbingVoices.Clear();
+        DubbingVoices.Add(new VoiceInfo(string.Empty, "Auto (Language Default)", TranslationTargetLanguage, string.Empty));
+        foreach (var voice in VoiceCatalog.GetVoicesForLanguage(TranslationTargetLanguage))
+            DubbingVoices.Add(voice);
+        if (!string.IsNullOrWhiteSpace(selected) && DubbingVoices.All(v => !string.Equals(v.VoiceId, selected, StringComparison.OrdinalIgnoreCase)))
+            DubbingVoiceId = string.Empty;
+        OnPropertyChanged(nameof(DubbingVoices));
+    }
+
+    private async Task ExecuteTestVoiceAsync()
+    {
+        TestVoiceStatusText = "Synthesizing voice preview...";
+        string path = Path.Combine(Path.GetTempPath(), "Lumen2", $"dubbing-preview-{Guid.NewGuid():N}.mp3");
+        try
+        {
+            await using var provider = new EdgeWsTtsProvider();
+            string phrase = string.Equals(TranslationTargetLanguage, "vi", StringComparison.OrdinalIgnoreCase)
+                ? "Xin chào, đây là giọng lồng tiếng trực tiếp."
+                : "Hello, this is a live dubbing preview.";
+            await provider.SynthesizeAsync(new DubbingOptions(
+                phrase,
+                TranslationTargetLanguage,
+                string.IsNullOrWhiteSpace(DubbingVoiceId) ? null : DubbingVoiceId), path).ConfigureAwait(true);
+            using var player = new DubAudioPlayer();
+            player.Initialize();
+            player.PlayClip(path, DubbingVolumePercent, 1.0);
+            TestVoiceStatusText = "Playing voice preview.";
+        }
+        catch (Exception ex)
+        {
+            TestVoiceStatusText = $"Voice test failed: {ex.Message}";
+        }
+    }
+
     internal async Task DownloadOcrModelsAsync()
     {
         if (IsDownloading)
@@ -1174,6 +1239,14 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             cfg.TranslationLlmModel = TranslationLlmModel;
             cfg.TranslationLlmKey = TranslationLlmKey;
             cfg.DialogueNormalize = DialogueNormalize;
+            cfg.DubbingEnabled = DubbingEnabled;
+            cfg.DubbingOutputMode = DubbingOutputMode;
+            cfg.DubbingBackend = DubbingBackend;
+            cfg.DubbingVoiceId = DubbingVoiceId;
+            cfg.DubbingDuckLevelPercent = DubbingDuckLevelPercent;
+            cfg.DubbingVolumePercent = DubbingVolumePercent;
+            cfg.DubbingMaxSpeed = DubbingMaxSpeed;
+            cfg.DubbingRefAudioPath = DubbingRefAudioPath;
             cfg.FavoriteFolders ??= new string?[AppConfig.FavoriteSlotCount];
             for (var i = 0; i < AppConfig.FavoriteSlotCount && i < FavoriteSlots.Count; i++)
             {
@@ -1223,6 +1296,15 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             TranslationLlmModel = snapshot.TranslationLlmModel ?? string.Empty;
             TranslationLlmKey = snapshot.TranslationLlmKey ?? string.Empty;
             DialogueNormalize = snapshot.DialogueNormalize;
+            DubbingEnabled = snapshot.DubbingEnabled;
+            DubbingOutputMode = snapshot.DubbingOutputMode;
+            DubbingBackend = snapshot.DubbingBackend;
+            DubbingVoiceId = snapshot.DubbingVoiceId ?? string.Empty;
+            DubbingDuckLevelPercent = snapshot.DubbingDuckLevelPercent;
+            DubbingVolumePercent = snapshot.DubbingVolumePercent;
+            DubbingMaxSpeed = snapshot.DubbingMaxSpeed;
+            DubbingRefAudioPath = snapshot.DubbingRefAudioPath ?? string.Empty;
+            RefreshDubbingVoices();
 
             for (var i = 0; i < AppConfig.FavoriteSlotCount && i < FavoriteSlots.Count; i++)
             {
