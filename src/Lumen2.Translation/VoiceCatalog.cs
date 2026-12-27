@@ -5,7 +5,8 @@ public static class VoiceCatalog
 {
     private static readonly IReadOnlyList<VoiceInfo> Voices =
     [
-        new("en-US-AndrewMultilingualNeural", "Andrew", "en", "Male"), new("en-US-AvaMultilingualNeural", "Ava", "en", "Female"),
+        new("en-US-EmmaMultilingualNeural", "Emma", "en", "Female"), new("en-US-GuyNeural", "Guy", "en", "Male"),
+        new("en-US-AvaMultilingualNeural", "Ava", "en", "Female"), new("en-US-AriaNeural", "Aria", "en", "Female"),
         new("vi-VN-NamMinhNeural", "Nam Minh", "vi", "Male"), new("vi-VN-HoaiMyNeural", "Hoai My", "vi", "Female"),
         new("zh-CN-YunxiNeural", "Yunxi", "zh", "Male"), new("zh-CN-XiaoxiaoNeural", "Xiaoxiao", "zh", "Female"),
         new("ja-JP-KeitaNeural", "Keita", "ja", "Male"), new("ja-JP-NanamiNeural", "Nanami", "ja", "Female"),
@@ -28,7 +29,7 @@ public static class VoiceCatalog
 
     /// <summary>Resolves a preferred voice or the language default.</summary>
     public static string ResolveVoiceId(string? targetLanguage, string? preferredVoiceId = null)
-        => !string.IsNullOrWhiteSpace(preferredVoiceId) ? preferredVoiceId.Trim() : GetVoicesForLanguage(targetLanguage).FirstOrDefault()?.VoiceId ?? "en-US-AndrewMultilingualNeural";
+        => !string.IsNullOrWhiteSpace(preferredVoiceId) ? preferredVoiceId.Trim() : GetVoicesForLanguage(targetLanguage).FirstOrDefault()?.VoiceId ?? "en-US-EmmaMultilingualNeural";
 
     /// <summary>Extracts the locale portion of an Edge voice identifier.</summary>
     public static string ResolveXmlLang(string voiceId)

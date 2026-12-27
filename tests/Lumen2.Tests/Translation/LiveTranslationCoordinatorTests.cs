@@ -366,7 +366,8 @@ public sealed class LiveTranslationCoordinatorTests
 
         methods.Should().NotContain(m =>
             m.Name.Contains("Srt", StringComparison.OrdinalIgnoreCase) ||
-            m.Name.StartsWith("Export", StringComparison.OrdinalIgnoreCase));
+            (m.DeclaringType != typeof(DubbedAudioExporter) &&
+             m.Name.StartsWith("Export", StringComparison.OrdinalIgnoreCase)));
     }
 
     [Fact]

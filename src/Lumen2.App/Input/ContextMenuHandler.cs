@@ -350,6 +350,8 @@ public sealed class ContextMenuHandler
         foreach (var voice in VoiceCatalog.GetVoicesForLanguage(cfg.TranslationTargetLanguage))
             voiceMenu.Items.Add(CreateCheckableItem(voice.DisplayName, null, string.Equals(cfg.DubbingVoiceId, voice.VoiceId, StringComparison.OrdinalIgnoreCase), () => _vm.SetDubbingVoiceId(voice.VoiceId)));
         dubbingMenu.Items.Add(voiceMenu);
+        dubbingMenu.Items.Add(new Separator());
+        dubbingMenu.Items.Add(new MenuItem { Header = "Export Dubbed Audio...", Command = _vm.ExportDubbedAudioCommand });
         liveMenu.Items.Add(dubbingMenu);
         liveMenu.Items.Add(new Separator());
 

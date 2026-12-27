@@ -105,7 +105,7 @@ public sealed class DubbingFoundationTests
     {
         VoiceCatalog.GetVoicesForLanguage("vi-VN").Should().HaveCount(2);
         VoiceCatalog.GetVoicesForLanguage("zh-Hans").Select(v => v.LanguageCode).Should().AllBe("zh");
-        VoiceCatalog.ResolveVoiceId("unknown").Should().Be("en-US-AndrewMultilingualNeural");
+        VoiceCatalog.ResolveVoiceId("unknown").Should().Be("en-US-EmmaMultilingualNeural");
         VoiceCatalog.ResolveVoiceId("vi", "  custom-voice  ").Should().Be("custom-voice");
         VoiceCatalog.ResolveXmlLang("vi-VN-NamMinhNeural").Should().Be("vi-VN");
     }

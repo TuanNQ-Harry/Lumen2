@@ -216,6 +216,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ToggleTranscriptDrawerCommand = new RelayCommand(() => IsTranscriptDrawerOpen = !IsTranscriptDrawerOpen);
         CopyTranscriptCommand = new RelayCommand(CopyTranscriptToClipboard);
         ExportTranscriptCommand = new RelayCommand(ExportTranscript);
+        ExportDubbedAudioCommand = new RelayCommand(() => _ = ExportDubbedAudioAsync());
         LoadPlaylistCommand = new RelayCommand(() => LoadPlaylistRequested?.Invoke());
         SavePlaylistCommand = new RelayCommand(() => SavePlaylistRequested?.Invoke());
         ShowShortcutsCommand = new RelayCommand(() => ShortcutsRequested?.Invoke());
@@ -339,6 +340,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     public ICommand CopyTranscriptCommand { get; }
 
     public ICommand ExportTranscriptCommand { get; }
+
+    /// <summary>Exports buffered translated cues as dubbed M4A or WAV audio.</summary>
+    public ICommand ExportDubbedAudioCommand { get; }
 
     /// <summary>Prompts to load a saved M3U/M3U8 playlist file.</summary>
     public ICommand LoadPlaylistCommand { get; }
@@ -2365,6 +2369,86 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         string content = Path.GetExtension(dialog.FileName).Equals(".ass", StringComparison.OrdinalIgnoreCase)
             ? BuildTranscriptAss() : BuildTranscriptSrt();
         File.WriteAllText(dialog.FileName, content, Encoding.UTF8);
+    }
+
+    /// <summary>Exports the currently buffered translated cues to a caller-supplied path.</summary>
+    public async Task ExportDubbedAudioToPathAsync(string outputPath, CancellationToken ct = default)
+    {
+        var cues = _translationSession?.GetBufferedCuesSnapshot()
+            ?? LiveTranscriptCues.Select(entry => new TranslatedCue(entry.Start, entry.End, entry.Text)).ToArray();
+        if (cues.Count == 0)
+        {
+            ShowOsd("No translated cues buffered yet");
+            return;
+        }
+
+        var cfg = _configService.GetSnapshot();
+        IDubbingTtsProvider? temporaryProvider = null;
+        try
+        {
+            IDubbingTtsProvider provider;
+            if (_dubbingProvider is not null)
+            {
+                provider = _dubbingProvider;
+            }
+            else if (string.Equals(cfg.DubbingBackend, "VoxCpm2Local", StringComparison.OrdinalIgnoreCase))
+            {
+                var vox = new VoxCpm2CliTtsProvider();
+                if (vox.IsAvailable) provider = temporaryProvider = vox;
+                else
+                {
+                    await vox.DisposeAsync().ConfigureAwait(true);
+                    provider = temporaryProvider = new EdgeWsTtsProvider();
+                }
+            }
+            else
+            {
+                provider = temporaryProvider = new EdgeWsTtsProvider();
+            }
+
+            var cache = _dubClipCache ?? new DubbingClipCache();
+            var options = new DubbedAudioExportOptions(
+                TargetLanguage: TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage),
+                VoiceId: string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId,
+                MaxDubSpeed: Math.Clamp(cfg.DubbingMaxSpeed, 1.0, 2.0),
+                BaseRate: 1.0,
+                ReferenceAudioPath: string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath,
+                TotalDuration: Playback.Duration > 0 ? TimeSpan.FromSeconds(Playback.Duration) : null);
+            StatusText = "Exporting dubbed audio...";
+            var progress = new Progress<(int Done, int Total, string Status)>(p => StatusText = p.Status);
+            var result = await new DubbedAudioExporter().ExportAsync(cues, provider, cache, options, outputPath, progress, ct).ConfigureAwait(true);
+            StatusText = $"Exported dubbed audio ({result.SynthesizedCount + result.ReusedCacheCount} cues)";
+            ShowOsd(StatusText);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            StatusText = "Dubbed audio export cancelled";
+            ShowOsd(StatusText);
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"Dubbed audio export failed: {ex.Message}";
+            ShowOsd("Dubbed audio export failed");
+        }
+        finally
+        {
+            if (temporaryProvider is not null)
+                await temporaryProvider.DisposeAsync().ConfigureAwait(true);
+        }
+    }
+
+    private async Task ExportDubbedAudioAsync()
+    {
+        string baseName = CurrentMediaItem is { } item
+            ? Path.GetFileNameWithoutExtension(item.FileName)
+            : "dubbed";
+        var dialog = new SaveFileDialog
+        {
+            Filter = "M4A audio (*.m4a)|*.m4a|WAV audio (*.wav)|*.wav",
+            FileName = string.IsNullOrWhiteSpace(baseName) ? "dubbed.m4a" : $"{baseName}.dub.m4a"
+        };
+        if (dialog.ShowDialog() == true)
+            await ExportDubbedAudioToPathAsync(dialog.FileName).ConfigureAwait(true);
     }
 
     private string BuildTranscriptAss()

@@ -598,6 +598,12 @@
                                         Margin="0,0,4,0"
                                         ToolTip="Copy buffered translated transcript lines"
                                         Command="{Binding CopyTranscriptCommand}" />
+                                  <Button Content="Export Dub"
+                                          FontSize="11"
+                                          Padding="8,3"
+                                          Margin="0,0,4,0"
+                                          ToolTip="Export buffered dubbed audio (.m4a/.wav)"
+                                          Command="{Binding ExportDubbedAudioCommand}" />
                                 <Button Style="{StaticResource IconButtonStyle}"
                                         Content="&#xE711;"
                                         ToolTip="Close Live Transcript (Ctrl+L)"
@@ -769,6 +775,18 @@
                                 <TextBlock Text="{Binding LiveTranslationButtonLabel}" FontSize="12" VerticalAlignment="Center" />
                             </StackPanel>
                         </ToggleButton>
+
+                         <ToggleButton IsChecked="{Binding IsLiveDubbingEnabled, Mode=OneWay}"
+                                       Command="{Binding ToggleLiveDubbingCommand}"
+                                       IsEnabled="{Binding CanToggleLiveTranslation}"
+                                       ToolTip="Toggle Live Dubbing (TTS voice output)"
+                                       Padding="8,4"
+                                       Margin="0,0,6,0">
+                             <StackPanel Orientation="Horizontal">
+                                 <TextBlock Text="&#xE767;" FontFamily="{StaticResource IconFont}" VerticalAlignment="Center" Margin="0,0,5,0" />
+                                 <TextBlock Text="Dub" FontSize="12" VerticalAlignment="Center" />
+                             </StackPanel>
+                         </ToggleButton>
 
                         <Border Background="{StaticResource BgTertiaryBrush}"
                                 BorderBrush="{StaticResource BorderSubtleBrush}"
