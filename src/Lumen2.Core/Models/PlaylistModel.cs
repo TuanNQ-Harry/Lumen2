@@ -113,7 +113,6 @@ public sealed class PlaylistModel
         _items.Clear();
         _items.AddRange(items);
         ApplySort();
-        _pathIndexDirty = true;
         _currentIndex = _items.Count > 0 ? 0 : -1;
         _pathIndexDirty = true;
     }
@@ -132,6 +131,7 @@ public sealed class PlaylistModel
             _items.AddRange(sortedItems);
         }
 
+        _pathIndexDirty = true;
         _currentIndex = _items.Count > 0 ? 0 : -1;
     }
 

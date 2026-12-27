@@ -92,13 +92,13 @@ public sealed class MediaScannerService
 
             await foreach (var file in EnumerateSupportedFilesAsync(path, recursive, state, progress, ct).ConfigureAwait(false))
             {
-                if (seen.Add(file))
+                if (seen.Add(file.Path))
                 {
-                    batch.Add(file);
+                    batch.Add(file.Path);
                     state.FilesFound++;
                     if (state.FilesFound % batchSize == 0)
                     {
-                        progress?.Report(new MediaScanProgress(state.FilesFound, state.DirectoriesVisited, Path.GetDirectoryName(file)));
+                        progress?.Report(new MediaScanProgress(state.FilesFound, state.DirectoriesVisited, Path.GetDirectoryName(file.Path)));
                     }
 
                     await FlushIfNeededAsync(batch, batchSize, onBatch, ct).ConfigureAwait(false);
@@ -114,7 +114,60 @@ public sealed class MediaScannerService
         progress?.Report(new MediaScanProgress(state.FilesFound, state.DirectoriesVisited, null));
     }
 
-    private static async IAsyncEnumerable<string> EnumerateSupportedFilesAsync(
+    /// <summary>Scans files in batches while retaining the length already obtained by the directory enumerator.</summary>
+    public async Task ScanPathsWithLengthsAsync(
+        IEnumerable<string> paths,
+        int batchSize,
+        Func<IReadOnlyList<(string FullPath, long Length)>, CancellationToken, Task> onBatch,
+        IProgress<MediaScanProgress>? progress = null,
+        CancellationToken ct = default,
+        bool recursive = true)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        ArgumentNullException.ThrowIfNull(onBatch);
+        ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
+
+        var batch = new List<(string FullPath, long Length)>(batchSize);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var state = new ScanCounters();
+        foreach (var path in paths.Where(p => !string.IsNullOrWhiteSpace(p)))
+        {
+            ct.ThrowIfCancellationRequested();
+            var fileInfo = new FileInfo(path);
+            if (fileInfo.Exists)
+            {
+                if (SupportedExtensions.IsSupported(path) && seen.Add(path))
+                {
+                    batch.Add((path, fileInfo.Length));
+                    state.FilesFound++;
+                }
+            }
+            else if (Directory.Exists(path))
+            {
+                await foreach (var file in EnumerateSupportedFilesAsync(path, recursive, state, progress, ct).ConfigureAwait(false))
+                {
+                    if (seen.Add(file.Path)) batch.Add((file.Path, file.Length));
+                    state.FilesFound++;
+                    if (batch.Count >= batchSize)
+                    {
+                        await onBatch(batch.ToList(), ct).ConfigureAwait(false);
+                        batch.Clear();
+                    }
+                }
+            }
+
+            if (batch.Count >= batchSize)
+            {
+                await onBatch(batch.ToList(), ct).ConfigureAwait(false);
+                batch.Clear();
+            }
+        }
+
+        if (batch.Count > 0) await onBatch(batch.ToList(), ct).ConfigureAwait(false);
+        progress?.Report(new MediaScanProgress(state.FilesFound, state.DirectoriesVisited, null));
+    }
+
+    private static async IAsyncEnumerable<ScanEntry> EnumerateSupportedFilesAsync(
         string root,
         bool recursive,
         ScanCounters state,
@@ -151,7 +204,7 @@ public sealed class MediaScannerService
                 var path = entry.Path;
                 if (!entry.IsDirectory && SupportedExtensions.IsSupported(path))
                 {
-                    yield return path;
+                    yield return entry;
                 }
                 if (recursive && entry.IsDirectory)
                 {

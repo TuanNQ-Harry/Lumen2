@@ -6,6 +6,23 @@ namespace Lumen2.Tests.Core;
 public sealed class PlaylistSortingTests
 {
     [Fact]
+    public void ReplacePreSortedItems_InvalidatesPathIndex()
+    {
+        var model = new PlaylistModel { GroupByFolder = false };
+        var old = Item("old.mp4", 1);
+        var first = Item("first.mp4", 1);
+        var second = Item("second.mp4", 1);
+
+        model.SetItems([old]);
+        model.FindIndexByPath(old.FilePath).Should().Be(0);
+        model.ReplacePreSortedItems([second, first]);
+
+        model.FindIndexByPath(second.FilePath).Should().Be(0);
+        model.FindIndexByPath(first.FilePath).Should().Be(1);
+        model.FindIndexByPath(old.FilePath).Should().Be(-1);
+    }
+
+    [Fact]
     public void ManualSort_PreservesLoadedOrder()
     {
         var model = new PlaylistModel { GroupByFolder = false };

@@ -9,6 +9,25 @@ namespace Lumen2.Tests.ViewModels;
 public sealed class PlaylistViewModelTests
 {
     [Fact]
+    public async Task AsyncSetAndAddItems_PreservesSortAndActiveSelection()
+    {
+        using var scope = new TempTestScope();
+        var vm = new PlaylistViewModel(new ConfigService(Path.Combine(scope.RootDir, "config.json")), new FileOperationService(), new PlaylistIoService());
+        vm.GroupByFolder = false;
+        vm.SortMode = SortMode.NameAsc;
+        var active = new PlaylistItem(Path.Combine(scope.RootDir, "middle.mp4"), 1);
+        await vm.SetItemsAsync([new PlaylistItem(Path.Combine(scope.RootDir, "z.mp4"), 1), active]);
+        vm.PlayAt(0);
+        var added = new PlaylistItem(Path.Combine(scope.RootDir, "a.mp4"), 1);
+
+        await vm.AddItemsAsync([added]);
+
+        vm.Model.Items.Select(item => item.FileName).Should().Equal("a.mp4", "middle.mp4", "z.mp4");
+        vm.Model.CurrentItem.Should().BeSameAs(vm.Model.Items[1]);
+        vm.Model.CurrentItem!.FileName.Should().Be("middle.mp4");
+    }
+
+    [Fact]
     public void SearchText_UsesAllSpaceSeparatedTokens()
     {
         using var scope = new TempTestScope();

@@ -14,6 +14,21 @@ namespace Lumen2.Tests.Input;
 public sealed class DragDropHandlerTests
 {
     [Fact]
+    public void ResolveEffect_WithLargeFileDrop_DoesNotNormalizeEveryPath()
+    {
+        TestFixtureFactory.RunOnSta(() =>
+        {
+            using var scope = new TempTestScope();
+            var paths = Enumerable.Range(0, 50_000)
+                .Select(i => Path.Combine(scope.RootDir, $"clip_{i:D5}.mp4"))
+                .ToArray();
+            var payload = new DataObject(DataFormats.FileDrop, paths);
+
+            DragDropHandler.ResolveDragEffect(payload).Should().Be(DragDropEffects.Copy);
+        });
+    }
+
+    [Fact]
     public void DragDropHandler_ResolveEffectAndAttach_HandlesSupportedAndUnsupportedPayloads()
     {
         TestFixtureFactory.RunOnSta(() =>

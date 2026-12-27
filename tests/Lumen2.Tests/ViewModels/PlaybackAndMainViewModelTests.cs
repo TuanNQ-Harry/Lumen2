@@ -7,6 +7,27 @@ namespace Lumen2.Tests.ViewModels;
 public sealed class PlaybackAndMainViewModelTests
 {
     [Fact]
+    public async Task OpenPathsAsync_ManyFiles_ReplacesAndAppendsWithoutLeavingScanActive()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, _, _, _, _) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        var firstBatch = Enumerable.Range(0, 256)
+            .Select(i => scope.CreateDummyFile($"bulk_{i:D4}.mp4", 8))
+            .ToArray();
+        var secondBatch = Enumerable.Range(256, 64)
+            .Select(i => scope.CreateDummyFile($"bulk_{i:D4}.mp4", 8))
+            .ToArray();
+
+        await mainVm.OpenPathsAsync(firstBatch, autoplayFirst: false, append: false);
+        mainVm.Playlist.Model.Count.Should().Be(firstBatch.Length);
+        mainVm.IsScanning.Should().BeFalse();
+
+        await mainVm.OpenPathsAsync(secondBatch, autoplayFirst: false, append: true);
+        mainVm.Playlist.Model.Count.Should().Be(firstBatch.Length + secondBatch.Length);
+        mainVm.IsScanning.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task MainViewModel_Startup_PerformsZeroStoreDumpAndPlaylistRemainsEmpty()
     {
         using var scope = new TempTestScope();

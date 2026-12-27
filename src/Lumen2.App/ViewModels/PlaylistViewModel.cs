@@ -584,6 +584,118 @@ public sealed class PlaylistViewModel : ViewModelBase
         RefreshPlaylistItems();
     }
 
+    /// <summary>Sorts and prepares a replacement playlist off the UI thread, then commits it on the UI thread.</summary>
+    public Task SetItemsAsync(IReadOnlyList<PlaylistItem> items, CancellationToken ct = default) =>
+        SetItemsAsyncCore(items, parentRootFolder: null, append: false, ct);
+
+    /// <summary>Sorts and prepares folder-scanned items off the UI thread, then commits them on the UI thread.</summary>
+    public Task SetFolderItemsAsync(string rootFolderPath, IReadOnlyList<PlaylistItem> items, CancellationToken ct = default) =>
+        SetItemsAsyncCore(items, rootFolderPath, append: false, ct);
+
+    /// <summary>Sorts and prepares appended items off the UI thread while preserving the active item.</summary>
+    public Task AddItemsAsync(IReadOnlyList<PlaylistItem> items, CancellationToken ct = default) =>
+        SetItemsAsyncCore(items, parentRootFolder: _playlist.ParentRootFolder, append: true, ct);
+
+    private async Task SetItemsAsyncCore(
+        IReadOnlyList<PlaylistItem> items,
+        string? parentRootFolder,
+        bool append,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        var currentItems = _playlist.Items.ToArray();
+        var currentPath = append ? _playlist.CurrentItem?.FilePath : null;
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var snapshot = new SortSnapshot(_sortMode, _groupSortMode, _groupByFolder, _groupByParentFolder);
+            var source = append
+                ? currentItems.Concat(items).ToList()
+                : items.ToList();
+            var sorted = await Task.Run(() => SortDetached(source, parentRootFolder, snapshot, ct), ct)
+                .ConfigureAwait(false);
+
+            if (ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            var live = new SortSnapshot(_sortMode, _groupSortMode, _groupByFolder, _groupByParentFolder);
+            if (live != snapshot && attempt == 0)
+            {
+                continue;
+            }
+
+            await UiDispatcher.InvokeAsync(_uiDispatch, () =>
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                _playlist.ReplacePreSortedItems(sorted, parentRootFolder);
+                if (append && !string.IsNullOrWhiteSpace(currentPath))
+                {
+                    var index = _playlist.FindIndexByPath(currentPath);
+                    if (index >= 0)
+                    {
+                        _playlist.CurrentIndex = index;
+                    }
+                }
+
+                if (!append)
+                {
+                    _undoStack.Clear();
+                    ResetShuffleState();
+                }
+            }).ConfigureAwait(false);
+
+            if (ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            await RefreshPlaylistItemsAsync(ct).ConfigureAwait(false);
+            if (append && !string.IsNullOrWhiteSpace(currentPath))
+            {
+                await UiDispatcher.InvokeAsync(_uiDispatch, () =>
+                {
+                    SelectedItem = Items.FirstOrDefault(row =>
+                        string.Equals(row.FilePath, currentPath, StringComparison.OrdinalIgnoreCase));
+                }).ConfigureAwait(false);
+            }
+
+            return;
+        }
+    }
+
+    private readonly record struct SortSnapshot(
+        SortMode SortMode,
+        SortMode? GroupSortMode,
+        bool GroupByFolder,
+        bool GroupByParentFolder);
+
+    private static IReadOnlyList<PlaylistItem> SortDetached(
+        IReadOnlyList<PlaylistItem> items,
+        string? parentRootFolder,
+        SortSnapshot snapshot,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var model = new PlaylistModel
+        {
+            GroupByFolder = snapshot.GroupByFolder,
+            GroupByParentFolder = snapshot.GroupByParentFolder,
+            ParentRootFolder = parentRootFolder
+        };
+        model.SetGroupSortMode(snapshot.GroupSortMode);
+        model.SetSortMode(snapshot.SortMode);
+        model.SetItems(items);
+        ct.ThrowIfCancellationRequested();
+        return model.Items.ToList();
+    }
+
     /// <summary>Clears the playlist and collapsed group cache.</summary>
     public void ClearAll()
     {
@@ -1504,8 +1616,8 @@ public sealed class PlaylistViewModel : ViewModelBase
     }
 
     /// <summary>Reads media file entries referenced by an M3U/M3U8 playlist without replacing the current playlist.</summary>
-    public IReadOnlyList<string> ReadPlaylistEntries(string m3uPath) =>
-        _playlistIo.LoadM3u(m3uPath);
+    public IReadOnlyList<string> ReadPlaylistEntries(string m3uPath, bool verifyExists = false) =>
+        _playlistIo.LoadM3u(m3uPath, verifyExists);
 
     private List<DisplayRowDescriptor> BuildDescriptors(CancellationToken ct = default) => BuildDescriptors(CaptureRefreshSnapshot(), ct);
 

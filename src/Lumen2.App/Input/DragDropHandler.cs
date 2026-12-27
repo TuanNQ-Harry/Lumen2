@@ -104,12 +104,21 @@ public sealed class DragDropHandler
         IDataObject? data,
         DragDropEffects allowedEffects = DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link)
     {
-        if (data is null || ExtractPaths(data).Count == 0)
+        if (data is null)
         {
             return DragDropEffects.None;
         }
 
-        return Win32DropInterop.NativeOleDropTarget.PickSupportedEffect(allowedEffects);
+        if (HasFormat(data, DataFormats.FileDrop))
+        {
+            return TryGetData(data, DataFormats.FileDrop) is string[] paths && paths.Length > 0
+                ? Win32DropInterop.NativeOleDropTarget.PickSupportedEffect(allowedEffects)
+                : DragDropEffects.None;
+        }
+
+        return ExtractPaths(data).Count > 0
+            ? Win32DropInterop.NativeOleDropTarget.PickSupportedEffect(allowedEffects)
+            : DragDropEffects.None;
     }
 
     /// <summary>Processes a dropped <see cref="IDataObject"/> cleanly through <see cref="MainViewModel"/>.</summary>
@@ -197,11 +206,6 @@ public sealed class DragDropHandler
         // 3. FileNameW / FileName (Locate32 and legacy Win32 drag sources)
         foreach (var fmt in FileNameFormats)
         {
-            if (!HasFormat(data, fmt))
-            {
-                continue;
-            }
-
             var rawObj = TryGetData(data, fmt);
             var isUnicode = fmt.EndsWith("W", StringComparison.Ordinal);
             foreach (var s in ExtractStringsFromPayload(rawObj, isUnicode))
@@ -218,11 +222,6 @@ public sealed class DragDropHandler
         // 4. URI drags (file:///... from indexers, browsers, Qt apps)
         foreach (var fmt in UriFormats)
         {
-            if (!HasFormat(data, fmt))
-            {
-                continue;
-            }
-
             var rawObj = TryGetData(data, fmt);
             var isUnicode = fmt.EndsWith("W", StringComparison.Ordinal);
             foreach (var s in ExtractStringsFromPayload(rawObj, isUnicode))
@@ -246,11 +245,6 @@ public sealed class DragDropHandler
         // 5. Text formats (Locate32 / search tools often expose file paths as UnicodeText / Text)
         foreach (var fmt in new[] { DataFormats.UnicodeText, DataFormats.Text, DataFormats.StringFormat })
         {
-            if (!HasFormat(data, fmt))
-            {
-                continue;
-            }
-
             if (TryGetData(data, fmt) is string text && !string.IsNullOrWhiteSpace(text))
             {
                 foreach (var token in SplitTextDropTokens(text))
@@ -291,7 +285,7 @@ public sealed class DragDropHandler
     {
         try
         {
-            return data.GetDataPresent(format, autoConvert: true);
+            return data.GetDataPresent(format, autoConvert: false);
         }
         catch
         {
@@ -303,11 +297,18 @@ public sealed class DragDropHandler
     {
         try
         {
-            return data.GetData(format, autoConvert: true);
+            return data.GetData(format, autoConvert: true) ?? data.GetData(format, autoConvert: false);
         }
         catch
         {
-            return null;
+            try
+            {
+                return data.GetData(format, autoConvert: false);
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 

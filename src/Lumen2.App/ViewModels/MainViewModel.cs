@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -648,37 +649,42 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Opens command-line or dropped files/folders and starts playback cleanly.</summary>
     public async Task OpenPathsAsync(IEnumerable<string> rawPaths, bool autoplayFirst = true, CancellationToken ct = default, bool append = false)
     {
+        ArgumentNullException.ThrowIfNull(rawPaths);
         var paths = rawPaths
             .Where(p => !string.IsNullOrWhiteSpace(p))
-            .Select(p =>
-            {
-                var trimmed = p.Trim().Trim('"');
-                return (File.Exists(trimmed) || Directory.Exists(trimmed)) ? Path.GetFullPath(trimmed) : trimmed;
-            })
+            .Select(p => p.Trim().Trim('"'))
             .ToList();
         if (paths.Count == 0)
         {
             return;
         }
 
-        if (paths.Count == 1 && Directory.Exists(paths[0]))
+        _scanCts?.Cancel();
+        _scanCts?.Dispose();
+        _scanCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var scanCt = _scanCts.Token;
+        IsScanning = true;
+
+        if (paths.Count == 1 && await Task.Run(() => Directory.Exists(paths[0]), scanCt).ConfigureAwait(true))
         {
-            await OpenFolderAsync(paths[0], autoplayFirst: autoplayFirst, ct: ct).ConfigureAwait(true);
+            try
+            {
+                await OpenFolderAsync(paths[0], autoplayFirst: autoplayFirst, ct: ct).ConfigureAwait(true);
+            }
+            finally
+            {
+                IsScanning = false;
+            }
             return;
         }
 
         static bool IsPlaylistFile(string path) =>
-            File.Exists(path) &&
             (Path.GetExtension(path).Equals(".m3u", StringComparison.OrdinalIgnoreCase) ||
              Path.GetExtension(path).Equals(".m3u8", StringComparison.OrdinalIgnoreCase));
 
-        if (paths.Count == 1 && IsPlaylistFile(paths[0]))
+        if (paths.Count == 1 && IsPlaylistFile(paths[0]) &&
+            await Task.Run(() => File.Exists(paths[0]), scanCt).ConfigureAwait(true))
         {
-            _scanCts?.Cancel();
-            _scanCts?.Dispose();
-            _scanCts = new CancellationTokenSource();
-            var scanCt = _scanCts.Token;
-
             _probeCts?.Cancel();
             CurrentFolderPath = string.Empty;
             _folderWatcher.UnwatchAll();
@@ -716,39 +722,89 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return;
         }
 
-        var collected = new List<PlaylistItem>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var path in paths)
+        try
         {
-            if (IsPlaylistFile(path))
+            IProgress<int> addProgress = new Progress<int>(count =>
             {
-                foreach (var entry in Playlist.ReadPlaylistEntries(path))
+                if (count == 0 || count % 256 == 0)
                 {
-                    if (seen.Add(entry))
+                    StatusText = $"Adding {count:n0} files...";
+                }
+            });
+            IReadOnlyList<PlaylistItem> collected = await Task.Run(() =>
+            {
+                var result = new List<PlaylistItem>();
+                var candidates = new List<string>();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var input in paths.Select(Path.GetFullPath))
+                {
+                    scanCt.ThrowIfCancellationRequested();
+                    var inputInfo = new FileInfo(input);
+                    if (IsPlaylistFile(input) && inputInfo.Exists)
                     {
-                        collected.Add(DisplayFormatHelper.CreatePlaylistItem(entry));
+                        foreach (var entry in Playlist.ReadPlaylistEntries(input, verifyExists: false))
+                        {
+                            if (seen.Add(entry)) candidates.Add(entry);
+                        }
+                    }
+                    else if (inputInfo.Exists && SupportedExtensions.IsSupported(input))
+                    {
+                        if (seen.Add(input)) candidates.Add(input);
+                    }
+                    else if (Directory.Exists(input))
+                    {
+                        foreach (var discovered in _scannerService.ScanFolder(input, recursive: false))
+                        {
+                            if (seen.Add(discovered)) candidates.Add(discovered);
+                        }
+                    }
+                    addProgress.Report(candidates.Count);
+                }
+
+                var deferStats = candidates.Count > 10_000 && Playlist.SortMode is
+                    SortMode.NameAsc or SortMode.NameDesc or SortMode.Manual or
+                    SortMode.DurationAsc or SortMode.DurationDesc or
+                    SortMode.ResolutionAsc or SortMode.ResolutionDesc;
+                var resolved = new PlaylistItem?[candidates.Count];
+                if (deferStats)
+                {
+                    for (var i = 0; i < candidates.Count; i++)
+                    {
+                        if ((i & 255) == 0) scanCt.ThrowIfCancellationRequested();
+                        resolved[i] = new PlaylistItem(candidates[i], 0);
                     }
                 }
-            }
-            else if (File.Exists(path) && SupportedExtensions.IsSupported(path))
-            {
-                if (seen.Add(path))
+                else
                 {
-                    collected.Add(DisplayFormatHelper.CreatePlaylistItem(path));
-                }
-            }
-            else if (Directory.Exists(path))
-            {
-                var scanned = await Task.Run(() => _scannerService.ScanFolder(path, recursive: false), ct).ConfigureAwait(true);
-                foreach (var discovered in scanned)
-                {
-                    if (seen.Add(discovered))
+                    var options = new ParallelOptions
                     {
-                        collected.Add(DisplayFormatHelper.CreatePlaylistItem(discovered));
-                    }
+                        CancellationToken = scanCt,
+                        MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8)
+                    };
+                    Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(0, candidates.Count), options, range =>
+                    {
+                        for (var i = range.Item1; i < range.Item2; i++)
+                        {
+                            if ((i & 255) == 0) scanCt.ThrowIfCancellationRequested();
+                            var info = new FileInfo(candidates[i]);
+                            if (info.Exists)
+                            {
+                                resolved[i] = new PlaylistItem(candidates[i], info.Length)
+                                {
+                                    LastModifiedUtc = info.LastWriteTimeUtc
+                                };
+                            }
+                        }
+                    });
                 }
-            }
-        }
+
+                foreach (var item in resolved)
+                {
+                    if (item is not null) result.Add(item);
+                }
+                addProgress.Report(result.Count);
+                return result;
+            }, scanCt).ConfigureAwait(true);
 
         if (collected.Count == 0 && paths.Count == 1 && Uri.TryCreate(paths[0], UriKind.Absolute, out _))
         {
@@ -766,31 +822,24 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             ResetFolderContext();
         }
 
-        if (paths.Count == 1 && File.Exists(paths[0]))
-        {
-            var parent = Path.GetDirectoryName(paths[0]);
-            if (!string.IsNullOrWhiteSpace(parent) && Directory.Exists(parent))
-            {
-                await OpenFolderAsync(parent, selectedFileToPlay: paths[0], autoplayFirst: autoplayFirst, ct: ct)
-                    .ConfigureAwait(true);
-                return;
-            }
-        }
-
         if (append)
-        {
-            Playlist.AddItems(collected);
-        }
+            await Playlist.AddItemsAsync(collected, ct).ConfigureAwait(true);
         else
-        {
-            Playlist.SetItems(collected);
-        }
+            await Playlist.SetItemsAsync(collected, ct).ConfigureAwait(true);
         ThumbnailGridRefreshRequested?.Invoke();
         StartPlaylistMetadataPipeline(folderPath: null);
         if (autoplayFirst && Playlist.Model.Count > 0)
         {
             Playlist.PlayAt(0);
             await AwaitPendingPlayAsync().ConfigureAwait(true);
+        }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            IsScanning = false;
         }
     }
 
@@ -856,14 +905,14 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         try
         {
             var allItems = new List<PlaylistItem>();
-            await Task.Run(() => _scannerService.ScanPathsAsync(
+            await Task.Run(() => _scannerService.ScanPathsWithLengthsAsync(
                 [folderPath],
                 batchSize: 120,
-                onBatch: (batchPaths, _) =>
+                onBatch: (batchFiles, _) =>
                 {
-                    foreach (var p in batchPaths)
+                    foreach (var (fullPath, length) in batchFiles)
                     {
-                        allItems.Add(DisplayFormatHelper.CreatePlaylistItem(p));
+                        allItems.Add(new PlaylistItem(fullPath, length));
                     }
 
                     return Task.CompletedTask;
@@ -877,7 +926,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                 return;
             }
 
-            Playlist.SetFolderItems(folderPath, allItems);
+            await Playlist.SetFolderItemsAsync(folderPath, allItems, scanCt).ConfigureAwait(true);
             ThumbnailGridRefreshRequested?.Invoke();
             StatusText = Playlist.ItemCountText;
 
