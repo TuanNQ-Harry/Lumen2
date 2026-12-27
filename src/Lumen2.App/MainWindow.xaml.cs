@@ -661,7 +661,7 @@ public partial class MainWindow : Window
         var dialog = new Microsoft.Win32.OpenFileDialog
         {
             Title = "Load Saved Playlist",
-            Filter = "Playlist Files (*.m3u8;*.m3u)|*.m3u8;*.m3u|M3U8 Playlist (*.m3u8)|*.m3u8|M3U Playlist (*.m3u)|*.m3u|All Files (*.*)|*.*",
+            Filter = "Playlist Files (*.m3u8;*.m3u)|*.m3u8;*.m3u|M3U8 Playlist (*.m3u8)|*.m3u8|M3U Playlist (*.m3u)|*.m3u",
             Multiselect = false
         };
 

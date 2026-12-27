@@ -1,6 +1,7 @@
 using FluentAssertions;
 using Lumen2.Services;
 using Lumen2.Core.Models;
+using System.Text;
 
 namespace Lumen2.Tests.Services;
 
@@ -122,5 +123,60 @@ public sealed class PlaylistIoServiceTests : IDisposable
 
         _service.LoadM3u(playlist, verifyExists: false).Should().Equal(
             "https://example.test/live", clip);
+    }
+
+    [Fact]
+    public void LoadM3u_RejectsBinaryFileAndDoesNotEmitMojibake()
+    {
+        var playlist = Path.Combine(_rootDir, "binary.m3u8");
+        var bytes = new byte[4096];
+        new Random(42).NextBytes(bytes);
+        bytes[0] = 0x00;
+        bytes[1] = 0x80;
+        bytes[2] = 0x9F;
+        File.WriteAllBytes(playlist, bytes);
+
+        _service.LoadM3u(playlist, verifyExists: false).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void LoadM3u_RejectsUnknownUriSchemesAndControlCharacters()
+    {
+        var validLocalPath = Path.Combine(_rootDir, "valid.mp4");
+        File.WriteAllText(validLocalPath, string.Empty);
+        var playlist = Path.Combine(_rootDir, "schemes.m3u");
+        File.WriteAllText(playlist,
+            $"aZ0:foo/bar\n" +
+            "b-h+:test\\clip.mp4\n" +
+            "http://ok.test/stream\n" +
+            "https://ok.test/live\n" +
+            "rtsp://ok.test/cam\n" +
+            "bad\u0085path.mp4\n" +
+            validLocalPath + "\n");
+
+        _service.LoadM3u(playlist, verifyExists: false).Should().Equal(
+            "http://ok.test/stream",
+            "https://ok.test/live",
+            "rtsp://ok.test/cam",
+            validLocalPath);
+    }
+
+    [Fact]
+    public void LoadM3u_M3u8WithOneInvalidUtf8Byte_PreservesValidUtf8UnicodePaths()
+    {
+        var firstPath = Path.Combine(_rootDir, "中文视频_01.mp4");
+        var secondPath = Path.Combine(_rootDir, "Tiếng Việt_02.mp4");
+        var playlist = Path.Combine(_rootDir, "invalid-byte.m3u8");
+        using (var stream = File.Create(playlist))
+        {
+            stream.Write(Encoding.UTF8.GetBytes("#EXTM3U\n"));
+            stream.Write(Encoding.UTF8.GetBytes(firstPath + "\n"));
+            stream.Write(Encoding.UTF8.GetBytes("invalid"));
+            stream.WriteByte(0xFF);
+            stream.Write(Encoding.UTF8.GetBytes(".mp4\n"));
+            stream.Write(Encoding.UTF8.GetBytes(secondPath + "\n"));
+        }
+
+        _service.LoadM3u(playlist, verifyExists: false).Should().Equal(firstPath, secondPath);
     }
 }

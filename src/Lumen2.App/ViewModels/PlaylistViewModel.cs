@@ -1536,13 +1536,13 @@ public sealed class PlaylistViewModel : ViewModelBase
             int count = loadedPaths.Count;
             if (count == 0)
             {
-                return [];
+                return (Items: new List<PlaylistItem>(), MissingCount: 0);
             }
 
             if (count > 10_000 && (sortMode is SortMode.NameAsc or SortMode.NameDesc))
             {
                 // Avoid millions of synchronous NTFS stats on giant playlists. Metadata probing can fill these later.
-                return loadedPaths.Select(path => new PlaylistItem(path, 0)).ToList();
+                return (Items: loadedPaths.Select(path => new PlaylistItem(path, 0)).ToList(), MissingCount: 0);
             }
 
             var resolved = new PlaylistItem?[count];
@@ -1585,6 +1585,8 @@ public sealed class PlaylistViewModel : ViewModelBase
 
             ct.ThrowIfCancellationRequested();
 
+            int missing = count - filtered.Count;
+
             var sorterModel = new PlaylistModel
             {
                 GroupByFolder = groupByFolder,
@@ -1593,7 +1595,7 @@ public sealed class PlaylistViewModel : ViewModelBase
             sorterModel.SetGroupSortMode(groupSortMode);
             sorterModel.SetSortMode(sortMode);
             sorterModel.SetItems(filtered);
-            return sorterModel.Items.ToList();
+            return (Items: sorterModel.Items.ToList(), MissingCount: missing);
         }, ct).ConfigureAwait(false);
 
         if (ct.IsCancellationRequested)
@@ -1603,12 +1605,11 @@ public sealed class PlaylistViewModel : ViewModelBase
 
         await UiDispatcher.InvokeAsync(_uiDispatch, () =>
         {
-            _playlist.ReplacePreSortedItems(preSorted);
+            _playlist.ReplacePreSortedItems(preSorted.Items);
             ResetUndoHistory();
             ResetShuffleState();
         }).ConfigureAwait(false);
-        var missingCount = _playlistIo.LoadM3u(m3uPath, verifyExists: false).Count(path => !File.Exists(path));
-        if (missingCount > 0) StatusMessage?.Invoke($"Loaded {preSorted.Count} items ({missingCount} missing)");
+        if (preSorted.MissingCount > 0) StatusMessage?.Invoke($"Loaded {preSorted.Items.Count} items ({preSorted.MissingCount} missing)");
         if (!ct.IsCancellationRequested)
         {
             await RefreshPlaylistItemsAsync(ct).ConfigureAwait(false);
