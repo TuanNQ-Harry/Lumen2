@@ -41,6 +41,7 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
     private int _eofEmittedForCurrentFile;
     private double _baseVolume = 100.0;
     private double _duckFactor = 1.0;
+    private double? _pendingVolumeEcho;
 
     /// <summary>Raised when mpv finishes reading headers and starts decoding a media file.</summary>
     public event Action? FileLoaded;
@@ -264,6 +265,9 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
         {
             _baseVolume = Math.Clamp(volume, 0.0, 150.0);
             effective = EffectiveVolumeUnsafe();
+            _pendingVolumeEcho = _duckFactor >= 0.999 && Volatile.Read(ref _mpvHandle) != IntPtr.Zero
+                ? effective
+                : null;
         }
 
         SetPropertyWithLease("volume", FormatDouble(effective));
@@ -278,6 +282,9 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
         {
             _baseVolume = Math.Clamp(_baseVolume + delta, 0.0, 150.0);
             effective = EffectiveVolumeUnsafe();
+            _pendingVolumeEcho = _duckFactor >= 0.999 && Volatile.Read(ref _mpvHandle) != IntPtr.Zero
+                ? effective
+                : null;
         }
 
         SetPropertyWithLease("volume", FormatDouble(effective));
@@ -297,6 +304,7 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
             }
 
             effective = EffectiveVolumeUnsafe();
+            _pendingVolumeEcho = _duckFactor >= 0.999 ? effective : null;
         }
 
         try
@@ -1298,6 +1306,16 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
                         if (_duckFactor < 0.999)
                         {
                             break;
+                        }
+
+                        if (_pendingVolumeEcho is { } expected)
+                        {
+                            if (Math.Abs(volume - expected) > 0.01)
+                            {
+                                break;
+                            }
+
+                            _pendingVolumeEcho = null;
                         }
 
                         _baseVolume = Math.Clamp(volume, 0.0, 150.0);

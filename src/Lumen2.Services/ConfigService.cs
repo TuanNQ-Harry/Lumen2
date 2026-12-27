@@ -172,7 +172,7 @@ public sealed class ConfigService
 
         clone.DubbingOutputMode = clone.DubbingOutputMode is "SubtitlesOnly" or "DubbingOnly" or "DubbingAndSubtitles"
             ? clone.DubbingOutputMode : "DubbingAndSubtitles";
-        clone.DubbingBackend = clone.DubbingBackend is "EdgeWs" or "VoxCpm2Local"
+        clone.DubbingBackend = clone.DubbingBackend is "EdgeWs" or "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal"
             ? clone.DubbingBackend : "EdgeWs";
         clone.DubbingVoiceId = clone.DubbingVoiceId?.Trim() ?? string.Empty;
         clone.DubbingDuckLevelPercent = Math.Clamp(clone.DubbingDuckLevelPercent, 0, 100);

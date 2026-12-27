@@ -2391,19 +2391,10 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             {
                 provider = _dubbingProvider;
             }
-            else if (string.Equals(cfg.DubbingBackend, "VoxCpm2Local", StringComparison.OrdinalIgnoreCase))
-            {
-                var vox = new VoxCpm2CliTtsProvider();
-                if (vox.IsAvailable) provider = temporaryProvider = vox;
-                else
-                {
-                    await vox.DisposeAsync().ConfigureAwait(true);
-                    provider = temporaryProvider = new EdgeWsTtsProvider();
-                }
-            }
             else
             {
-                provider = temporaryProvider = new EdgeWsTtsProvider();
+                provider = temporaryProvider = CreateDubbingProvider(cfg, out var fallbackNote);
+                if (!string.IsNullOrWhiteSpace(fallbackNote)) StatusText = fallbackNote;
             }
 
             var cache = _dubClipCache ?? new DubbingClipCache();
@@ -2615,24 +2606,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private void EnsureDubbingCoordinator(AppConfig cfg)
     {
         if (_dubbingCoordinator is not null) return;
-        if (string.Equals(cfg.DubbingBackend, "VoxCpm2Local", StringComparison.OrdinalIgnoreCase))
-        {
-            var vox = new VoxCpm2CliTtsProvider();
-            if (vox.IsAvailable)
-            {
-                _dubbingProvider = vox;
-            }
-            else
-            {
-                vox.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                _dubbingProvider = new EdgeWsTtsProvider();
-                StatusText = "VoxCPM2 binary/weights not found; falling back to EdgeWs.";
-            }
-        }
-        else
-        {
-            _dubbingProvider = new EdgeWsTtsProvider();
-        }
+        _dubbingProvider = CreateDubbingProvider(cfg, out var fallbackNote);
+        if (!string.IsNullOrWhiteSpace(fallbackNote)) StatusText = fallbackNote;
 
         _activeDubbingBackend = cfg.DubbingBackend;
         var dubAudioPlayer = new DubAudioPlayer();
@@ -2642,6 +2617,29 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         var duckTarget = _overlayTarget as IDuckingVolumeTarget ?? new PassiveDuckTarget();
         _dubbingCoordinator = new LiveDubbingCoordinator(_dubbingProvider, _dubClipCache, _dubAudioPlayer, duckTarget);
         _dubbingCoordinator.DiagnosticMessage += message => StatusText = message;
+    }
+
+    private IDubbingTtsProvider CreateDubbingProvider(AppConfig cfg, out string? fallbackNote)
+    {
+        fallbackNote = null;
+        IDubbingTtsProvider provider = cfg.DubbingBackend switch
+        {
+            "VoxCpm2Local" => new VoxCpm2CliTtsProvider(),
+            "VieNeuLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.VieNeu),
+            "ChatterboxLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.Chatterbox),
+            _ => new EdgeWsTtsProvider()
+        };
+        if (provider.IsAvailable) return provider;
+
+        fallbackNote = provider.BackendName switch
+        {
+            "VoxCpm2Local" => "VoxCPM2 binary/weights not found; falling back to EdgeWs.",
+            "VieNeuLocal" => "VieNeu Python or reference WAV not found; falling back to EdgeWs.",
+            "ChatterboxLocal" => "Chatterbox Python or reference WAV not found; falling back to EdgeWs.",
+            _ => null
+        };
+        provider.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        return new EdgeWsTtsProvider();
     }
 
     private void UpdateDubbingSettings(AppConfig cfg)

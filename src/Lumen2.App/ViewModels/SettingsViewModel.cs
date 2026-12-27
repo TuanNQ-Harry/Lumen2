@@ -276,7 +276,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     public ICommand TestVoiceCommand { get; }
 
     public IReadOnlyList<string> DubbingOutputModes { get; } = ["DubbingAndSubtitles", "DubbingOnly", "SubtitlesOnly"];
-    public IReadOnlyList<string> DubbingBackends { get; } = ["EdgeWs", "VoxCpm2Local"];
+    public IReadOnlyList<string> DubbingBackends { get; } = ["EdgeWs", "VoxCpm2Local", "VieNeuLocal", "ChatterboxLocal"];
     public ObservableCollection<VoiceInfo> DubbingVoices { get; } = [];
 
     public bool DubbingEnabled { get => _dubbingEnabled; set { if (SetField(ref _dubbingEnabled, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingEnabled = value); } }

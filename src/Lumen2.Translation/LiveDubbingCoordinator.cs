@@ -68,7 +68,9 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         _audioPlayer = audioPlayer ?? throw new ArgumentNullException(nameof(audioPlayer));
         _duckTarget = duckTarget ?? throw new ArgumentNullException(nameof(duckTarget));
         _clockSeconds = clockSeconds ?? (() => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
-        int slots = string.Equals(provider.BackendName, "VoxCpm2Local", StringComparison.OrdinalIgnoreCase) ? 1 : 2;
+        bool isLocalHeavy = new[] { "VoxCpm2Local", "VieNeuLocal", "ChatterboxLocal" }
+            .Contains(provider.BackendName, StringComparer.OrdinalIgnoreCase);
+        int slots = isLocalHeavy ? 1 : 2;
         _synthesisSlots = new SemaphoreSlim(slots, slots);
         _rampTimer = new Timer(_ => UpdateRamp(), null, Timeout.Infinite, Timeout.Infinite);
         _audioPlayer.ClipFinished += OnClipFinished;
