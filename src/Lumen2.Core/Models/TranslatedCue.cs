@@ -7,7 +7,8 @@ public sealed record TranslatedCue(
     TimeSpan Start,
     TimeSpan End,
     string EnglishText,
-    string? RawChineseText = null)
+    string? RawChineseText = null,
+    string? SpeakerId = null)
 {
     /// <summary>Optional source-language text retained for untranslated-cue detection.</summary>
     public string? SourceText => RawChineseText;

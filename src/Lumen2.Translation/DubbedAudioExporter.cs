@@ -128,7 +128,7 @@ public sealed class DubbedAudioExporter
 
         var selected = cues.Where(c => !string.IsNullOrWhiteSpace(c.EnglishText)).OrderBy(c => c.Start).ToArray();
         if (selected.Length == 0) throw new ArgumentException("At least one cue must contain English text.", nameof(cues));
-        string voiceId = VoiceCatalog.ResolveVoiceId(options.TargetLanguage, options.VoiceId);
+        IReadOnlyDictionary<string, string> speakerVoiceMap = VoiceCatalog.BuildSpeakerVoiceMap(selected, provider.BackendName, options.TargetLanguage, options.VoiceId);
         var prepared = new List<PreparedClip>(selected.Length);
         int synthesized = 0, reused = 0, skipped = 0;
 
@@ -136,6 +136,9 @@ public sealed class DubbedAudioExporter
         {
             ct.ThrowIfCancellationRequested();
             TranslatedCue cue = selected[index];
+            string voiceId = cue.SpeakerId is not null && speakerVoiceMap.TryGetValue(cue.SpeakerId, out string? mappedVoice)
+                ? mappedVoice : VoiceCatalog.ResolveVoiceId(options.TargetLanguage, options.VoiceId);
+            string? referenceAudioPath = options.ReferenceAudioPath;
             string speechText = options.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                 ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText)
                 : cue.EnglishText;

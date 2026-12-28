@@ -78,6 +78,34 @@ public static class VoiceCatalog
     public static string ResolveVoiceId(string? targetLanguage, string? preferredVoiceId = null)
         => !string.IsNullOrWhiteSpace(preferredVoiceId) ? preferredVoiceId.Trim() : GetVoicesForLanguage(targetLanguage).FirstOrDefault()?.VoiceId ?? "en-US-EmmaMultilingualNeural";
 
+    public static IReadOnlyDictionary<string, string> BuildSpeakerVoiceMap(IReadOnlyList<Lumen2.Core.Models.TranslatedCue> cues, string backend, string targetLanguage, string? primaryVoiceId = null, IReadOnlyDictionary<string, string>? speakerGenderHints = null)
+    {
+        ArgumentNullException.ThrowIfNull(cues);
+        var speakers = cues.Select(c => c.SpeakerId).Where(s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal).ToArray();
+        if (speakers.Length == 0) return new Dictionary<string, string>(StringComparer.Ordinal);
+        speakerGenderHints ??= new Dictionary<string, string>(StringComparer.Ordinal);
+        IReadOnlyList<string> male, female, neutral;
+        if (string.Equals(backend, "GeminiTts", StringComparison.OrdinalIgnoreCase)) { male = ["Charon", "Fenrir", "Orus"]; female = ["Kore", "Aoede"]; neutral = ["Puck"]; }
+        else if (string.Equals(backend, "VoxCpm2Local", StringComparison.OrdinalIgnoreCase)) { male = ["vox-cinema-male", "vox-dramatic"]; female = ["vox-cinema-female"]; neutral = []; }
+        else if (string.Equals(backend, "VieNeuLocal", StringComparison.OrdinalIgnoreCase)) { male = ["studio-calm"]; female = ["studio-hook"]; neutral = ["studio-encouraging"]; }
+        else if (string.Equals(backend, "EdgeWs", StringComparison.OrdinalIgnoreCase) && targetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)) { male = ["vi-VN-NamMinhNeural"]; female = ["vi-VN-HoaiMyNeural"]; neutral = []; }
+        else { var voices = GetVoicesForLanguage(targetLanguage); male = voices.Where(v => v.Gender.Equals("Male", StringComparison.OrdinalIgnoreCase)).Select(v => v.VoiceId).ToArray(); female = voices.Where(v => v.Gender.Equals("Female", StringComparison.OrdinalIgnoreCase)).Select(v => v.VoiceId).ToArray(); neutral = voices.Where(v => !v.Gender.Equals("Male", StringComparison.OrdinalIgnoreCase) && !v.Gender.Equals("Female", StringComparison.OrdinalIgnoreCase)).Select(v => v.VoiceId).ToArray(); }
+        var all = male.Concat(female).Concat(neutral).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var map = new Dictionary<string, string>(StringComparer.Ordinal); int mi = 0, fi = 0, ni = 0;
+        for (int i = 0; i < speakers.Length; i++)
+        {
+            string? hint = speakerGenderHints.TryGetValue(speakers[i]!, out string? h) ? h?.Trim().ToUpperInvariant() : null;
+            string voice;
+            if (hint == "M" && male.Count > 0) voice = male[mi++ % male.Count];
+            else if (hint == "F" && female.Count > 0) voice = female[fi++ % female.Count];
+            else if (all.Length > 0) voice = all[i % all.Length];
+            else if (neutral.Count > 0) voice = neutral[ni++ % neutral.Count];
+            else voice = ResolveVoiceId(targetLanguage, primaryVoiceId);
+            map[speakers[i]!] = voice;
+        }
+        return map;
+    }
+
     /// <summary>Selects a deterministic Vietnamese voice from an explicit voice or speaker hint.</summary>
     public static string SelectVietnameseVoice(string? preferredVoiceId = null, string? speakerHint = null)
     {

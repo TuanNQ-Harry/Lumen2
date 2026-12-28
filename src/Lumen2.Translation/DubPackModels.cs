@@ -8,7 +8,9 @@ public sealed record DubPackCueEntry(
     string TranslatedText,
     string? SourceText,
     string? ClipRelativePath,
-    double ClipDurationSeconds);
+    double ClipDurationSeconds,
+    string? SpeakerId = null,
+    string? AssignedVoiceId = null);
 
 public sealed record DubPackManifest(
     int SchemaVersion,
@@ -26,4 +28,5 @@ public sealed record DubPackManifest(
     IReadOnlyList<DubPackCueEntry> Cues,
     string? AutoGlossarySummary = null,
     string? VocalsRelativePath = null,
-    string? InstrumentalRelativePath = null);
+    string? InstrumentalRelativePath = null,
+    IReadOnlyDictionary<string, string>? SpeakerVoiceMap = null);

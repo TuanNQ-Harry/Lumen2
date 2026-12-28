@@ -21,7 +21,8 @@ public sealed record LiveDubbingSettings(
     string? MediaCacheNamespace = null,
     double SourceAttenuationDb = 0.0,
     string AudioProfile = "CinemaBroadcast",
-    string? StylePrompt = null);
+    string? StylePrompt = null,
+    IReadOnlyDictionary<string, string>? SpeakerVoiceMap = null);
 
 /// <summary>Point-in-time diagnostics for a live dubbing coordinator.</summary>
 public readonly record struct DubbingDiagnosticsSnapshot(string State, string BackendName, int PendingSynthesisCount, int ReadyCueCount, int PlayedCueCount, int ErrorCount, long CacheHits, long CacheMisses, bool IsCircuitOpen, string? LastError);
@@ -168,6 +169,8 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(cues);
         lock (_gate)
         {
+            if (cues.Any(c => c.SpeakerId is not null))
+                _settings = _settings with { SpeakerVoiceMap = _settings.SpeakerVoiceMap ?? VoiceCatalog.BuildSpeakerVoiceMap(cues, _provider.BackendName, _settings.TargetLanguage, _settings.VoiceId) };
             var old = _cues.GroupBy(s => s.Key, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
             var next = new List<CueState>(cues.Count);
             foreach (TranslatedCue cue in cues.OrderBy(c => c.Start))
@@ -213,7 +216,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
                 if (readyClips.TryGetValue(state.Key, out var clip) && File.Exists(clip.AudioPath))
                 {
                     TimeSpan duration = clip.Duration > TimeSpan.Zero ? clip.Duration : _cache.GetOrMeasureDuration(clip.AudioPath, cue.Duration);
-                    state.Clip = new DubbedClip(clip.AudioPath, duration, _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
+                    state.Clip = new DubbedClip(clip.AudioPath, duration, ResolveVoice(cue), _provider.BackendName, [], true);
                     _cache.Register(state.CacheKey, clip.AudioPath);
                     hydrated++;
                 }
@@ -271,7 +274,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
                 {
                     lock (_gate)
                     {
-                        state.Clip ??= new DubbedClip(cachedPath, _cache.GetOrMeasureDuration(cachedPath, state.Cue.Duration), settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
+                        state.Clip ??= new DubbedClip(cachedPath, _cache.GetOrMeasureDuration(cachedPath, state.Cue.Duration), ResolveVoice(state.Cue), _provider.BackendName, [], true);
                     }
                     reused++;
                     done++;
@@ -306,7 +309,8 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
                     string speechText = settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                         ? VietnameseSpeechNormalizer.NormalizeForSpeech(state.Cue.EnglishText)
                         : state.Cue.EnglishText;
-                    DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, settings.VoiceId, settings.BaseRate, settings.ReferenceAudioPath, settings.StylePrompt), path, ct).ConfigureAwait(false);
+                    string voiceId = ResolveVoice(state.Cue, settings);
+                    DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, voiceId, settings.BaseRate, settings.ReferenceAudioPath, settings.StylePrompt), path, ct).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();
                     _cache.Register(state.CacheKey, path);
                     lock (_gate) state.Clip = clip with { AudioPath = path, FromCache = false };
@@ -509,11 +513,18 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     {
         Cue = cue,
         Key = ComputeCueKey(cue, _settings.TargetLanguage),
-        CacheKey = DubbingClipCache.ComputeKey(_provider.BackendName, _settings.VoiceId ?? string.Empty, _settings.TargetLanguage,
+        CacheKey = DubbingClipCache.ComputeKey(_provider.BackendName, ResolveVoice(cue), _settings.TargetLanguage,
             _settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                 ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText,
             _settings.BaseRate, string.IsNullOrWhiteSpace(_settings.StylePrompt) ? _settings.ReferenceAudioPath : $"{_settings.ReferenceAudioPath}\nstyle:{_settings.StylePrompt}", _settings.MediaCacheNamespace),
     };
+
+    private string ResolveVoice(TranslatedCue cue, LiveDubbingSettings? settings = null)
+    {
+        settings ??= _settings;
+        return cue.SpeakerId is not null && settings.SpeakerVoiceMap is not null && settings.SpeakerVoiceMap.TryGetValue(cue.SpeakerId, out string? mapped)
+            ? mapped : VoiceCatalog.ResolveVoiceId(settings.TargetLanguage, settings.VoiceId);
+    }
 
     private static string NormalizeCueIdentityText(string text, string targetLanguage)
     {
@@ -560,7 +571,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             }
             if (_cache.TryGet(state.CacheKey, out string cachedPath))
             {
-                lock (_gate) state.Clip = new DubbedClip(cachedPath, _cache.GetOrMeasureDuration(cachedPath, state.Cue.Duration), _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
+                lock (_gate) state.Clip = new DubbedClip(cachedPath, _cache.GetOrMeasureDuration(cachedPath, state.Cue.Duration), ResolveVoice(state.Cue), _provider.BackendName, [], true);
                 PublishDiagnostics("CacheHit");
             }
             else if (!cacheOnly)
@@ -596,7 +607,8 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
                 string speechText = settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                     ? VietnameseSpeechNormalizer.NormalizeForSpeech(state.Cue.EnglishText)
                     : state.Cue.EnglishText;
-                DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, settings.VoiceId, settings.BaseRate, settings.ReferenceAudioPath, settings.StylePrompt), path, token).ConfigureAwait(false);
+                string voiceId = ResolveVoice(state.Cue, settings);
+                DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, voiceId, settings.BaseRate, settings.ReferenceAudioPath, settings.StylePrompt), path, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 _cache.Register(state.CacheKey, path);
                 lock (_gate) state.Clip = clip with { AudioPath = path, FromCache = false };

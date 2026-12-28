@@ -93,7 +93,7 @@ public sealed class DubPackStore
         var ready = new Dictionary<string, (string AudioPath, TimeSpan Duration)>(StringComparer.Ordinal);
         foreach (DubPackCueEntry entry in manifest.Cues)
         {
-            var cue = new TranslatedCue(TimeSpan.FromSeconds(entry.StartSeconds), TimeSpan.FromSeconds(entry.EndSeconds), entry.TranslatedText, entry.SourceText);
+            var cue = new TranslatedCue(TimeSpan.FromSeconds(entry.StartSeconds), TimeSpan.FromSeconds(entry.EndSeconds), entry.TranslatedText, entry.SourceText, entry.SpeakerId);
             cues.Add(cue);
             if (string.IsNullOrWhiteSpace(entry.ClipRelativePath)) continue;
             string clip = Path.GetFullPath(Path.Combine(packDir, entry.ClipRelativePath));
