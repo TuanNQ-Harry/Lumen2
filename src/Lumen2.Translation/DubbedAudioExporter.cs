@@ -151,9 +151,7 @@ public sealed class DubbedAudioExporter
                 }
                 else
                 {
-                    string cacheExtension = string.Equals(provider.BackendName, "EdgeWs", StringComparison.OrdinalIgnoreCase)
-                        ? ".mp3"
-                        : ".wav";
+                    string cacheExtension = provider.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" ? ".wav" : ".mp3";
                     clipPath = cache.GetCachePath(key, cacheExtension);
                     clip = await provider.SynthesizeAsync(new DubbingOptions(speechText, options.TargetLanguage, voiceId, options.BaseRate, options.ReferenceAudioPath), clipPath, ct).ConfigureAwait(false);
                     cache.Register(key, clip.AudioPath);

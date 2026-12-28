@@ -43,13 +43,27 @@ public sealed class VoxCpm2CliTtsProvider : IDubbingTtsProvider
     /// <inheritdoc />
     public bool IsAvailable => File.Exists(ExecutablePath) && File.Exists(BaseLmPath) && File.Exists(AcousticPath);
 
-    internal static IReadOnlyList<string> BuildArguments(string text, string outputPath, string baseLmPath, string acousticPath, string? referenceAudioPath = null)
+    internal static IReadOnlyList<string> BuildArguments(string text, string outputPath, string baseLmPath, string acousticPath, string? referenceAudioPath = null, string? promptText = null, string? voiceDesignPrompt = null)
     {
         var arguments = new List<string> { "-t", text, "-o", outputPath };
         if (!string.IsNullOrWhiteSpace(referenceAudioPath) && File.Exists(referenceAudioPath))
         {
-            arguments.Add("-r");
-            arguments.Add(referenceAudioPath);
+            var resolvedPromptText = promptText?.Trim();
+            if (string.IsNullOrWhiteSpace(resolvedPromptText))
+            {
+                var sibling = Path.ChangeExtension(referenceAudioPath, ".txt");
+                if (File.Exists(sibling)) resolvedPromptText = File.ReadAllText(sibling).Trim();
+            }
+            if (!string.IsNullOrWhiteSpace(resolvedPromptText))
+            {
+                arguments.Add("--prompt-wav"); arguments.Add(referenceAudioPath);
+                arguments.Add("--prompt-text"); arguments.Add(resolvedPromptText);
+            }
+            else { arguments.Add("-r"); arguments.Add(referenceAudioPath); }
+        }
+        else if (!string.IsNullOrWhiteSpace(voiceDesignPrompt) && !text.TrimStart().StartsWith('('))
+        {
+            arguments[1] = $"({voiceDesignPrompt.Trim()}) {text}";
         }
 
         arguments.Add(baseLmPath);
@@ -57,7 +71,7 @@ public sealed class VoxCpm2CliTtsProvider : IDubbingTtsProvider
         return arguments;
     }
 
-    internal static ProcessStartInfo CreateStartInfo(string executablePath, string text, string outputPath, string baseLmPath, string acousticPath, string? referenceAudioPath = null)
+    internal static ProcessStartInfo CreateStartInfo(string executablePath, string text, string outputPath, string baseLmPath, string acousticPath, string? referenceAudioPath = null, string? promptText = null, string? voiceDesignPrompt = null)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -69,7 +83,7 @@ public sealed class VoxCpm2CliTtsProvider : IDubbingTtsProvider
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8
         };
-        foreach (var argument in BuildArguments(text, outputPath, baseLmPath, acousticPath, referenceAudioPath))
+        foreach (var argument in BuildArguments(text, outputPath, baseLmPath, acousticPath, referenceAudioPath, promptText, voiceDesignPrompt))
         {
             startInfo.ArgumentList.Add(argument);
         }
@@ -173,7 +187,8 @@ public sealed class VoxCpm2CliTtsProvider : IDubbingTtsProvider
     {
         using var timeoutCts = new CancellationTokenSource(RequestTimeout);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(callerToken, timeoutCts.Token);
-        using var process = new Process { StartInfo = CreateStartInfo(ExecutablePath, options.Text, outputPath, BaseLmPath, AcousticPath, options.ReferenceAudioPath) };
+        var voiceDesignPrompt = !string.IsNullOrWhiteSpace(options.StylePrompt) ? options.StylePrompt : VoiceCatalog.ResolveVoxCpm2VoiceDesignPrompt(options.VoiceId);
+        using var process = new Process { StartInfo = CreateStartInfo(ExecutablePath, options.Text, outputPath, BaseLmPath, AcousticPath, options.ReferenceAudioPath, voiceDesignPrompt: voiceDesignPrompt) };
         if (!process.Start()) throw new InvalidOperationException("Failed to start VoxCPM2 CLI.");
 
         var stdoutTask = DrainAsync(process.StandardOutput, null);

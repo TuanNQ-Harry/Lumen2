@@ -2,9 +2,17 @@ using System.Text.RegularExpressions;
 
 namespace Lumen2.Translation;
 
+public sealed record StudioReferencePreset(string Id, string DisplayName, string FilePath, string Description);
+
 /// <summary>Curated neural voices supported by the Edge speech service.</summary>
 public static class VoiceCatalog
 {
+    private static readonly IReadOnlyList<StudioReferencePreset> StudioPresets =
+    [
+        new("studio-calm", "Studio Calm Narrator", @"C:\Users\quoct\.gemini\PROJECTS\ocado-video-engine\refs\v2_studio\locked\vi_calm_48k.wav", "Warm broadcast narrator"),
+        new("studio-hook", "Dramatic Hook / Intense", @"C:\Users\quoct\.gemini\PROJECTS\ocado-video-engine\refs\v2_studio\locked\vi_hook_48k.wav", "Energetic dramatic delivery"),
+        new("studio-encouraging", "Warm / Conversational", @"C:\Users\quoct\.gemini\PROJECTS\ocado-video-engine\refs\v2_studio\locked\vi_encouraging_48k.wav", "Natural warm conversational tone")
+    ];
     private static readonly HashSet<string> VietnameseFemaleSpeakerTokens = new(StringComparer.OrdinalIgnoreCase)
     {
         "f", "nu", "nữ", "female", "woman", "girl", "speaker_b", "spk2"
@@ -26,6 +34,38 @@ public static class VoiceCatalog
 
     /// <summary>Gets all curated voices.</summary>
     public static IReadOnlyList<VoiceInfo> AllVoices => Voices;
+
+    public static IReadOnlyList<StudioReferencePreset> GetVieNeuStudioPresets() => StudioPresets;
+
+    public static string? ResolveStudioPresetPath(string? voiceOrPresetId)
+    {
+        var preset = StudioPresets.FirstOrDefault(p => string.Equals(p.Id, voiceOrPresetId?.Trim(), StringComparison.OrdinalIgnoreCase));
+        return preset is not null && File.Exists(preset.FilePath) ? preset.FilePath : null;
+    }
+
+    public static string? ResolveVoxCpm2VoiceDesignPrompt(string? voiceId) => voiceId?.Trim().ToLowerInvariant() switch
+    {
+        "vox-cinema-male" => "A warm, deep cinematic male narrator with expressive movie dubbing delivery",
+        "vox-cinema-female" => "A clear, warm cinematic female actress with expressive movie dubbing delivery",
+        "vox-dramatic" => "An intense, dramatic cinema voice actor with rich emotion and clear articulation",
+        _ => null
+    };
+
+    public static IReadOnlyList<VoiceInfo> GetVoicesForBackendAndLanguage(string? backend, string? targetLanguage)
+    {
+        return backend?.Trim() switch
+        {
+            "GeminiTts" => [
+                new("Charon", "Charon (Deep Cinema Male)", "multi", "Male"), new("Fenrir", "Fenrir (Dramatic Male)", "multi", "Male"), new("Orus", "Orus (Warm Male)", "multi", "Male"),
+                new("Kore", "Kore (Clear Cinema Female)", "multi", "Female"), new("Aoede", "Aoede (Expressive Female)", "multi", "Female"), new("Puck", "Puck (Lively Narrator)", "multi", "Neutral")],
+            "VieNeuLocal" => StudioPresets.Select(p => new VoiceInfo(p.Id, p.DisplayName, "vi", "Male")).ToArray(),
+            "VoxCpm2Local" => [
+                new("vox-cinema-male", "Cinema Narrator (Male, Best for Pre-Process)", "multi", "Male"),
+                new("vox-cinema-female", "Cinema Actress (Female, Best for Pre-Process)", "multi", "Female"),
+                new("vox-dramatic", "Dramatic Actor (Intense, Best for Pre-Process)", "multi", "Male")],
+            _ => GetVoicesForLanguage(targetLanguage)
+        };
+    }
 
     /// <summary>Gets voices matching an exact or base language tag.</summary>
     public static IReadOnlyList<VoiceInfo> GetVoicesForLanguage(string? targetLanguage)

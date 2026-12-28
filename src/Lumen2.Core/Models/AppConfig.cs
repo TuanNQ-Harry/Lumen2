@@ -87,6 +87,7 @@ public sealed class AppConfig
     public string DubbingAudioProfile { get; set; } = "CinemaBroadcast";
     public double DubbingMaxSpeed { get; set; } = 1.35;
     public string DubbingRefAudioPath { get; set; } = string.Empty;
+    public string DubbingStylePrompt { get; set; } = string.Empty;
 
     /// <summary>
     /// Returns a deep copy of this configuration with normalized favorite slots.

@@ -151,6 +151,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private string _dubbingAudioProfile = "CinemaBroadcast";
     private double _dubbingMaxSpeed = 1.35;
     private string _dubbingRefAudioPath = string.Empty;
+    private string _dubbingStylePrompt = string.Empty;
     private string _testVoiceStatusText = string.Empty;
     private bool _isDownloading;
     private double _downloadProgress;
@@ -277,19 +278,20 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     public ICommand TestVoiceCommand { get; }
 
     public IReadOnlyList<string> DubbingOutputModes { get; } = ["DubbingAndSubtitles", "DubbingOnly", "SubtitlesOnly"];
-    public IReadOnlyList<string> DubbingBackends { get; } = ["EdgeWs", "VoxCpm2Local", "VieNeuLocal", "ChatterboxLocal"];
+    public IReadOnlyList<string> DubbingBackends { get; } = ["EdgeWs", "VoxCpm2Local", "VieNeuLocal", "ChatterboxLocal", "GeminiTts"];
     public IReadOnlyList<string> DubbingAudioProfiles { get; } = ["CinemaBroadcast", "CleanLoud", "Raw"];
     public ObservableCollection<VoiceInfo> DubbingVoices { get; } = [];
 
     public bool DubbingEnabled { get => _dubbingEnabled; set { if (SetField(ref _dubbingEnabled, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingEnabled = value); } }
     public string DubbingOutputMode { get => _dubbingOutputMode; set { if (SetField(ref _dubbingOutputMode, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingOutputMode = value); } }
-    public string DubbingBackend { get => _dubbingBackend; set { if (SetField(ref _dubbingBackend, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingBackend = value); } }
+    public string DubbingBackend { get => _dubbingBackend; set { if (SetField(ref _dubbingBackend, value)) { RefreshDubbingVoices(); if (!_isUpdatingFromConfig) _configService.Update(c => c.DubbingBackend = value); } } }
     public string DubbingVoiceId { get => _dubbingVoiceId; set { if (SetField(ref _dubbingVoiceId, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVoiceId = _dubbingVoiceId); } }
     public int DubbingDuckLevelPercent { get => _dubbingDuckLevelPercent; set { var v = Math.Clamp(value, 0, 100); if (SetField(ref _dubbingDuckLevelPercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingDuckLevelPercent = v); } }
     public int DubbingVolumePercent { get => _dubbingVolumePercent; set { var v = Math.Clamp(value, 0, 200); if (SetField(ref _dubbingVolumePercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVolumePercent = v); } }
     public string DubbingAudioProfile { get => _dubbingAudioProfile; set { var v = value is "CinemaBroadcast" or "CleanLoud" or "Raw" ? value : "CinemaBroadcast"; if (SetField(ref _dubbingAudioProfile, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingAudioProfile = v); } }
     public double DubbingMaxSpeed { get => _dubbingMaxSpeed; set { var v = double.IsFinite(value) ? Math.Clamp(value, 1.0, 2.0) : 1.35; if (SetField(ref _dubbingMaxSpeed, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingMaxSpeed = v); } }
     public string DubbingRefAudioPath { get => _dubbingRefAudioPath; set { if (SetField(ref _dubbingRefAudioPath, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingRefAudioPath = _dubbingRefAudioPath); } }
+    public string DubbingStylePrompt { get => _dubbingStylePrompt; set { if (SetField(ref _dubbingStylePrompt, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingStylePrompt = _dubbingStylePrompt); } }
     public string TestVoiceStatusText { get => _testVoiceStatusText; private set => SetField(ref _testVoiceStatusText, value); }
 
     public ICommand ResetSubVerticalPositionCommand { get; }
@@ -1040,7 +1042,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         var selected = DubbingVoiceId;
         DubbingVoices.Clear();
         DubbingVoices.Add(new VoiceInfo(string.Empty, "Auto (Language Default)", TranslationTargetLanguage, string.Empty));
-        foreach (var voice in VoiceCatalog.GetVoicesForLanguage(TranslationTargetLanguage))
+        foreach (var voice in VoiceCatalog.GetVoicesForBackendAndLanguage(DubbingBackend, TranslationTargetLanguage))
             DubbingVoices.Add(voice);
         if (!string.IsNullOrWhiteSpace(selected) && DubbingVoices.All(v => !string.Equals(v.VoiceId, selected, StringComparison.OrdinalIgnoreCase)))
             DubbingVoiceId = string.Empty;
@@ -1050,17 +1052,26 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private async Task ExecuteTestVoiceAsync()
     {
         TestVoiceStatusText = "Synthesizing voice preview...";
-        string path = Path.Combine(Path.GetTempPath(), "Lumen2", $"dubbing-preview-{Guid.NewGuid():N}.mp3");
+        string path = Path.Combine(Path.GetTempPath(), "Lumen2", $"dubbing-preview-{Guid.NewGuid():N}.{(DubbingBackend is "EdgeWs" ? "mp3" : "wav")}");
         try
         {
-            await using var provider = new EdgeWsTtsProvider();
+            await using IDubbingTtsProvider provider = DubbingBackend switch
+            {
+                "GeminiTts" => new GeminiTtsProvider(TranslationLlmKey, TranslationLlmEndpoint),
+                "VoxCpm2Local" => new VoxCpm2CliTtsProvider(),
+                "VieNeuLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.VieNeu),
+                "ChatterboxLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.Chatterbox),
+                _ => new EdgeWsTtsProvider()
+            };
             string phrase = string.Equals(TranslationTargetLanguage, "vi", StringComparison.OrdinalIgnoreCase)
                 ? "Xin chào, đây là giọng lồng tiếng trực tiếp."
                 : "Hello, this is a live dubbing preview.";
             await provider.SynthesizeAsync(new DubbingOptions(
                 phrase,
                 TranslationTargetLanguage,
-                string.IsNullOrWhiteSpace(DubbingVoiceId) ? null : DubbingVoiceId), path).ConfigureAwait(true);
+                string.IsNullOrWhiteSpace(DubbingVoiceId) ? null : DubbingVoiceId,
+                ReferenceAudioPath: string.IsNullOrWhiteSpace(DubbingRefAudioPath) ? null : DubbingRefAudioPath,
+                StylePrompt: string.IsNullOrWhiteSpace(DubbingStylePrompt) ? null : DubbingStylePrompt), path).ConfigureAwait(true);
             using var player = new DubAudioPlayer();
             player.Initialize();
             player.SetAudioProfile(DubbingAudioProfile);
@@ -1252,6 +1263,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             cfg.DubbingAudioProfile = DubbingAudioProfile;
             cfg.DubbingMaxSpeed = DubbingMaxSpeed;
             cfg.DubbingRefAudioPath = DubbingRefAudioPath;
+            cfg.DubbingStylePrompt = DubbingStylePrompt;
             cfg.FavoriteFolders ??= new string?[AppConfig.FavoriteSlotCount];
             for (var i = 0; i < AppConfig.FavoriteSlotCount && i < FavoriteSlots.Count; i++)
             {
@@ -1310,6 +1322,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             DubbingAudioProfile = snapshot.DubbingAudioProfile;
             DubbingMaxSpeed = snapshot.DubbingMaxSpeed;
             DubbingRefAudioPath = snapshot.DubbingRefAudioPath ?? string.Empty;
+            DubbingStylePrompt = snapshot.DubbingStylePrompt ?? string.Empty;
             RefreshDubbingVoices();
 
             for (var i = 0; i < AppConfig.FavoriteSlotCount && i < FavoriteSlots.Count; i++)

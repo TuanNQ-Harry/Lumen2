@@ -158,7 +158,7 @@ public sealed class VideoDubPreprocessor
         }
         else Report(progress, 3, "Context Translation", 100, cues.Count, cues.Count, alreadyTranslated ? "Reused translated cues" : "Translation not required");
 
-        string extension = options.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" ? ".wav" : ".mp3";
+        string extension = options.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" ? ".wav" : ".mp3";
         string clipsDir = Path.Combine(packDir, "clips");
         Directory.CreateDirectory(clipsDir);
         var entries = cues.Select((cue, index) =>

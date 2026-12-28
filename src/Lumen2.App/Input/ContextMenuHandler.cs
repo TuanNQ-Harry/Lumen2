@@ -351,7 +351,7 @@ public sealed class ContextMenuHandler
         dubbingMenu.Items.Add(duckMenu);
         var voiceMenu = new MenuItem { Header = "Voice" };
         voiceMenu.Items.Add(CreateCheckableItem("Auto (Language Default)", null, string.IsNullOrWhiteSpace(cfg.DubbingVoiceId), () => _vm.SetDubbingVoiceId(string.Empty)));
-        foreach (var voice in VoiceCatalog.GetVoicesForLanguage(cfg.TranslationTargetLanguage))
+        foreach (var voice in VoiceCatalog.GetVoicesForBackendAndLanguage(cfg.DubbingBackend, cfg.TranslationTargetLanguage))
             voiceMenu.Items.Add(CreateCheckableItem(voice.DisplayName, null, string.Equals(cfg.DubbingVoiceId, voice.VoiceId, StringComparison.OrdinalIgnoreCase), () => _vm.SetDubbingVoiceId(voice.VoiceId)));
         dubbingMenu.Items.Add(voiceMenu);
         dubbingMenu.Items.Add(new Separator());

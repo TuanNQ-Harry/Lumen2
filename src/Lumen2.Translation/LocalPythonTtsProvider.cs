@@ -167,8 +167,10 @@ public sealed class LocalPythonTtsProvider : IDubbingTtsProvider
             string directory = Path.GetDirectoryName(fullOutputPath) ?? Directory.GetCurrentDirectory();
             Directory.CreateDirectory(directory);
             string tempPath = Path.Combine(directory, $".{Path.GetFileName(fullOutputPath)}.{Guid.NewGuid():N}.tmp.wav");
+            string? presetPath = string.IsNullOrWhiteSpace(options.VoiceId) ? null : VoiceCatalog.ResolveStudioPresetPath(options.VoiceId);
             string refAudio = !string.IsNullOrWhiteSpace(options.ReferenceAudioPath) && File.Exists(options.ReferenceAudioPath)
-                ? options.ReferenceAudioPath : DefaultReferenceAudioPathResolved;
+                ? options.ReferenceAudioPath
+                : presetPath is not null && File.Exists(presetPath) ? presetPath : DefaultReferenceAudioPathResolved;
             try
             {
                 await EnsureWorkerAsync(token).ConfigureAwait(false);

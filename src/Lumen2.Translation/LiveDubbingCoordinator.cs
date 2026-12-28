@@ -20,7 +20,8 @@ public sealed record LiveDubbingSettings(
     double DuckPreRollSeconds = 0.15,
     string? MediaCacheNamespace = null,
     double SourceAttenuationDb = 0.0,
-    string AudioProfile = "CinemaBroadcast");
+    string AudioProfile = "CinemaBroadcast",
+    string? StylePrompt = null);
 
 /// <summary>Point-in-time diagnostics for a live dubbing coordinator.</summary>
 public readonly record struct DubbingDiagnosticsSnapshot(string State, string BackendName, int PendingSynthesisCount, int ReadyCueCount, int PlayedCueCount, int ErrorCount, long CacheHits, long CacheMisses, bool IsCircuitOpen, string? LastError);
@@ -300,11 +301,11 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
                 try
                 {
                     Interlocked.Increment(ref _pendingSynthesis);
-                    string path = _cache.GetCachePath(state.CacheKey);
+                    string path = _cache.GetCachePath(state.CacheKey, _provider.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" ? ".wav" : ".mp3");
                     string speechText = settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                         ? VietnameseSpeechNormalizer.NormalizeForSpeech(state.Cue.EnglishText)
                         : state.Cue.EnglishText;
-                    DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, settings.VoiceId, settings.BaseRate, settings.ReferenceAudioPath), path, ct).ConfigureAwait(false);
+                    DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, settings.VoiceId, settings.BaseRate, settings.ReferenceAudioPath, settings.StylePrompt), path, ct).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();
                     _cache.Register(state.CacheKey, path);
                     lock (_gate) state.Clip = clip with { AudioPath = path, FromCache = false };
@@ -510,7 +511,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         CacheKey = DubbingClipCache.ComputeKey(_provider.BackendName, _settings.VoiceId ?? string.Empty, _settings.TargetLanguage,
             _settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                 ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText,
-            _settings.BaseRate, _settings.ReferenceAudioPath, _settings.MediaCacheNamespace),
+            _settings.BaseRate, string.IsNullOrWhiteSpace(_settings.StylePrompt) ? _settings.ReferenceAudioPath : $"{_settings.ReferenceAudioPath}\nstyle:{_settings.StylePrompt}", _settings.MediaCacheNamespace),
     };
 
     private static string NormalizeCueIdentityText(string text, string targetLanguage)
@@ -590,11 +591,11 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             await _synthesisSlots.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                string path = _cache.GetCachePath(state.CacheKey);
+                string path = _cache.GetCachePath(state.CacheKey, _provider.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" ? ".wav" : ".mp3");
                 string speechText = settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                     ? VietnameseSpeechNormalizer.NormalizeForSpeech(state.Cue.EnglishText)
                     : state.Cue.EnglishText;
-                DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, settings.VoiceId, settings.BaseRate, settings.ReferenceAudioPath), path, token).ConfigureAwait(false);
+                DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, settings.VoiceId, settings.BaseRate, settings.ReferenceAudioPath, settings.StylePrompt), path, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 _cache.Register(state.CacheKey, path);
                 lock (_gate) state.Clip = clip with { AudioPath = path, FromCache = false };

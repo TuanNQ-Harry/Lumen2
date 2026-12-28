@@ -3093,6 +3093,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             "VoxCpm2Local" => new VoxCpm2CliTtsProvider(),
             "VieNeuLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.VieNeu),
             "ChatterboxLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.Chatterbox),
+            "GeminiTts" => new GeminiTtsProvider(cfg.TranslationLlmKey, cfg.TranslationLlmEndpoint),
             _ => new EdgeWsTtsProvider()
         };
         if (provider.IsAvailable) return provider;
@@ -3102,6 +3103,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             "VoxCpm2Local" => "VoxCPM2 binary/weights not found; falling back to EdgeWs.",
             "VieNeuLocal" => "VieNeu Python or reference WAV not found; falling back to EdgeWs.",
             "ChatterboxLocal" => "Chatterbox Python or reference WAV not found; falling back to EdgeWs.",
+            "GeminiTts" => "Gemini API key not configured in Translation LLM settings; falling back to EdgeWs.",
             _ => null
         };
         provider.DisposeAsync().AsTask().GetAwaiter().GetResult();
@@ -3119,6 +3121,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             MaxDubSpeed: Math.Clamp(cfg.DubbingMaxSpeed, 1.0, 2.0),
             PlaybackSpeed: Playback.Speed,
             ReferenceAudioPath: string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath,
+            StylePrompt: string.IsNullOrWhiteSpace(cfg.DubbingStylePrompt) ? null : cfg.DubbingStylePrompt,
             MediaCacheNamespace: CurrentMediaItem is { IsImage: false, IsDocument: false } item && IsLocalMediaPath(item.FilePath)
                 ? DubbingClipCache.ComputeVideoNamespace(item.FilePath) : null,
             SourceAttenuationDb: _activeAudioPreflight?.IsNearClipping == true ? -3.0 : 0.0,

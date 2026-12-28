@@ -10,7 +10,7 @@ public readonly record struct CueReadinessSpan(TimeSpan Start, TimeSpan End, Cue
 public enum DubbingOutputMode { SubtitlesOnly = 0, DubbingOnly = 1, DubbingAndSubtitles = 2 }
 
 /// <summary>Available dubbing backends.</summary>
-public enum DubbingBackend { EdgeWs = 0, VoxCpm2Local = 1, VieNeuLocal = 2, ChatterboxLocal = 3 }
+public enum DubbingBackend { EdgeWs = 0, VoxCpm2Local = 1, VieNeuLocal = 2, ChatterboxLocal = 3, GeminiTts = 4 }
 
 /// <summary>Controls how the original audio is ducked during dubbing.</summary>
 public enum DubbingDuckProfile { Subtle = 0, Strong = 1, Mute = 2, Custom = 3 }
@@ -25,7 +25,7 @@ public sealed record WordTiming(string Text, TimeSpan Offset, TimeSpan Duration)
 public sealed record DubbedClip(string AudioPath, TimeSpan EstimatedDuration, string VoiceId, string BackendName, IReadOnlyList<WordTiming> Words, bool FromCache);
 
 /// <summary>Input options for dubbing synthesis.</summary>
-public sealed record DubbingOptions(string Text, string TargetLanguage, string? VoiceId = null, double BaseRate = 1.0, string? ReferenceAudioPath = null);
+public sealed record DubbingOptions(string Text, string TargetLanguage, string? VoiceId = null, double BaseRate = 1.0, string? ReferenceAudioPath = null, string? StylePrompt = null);
 
 /// <summary>Common contract for a dubbing text-to-speech provider.</summary>
 public interface IDubbingTtsProvider : IAsyncDisposable
