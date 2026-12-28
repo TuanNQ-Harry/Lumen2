@@ -1002,7 +1002,9 @@ public partial class MainWindow : Window
         var targetSeconds = ratio * duration;
 
         SeekPreviewPopup.HorizontalOffset = Math.Clamp(pos.X - 96, 0, Math.Max(0, SeekSlider.ActualWidth - 192));
-        SeekPreviewTimeText.Text = DisplayFormatHelper.FormatDuration(targetSeconds);
+        SeekPreviewTimeText.Text = _vm.ShowTimelineReadinessBar
+            ? $"{DisplayFormatHelper.FormatDuration(targetSeconds)} • {_vm.DescribeTimelineReadinessAt(targetSeconds)}"
+            : DisplayFormatHelper.FormatDuration(targetSeconds);
         SeekPreviewPopup.IsOpen = true;
 
         var now = DateTime.UtcNow;

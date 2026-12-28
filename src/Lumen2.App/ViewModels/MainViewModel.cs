@@ -22,9 +22,32 @@ namespace Lumen2.App.ViewModels;
 /// <param name="TimeLabel">Formatted timestamp string (<c>mm:ss</c> or <c>h:mm:ss</c>).</param>
 /// <param name="Text">Translated subtitle text in the active output language.</param>
 /// <param name="SourceText">Optional Stage-1 original or pivot line when bilingual Stage-2 translation runs.</param>
-public sealed record LiveTranscriptEntry(TimeSpan Start, TimeSpan End, string TimeLabel, string Text, string? SourceText = null)
+public sealed record LiveTranscriptEntry(
+    TimeSpan Start,
+    TimeSpan End,
+    string TimeLabel,
+    string Text,
+    string? SourceText = null,
+    CueDubStatus DubStatus = CueDubStatus.Pending)
 {
     public bool IsActive { get; init; }
+    public string DubStatusGlyph => DubStatus switch
+    {
+        CueDubStatus.Playing => "▶", CueDubStatus.Ready => "●", CueDubStatus.Synthesizing => "◐",
+        CueDubStatus.Played => "✓", CueDubStatus.Failed => "✕", CueDubStatus.Skipped => "–", _ => "○",
+    };
+    public string DubStatusColorHex => DubStatus switch
+    {
+        CueDubStatus.Playing => "#FF38BDF8", CueDubStatus.Ready => "#FF22C55E", CueDubStatus.Synthesizing => "#FFF59E0B",
+        CueDubStatus.Played => "#FF86EFAC", CueDubStatus.Failed => "#FFEF4444", CueDubStatus.Skipped => "#FF94A3B8", _ => "#FF64748B",
+    };
+    public string DubStatusTooltip => DubStatus switch
+    {
+        CueDubStatus.Playing => "Currently speaking dub", CueDubStatus.Ready => "Dub ready — click to seek & hear",
+        CueDubStatus.Synthesizing => "Synthesizing dub audio…", CueDubStatus.Played => "Dub ready (already played)",
+        CueDubStatus.Failed => "Dub synthesis failed — click to retry", CueDubStatus.Skipped => "Skipped to catch up — click to hear",
+        _ => "Queued for dubbing — click to prioritize",
+    };
 }
 
 /// <summary>Top-level application coordinator linking folder browsing, playlist, libmpv playback, and live ZH-to-EN translation.</summary>
@@ -608,7 +631,10 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     public bool IsLiveTranslationEnabled
     {
         get => _isLiveTranslationEnabled;
-        private set => SetField(ref _isLiveTranslationEnabled, value);
+        private set
+        {
+            if (SetField(ref _isLiveTranslationEnabled, value)) OnPropertyChanged(nameof(ShowTimelineReadinessBar));
+        }
     }
 
     /// <summary>Shows or hides the interactive click-to-seek Live Transcript drawer.</summary>
@@ -692,8 +718,17 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     public bool IsLiveDubbingEnabled
     {
         get => _isLiveDubbingEnabled;
-        private set => SetField(ref _isLiveDubbingEnabled, value);
+        private set
+        {
+            if (SetField(ref _isLiveDubbingEnabled, value)) OnPropertyChanged(nameof(ShowTimelineReadinessBar));
+        }
     }
+
+    public IReadOnlyList<CueReadinessSpan> DubReadinessSpans { get; private set; } = [];
+    public double TranslationBufferedStartSeconds { get; private set; }
+    public double TranslationBufferedEndSeconds { get; private set; }
+    public string DubReadinessSummaryText { get; private set; } = "Dub readiness unavailable";
+    public bool ShowTimelineReadinessBar => IsLiveTranslationEnabled || IsLiveDubbingEnabled;
 
     /// <summary>Configured live dubbing volume in the range [0..200].</summary>
     public int DubbingVolumePercent
@@ -1197,6 +1232,14 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         await SaveActivePlaybackPositionAsync().ConfigureAwait(true);
         await StopTranslationSessionAsync().ConfigureAwait(true);
         _dubbingCoordinator?.ResetForNewMedia();
+        DubReadinessSpans = [];
+        TranslationBufferedStartSeconds = 0;
+        TranslationBufferedEndSeconds = 0;
+        DubReadinessSummaryText = "Dub readiness unavailable";
+        OnPropertyChanged(nameof(DubReadinessSpans));
+        OnPropertyChanged(nameof(TranslationBufferedStartSeconds));
+        OnPropertyChanged(nameof(TranslationBufferedEndSeconds));
+        OnPropertyChanged(nameof(DubReadinessSummaryText));
 
         if (itemCt.IsCancellationRequested ||
             requestGeneration != Volatile.Read(ref _playRequestGeneration) ||
@@ -1660,6 +1703,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         var session = _translationSession;
         _translationSession = null;
         IsLiveTranslationEnabled = false;
+        ClearDubReadiness();
         if (!preserveErrorState)
         {
             _secondaryTranslationWarning = null;
@@ -2510,6 +2554,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         double seconds = Math.Max(0, start.TotalSeconds);
+        _dubbingCoordinator?.PrioritizeCueAt(seconds);
         Playback.SeekTo(seconds);
     }
 
@@ -2804,6 +2849,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _dubbingCoordinator.OnMuteChanged(Playback.IsMuted);
         _dubbingCoordinator.DiagnosticMessage += message => StatusText = message;
         _dubbingCoordinator.DiagnosticsChanged += OnDubbingDiagnosticsChanged;
+        _dubbingCoordinator.ReadinessChanged += OnDubbingReadinessChanged;
         StartAudioPreflightIfNeeded();
     }
 
@@ -2814,6 +2860,55 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             DubbingBadgeText = FormatDubbingBadgeText(snapshot);
             DubbingBadgeTooltip = FormatDubbingBadgeTooltip(snapshot, _dubClipCache, _activeAudioPreflight);
         });
+    }
+
+    private void OnDubbingReadinessChanged(IReadOnlyList<CueReadinessSpan> spans)
+    {
+        UiDispatcher.Post(_uiDispatch, () =>
+        {
+            DubReadinessSpans = spans;
+            OnPropertyChanged(nameof(DubReadinessSpans));
+            DubReadinessSummaryText = FormatDubReadinessSummary(
+                TimeSpan.FromSeconds(TranslationBufferedStartSeconds),
+                TimeSpan.FromSeconds(TranslationBufferedEndSeconds), spans, IsLiveDubbingEnabled);
+            OnPropertyChanged(nameof(DubReadinessSummaryText));
+            RefreshTranscriptStatuses();
+        });
+    }
+
+    public static string FormatDubReadinessSummary(TimeSpan bufferedStart, TimeSpan bufferedEnd,
+        IReadOnlyList<CueReadinessSpan> spans, bool dubbingEnabled)
+    {
+        int ready = spans.Count(s => s.Status is CueDubStatus.Ready or CueDubStatus.Playing or CueDubStatus.Played);
+        int synthesizing = spans.Count(s => s.Status == CueDubStatus.Synthesizing);
+        int queued = spans.Count(s => s.Status == CueDubStatus.Pending);
+        string buffer = bufferedEnd > bufferedStart
+            ? $"{DisplayFormatHelper.FormatDuration(bufferedStart.TotalSeconds)}–{DisplayFormatHelper.FormatDuration(bufferedEnd.TotalSeconds)}"
+            : "not scanned";
+        return dubbingEnabled
+            ? $"{buffer} • {ready} ready • {synthesizing} synthesizing • {queued} queued"
+            : $"{buffer} • subtitles ready";
+    }
+
+    public string DescribeTimelineReadinessAt(double seconds) => LiveDubbingCoordinator.DescribeReadinessAt(
+        seconds, DubReadinessSpans, TimeSpan.FromSeconds(TranslationBufferedStartSeconds),
+        TimeSpan.FromSeconds(TranslationBufferedEndSeconds), IsLiveDubbingEnabled);
+
+    private CueDubStatus GetDubStatus(TimeSpan start, TimeSpan end)
+    {
+        CueReadinessSpan? span = DubReadinessSpans.FirstOrDefault(s =>
+            (s.Start == start && s.End == end) || Math.Abs((s.Start - start).TotalSeconds) <= 0.05);
+        return span?.Status ?? CueDubStatus.Pending;
+    }
+
+    private void RefreshTranscriptStatuses()
+    {
+        IReadOnlyList<LiveTranscriptEntry> current = LiveTranscriptCues.Count > 0 ? LiveTranscriptCues.ToArray() : _pendingTranscriptSnapshot;
+        if (current.Count == 0) return;
+        var updated = current.Select(entry => entry with { DubStatus = GetDubStatus(entry.Start, entry.End) }).ToArray();
+        if (current.Select(e => e.DubStatus).SequenceEqual(updated.Select(e => e.DubStatus))) return;
+        if (LiveTranscriptCues.Count > 0) LiveTranscriptCues.ReplaceAll(updated);
+        else _pendingTranscriptSnapshot = updated;
     }
 
     private void StartAudioPreflightIfNeeded()
@@ -2919,7 +3014,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                                  !string.Equals(cue.RawChineseText, cue.EnglishText, StringComparison.Ordinal)
                 ? cue.RawChineseText : null;
             return new LiveTranscriptEntry(cue.Start, cue.End, timeLabel, cue.EnglishText, sourceText)
-            { IsActive = Playback.Position >= cue.Start.TotalSeconds && Playback.Position < cue.End.TotalSeconds };
+            { DubStatus = GetDubStatus(cue.Start, cue.End), IsActive = Playback.Position >= cue.Start.TotalSeconds && Playback.Position < cue.End.TotalSeconds };
         }).ToArray();
         if (!IsTranscriptDrawerOpen)
         {
@@ -2955,6 +3050,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         {
             var startStr = DisplayFormatHelper.FormatDuration(metrics.BufferedStart.TotalSeconds);
             var endStr = DisplayFormatHelper.FormatDuration(metrics.BufferedEnd.TotalSeconds);
+            TranslationBufferedStartSeconds = metrics.BufferedStart.TotalSeconds;
+            TranslationBufferedEndSeconds = metrics.BufferedEnd.TotalSeconds;
+            OnPropertyChanged(nameof(TranslationBufferedStartSeconds));
+            OnPropertyChanged(nameof(TranslationBufferedEndSeconds));
+            DubReadinessSummaryText = FormatDubReadinessSummary(metrics.BufferedStart, metrics.BufferedEnd, DubReadinessSpans, IsLiveDubbingEnabled);
+            OnPropertyChanged(nameof(DubReadinessSummaryText));
             var runtimeLabel = _activeTranslationRuntime switch
             {
                 WhisperActiveRuntime.Vulkan => "Vulkan",
@@ -3125,7 +3226,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _dubbingPreflightCts = null;
         _activeAudioPreflight = null;
         try { _dubbingCoordinator?.Stop(); } catch { }
-        if (_dubbingCoordinator is not null) _dubbingCoordinator.DiagnosticsChanged -= OnDubbingDiagnosticsChanged;
+        if (_dubbingCoordinator is not null)
+        {
+            _dubbingCoordinator.DiagnosticsChanged -= OnDubbingDiagnosticsChanged;
+            _dubbingCoordinator.ReadinessChanged -= OnDubbingReadinessChanged;
+        }
         try { _dubbingCoordinator?.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
         try { _dubAudioPlayer?.Dispose(); } catch { }
         try { _dubbingProvider?.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
@@ -3136,6 +3241,19 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _activeDubbingBackend = string.Empty;
         DubbingBadgeText = "Off";
         DubbingBadgeTooltip = "Live dubbing is off.";
+    }
+
+    private void ClearDubReadiness()
+    {
+        DubReadinessSpans = [];
+        TranslationBufferedStartSeconds = 0;
+        TranslationBufferedEndSeconds = 0;
+        DubReadinessSummaryText = "Dub readiness unavailable";
+        OnPropertyChanged(nameof(DubReadinessSpans));
+        OnPropertyChanged(nameof(TranslationBufferedStartSeconds));
+        OnPropertyChanged(nameof(TranslationBufferedEndSeconds));
+        OnPropertyChanged(nameof(DubReadinessSummaryText));
+        RefreshTranscriptStatuses();
     }
 
     private void ClearOverlaySafely()

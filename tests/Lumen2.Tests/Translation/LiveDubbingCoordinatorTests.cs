@@ -8,6 +8,25 @@ namespace Lumen2.Tests.Translation;
 
 public sealed class LiveDubbingCoordinatorTests
 {
+    [Fact]
+    public async Task ReadinessSnapshot_ReportsPendingAndRaisesChanged()
+    {
+        var provider = new FakeProvider();
+        var player = new FakePlayer();
+        var duck = new FakeDuck();
+        await using var coordinator = NewCoordinator(provider, player, duck);
+        coordinator.UpdateSettings(new LiveDubbingSettings(LookaheadSeconds: 0));
+        IReadOnlyList<CueReadinessSpan>? changed = null;
+        coordinator.ReadinessChanged += spans => changed = spans;
+
+        coordinator.UpdateCues([Cue(2, 3)]);
+
+        coordinator.GetCueReadinessSnapshot().Should().ContainSingle()
+            .Which.Status.Should().Be(CueDubStatus.Pending);
+        changed.Should().NotBeNull();
+        changed!.Should().ContainSingle();
+    }
+
     [Theory]
     [InlineData("CinemaBroadcast", "scaletempo2,lavfi=[highpass=f=85:poles=2,equalizer=f=180:width_type=o:width=1.1:g=-1.5,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]")]
     [InlineData("CleanLoud", "scaletempo2,lavfi=[highpass=f=80:poles=2,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]")]

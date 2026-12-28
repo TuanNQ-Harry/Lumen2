@@ -1,5 +1,11 @@
 namespace Lumen2.Translation;
 
+/// <summary>Per-cue synthesis and playback readiness state for UI indicators.</summary>
+public enum CueDubStatus { Pending = 0, Synthesizing = 1, Ready = 2, Playing = 3, Played = 4, Skipped = 5, Failed = 6 }
+
+/// <summary>Timeline span describing dubbing readiness for one cue.</summary>
+public readonly record struct CueReadinessSpan(TimeSpan Start, TimeSpan End, CueDubStatus Status, string CueKey);
+
 /// <summary>Controls whether translated speech and subtitles are output.</summary>
 public enum DubbingOutputMode { SubtitlesOnly = 0, DubbingOnly = 1, DubbingAndSubtitles = 2 }
 

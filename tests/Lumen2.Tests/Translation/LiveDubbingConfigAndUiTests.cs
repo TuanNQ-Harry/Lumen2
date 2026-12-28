@@ -101,6 +101,31 @@ public sealed class LiveDubbingConfigAndUiTests : IDisposable
         graph.Config.GetSnapshot().DubbingDuckLevelPercent.Should().Be(0);
     }
 
+    [Fact]
+    public void LiveTranscriptEntry_MapsDubStatusIndicators()
+    {
+        var entry = new LiveTranscriptEntry(TimeSpan.Zero, TimeSpan.FromSeconds(1), "00:00", "hello", DubStatus: CueDubStatus.Ready);
+        entry.DubStatusGlyph.Should().Be("●");
+        entry.DubStatusColorHex.Should().Be("#FF22C55E");
+        entry.DubStatusTooltip.Should().Contain("Dub ready");
+    }
+
+    [Fact]
+    public void ReadinessHelpers_FormatSummaryAndTimelineLabels()
+    {
+        var spans = new[]
+        {
+            new CueReadinessSpan(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4), CueDubStatus.Ready, "cue"),
+        };
+
+        MainViewModel.FormatDubReadinessSummary(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), spans, true)
+            .Should().Contain("1 ready");
+        LiveDubbingCoordinator.DescribeReadinessAt(3, spans, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), true)
+            .Should().Be("Dub Ready");
+        LiveDubbingCoordinator.DescribeReadinessAt(0, spans, TimeSpan.Zero, TimeSpan.Zero, true)
+            .Should().Be("Not scanned yet");
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);

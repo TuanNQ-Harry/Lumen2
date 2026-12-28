@@ -36,6 +36,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         public DubbedClip? Clip { get; set; }
         public Task? SynthesisTask { get; set; }
         public bool Failed { get; set; }
+        public bool Skipped { get; set; }
     }
 
     private readonly record struct PlayedCue(double StartSec, double PlayedAtSec, string NormalizedText, HashSet<string> Tokens);
@@ -103,6 +104,28 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
 
     /// <summary>Raised when meaningful coordinator diagnostics change.</summary>
     public event Action<DubbingDiagnosticsSnapshot>? DiagnosticsChanged;
+
+    /// <summary>Raised when per-cue dubbing readiness changes.</summary>
+    public event Action<IReadOnlyList<CueReadinessSpan>>? ReadinessChanged;
+
+    /// <summary>Returns the current per-cue dubbing readiness ordered by cue start.</summary>
+    public IReadOnlyList<CueReadinessSpan> GetCueReadinessSnapshot()
+    {
+        lock (_gate)
+        {
+            return _cues.OrderBy(s => s.Cue.Start).Select(s => new CueReadinessSpan(
+                s.Cue.Start,
+                s.Cue.End,
+                string.Equals(s.Key, _activeKey, StringComparison.Ordinal) ? CueDubStatus.Playing :
+                s.Failed ? CueDubStatus.Failed :
+                s.Skipped ? CueDubStatus.Skipped :
+                _playedCueKeys.Contains(s.Key) ? CueDubStatus.Played :
+                s.Clip is not null ? CueDubStatus.Ready :
+                s.SynthesisTask is { IsCompleted: false } ? CueDubStatus.Synthesizing :
+                CueDubStatus.Pending,
+                s.Key)).ToArray();
+        }
+    }
 
     /// <summary>Gets the current coordinator diagnostics.</summary>
     public DubbingDiagnosticsSnapshot GetDiagnosticsSnapshot()
@@ -204,6 +227,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
                     if (IsDuplicateOfRecentOrNearbyLocked(state, startSeconds) || startSeconds - state.Cue.Start.TotalSeconds > 1.0)
                     {
                         _playedCueKeys.Add(state.Key);
+                        state.Skipped = true;
                         skipped++;
                         DiagnosticMessage?.Invoke("Skipped duplicate/stale cue to catch up");
                         done++;
@@ -320,10 +344,31 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             {
                 _playedCueKeys.Remove(state.Key);
                 state.Failed = false;
+                state.Skipped = false;
             }
         }
 
         QueueLookahead(newPositionSeconds, cacheOnly: true);
+    }
+
+    /// <summary>Clears skipped/error state for the cue near a user-requested position and requeues it.</summary>
+    public void PrioritizeCueAt(double positionSeconds)
+    {
+        if (!double.IsFinite(positionSeconds)) return;
+        lock (_gate)
+        {
+            CueState? state = _cues.FirstOrDefault(s =>
+                positionSeconds >= s.Cue.Start.TotalSeconds - 0.5 &&
+                positionSeconds <= s.Cue.End.TotalSeconds + 1.5);
+            if (state is not null)
+            {
+                state.Skipped = false;
+                state.Failed = false;
+                _playedCueKeys.Remove(state.Key);
+            }
+        }
+        PublishDiagnostics("Buffering");
+        QueueLookahead(positionSeconds);
     }
 
     /// <summary>Stops playback and all synthesis work, resetting ducking immediately.</summary>
@@ -464,7 +509,11 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
                         Math.Abs(other.Cue.Start.TotalSeconds - state.Cue.Start.TotalSeconds) <= 3.0 &&
                         Math.Abs(other.Cue.Start.TotalSeconds - positionSeconds) < Math.Abs(state.Cue.Start.TotalSeconds - positionSeconds) &&
                         IsDuplicateOrNearDuplicate(other.Cue.EnglishText, state.Cue.EnglishText));
-                if (duplicate) _playedCueKeys.Add(state.Key);
+                if (duplicate)
+                {
+                    _playedCueKeys.Add(state.Key);
+                    state.Skipped = true;
+                }
             }
             if (duplicate)
             {
@@ -554,7 +603,11 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             (newerReady && positionSeconds - next.Cue.Start.TotalSeconds > 0.6) ||
             IsDuplicateOfRecentOrNearby(next, positionSeconds))
         {
-            lock (_gate) _playedCueKeys.Add(next.Key);
+            lock (_gate)
+            {
+                _playedCueKeys.Add(next.Key);
+                next.Skipped = true;
+            }
             DiagnosticMessage?.Invoke("Skipped duplicate/stale cue to catch up");
             TryStartReadyCue(positionSeconds);
             return;
@@ -566,6 +619,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         lock (_gate)
         {
             _activeKey = next.Key;
+            next.Skipped = false;
             _playedCueKeys.Add(next.Key);
             foreach (CueState state in _cues.Where(s => s != next && !_playedCueKeys.Contains(s.Key) && s.Cue.Start < next.Cue.Start))
             {
@@ -735,12 +789,54 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     private void PublishDiagnostics(string state)
     {
         DubbingDiagnosticsSnapshot snapshot;
+        IReadOnlyList<CueReadinessSpan> readiness;
+        bool publishDiagnostics;
         lock (_gate)
         {
-            if (string.Equals(_diagnosticState, state, StringComparison.Ordinal) && state is not ("CacheHit" or "Error")) return;
-            _diagnosticState = state;
+            publishDiagnostics = !string.Equals(_diagnosticState, state, StringComparison.Ordinal) || state is "CacheHit" or "Error";
+            if (publishDiagnostics) _diagnosticState = state;
             snapshot = BuildDiagnosticsSnapshot(state);
+            readiness = _cues.OrderBy(s => s.Cue.Start).Select(s => new CueReadinessSpan(
+                s.Cue.Start, s.Cue.End,
+                string.Equals(s.Key, _activeKey, StringComparison.Ordinal) ? CueDubStatus.Playing :
+                s.Failed ? CueDubStatus.Failed : s.Skipped ? CueDubStatus.Skipped :
+                _playedCueKeys.Contains(s.Key) ? CueDubStatus.Played : s.Clip is not null ? CueDubStatus.Ready :
+                s.SynthesisTask is { IsCompleted: false } ? CueDubStatus.Synthesizing : CueDubStatus.Pending,
+                s.Key)).ToArray();
         }
-        try { DiagnosticsChanged?.Invoke(snapshot); } catch { }
+        if (publishDiagnostics)
+        {
+            try { DiagnosticsChanged?.Invoke(snapshot); } catch { }
+        }
+        try { ReadinessChanged?.Invoke(readiness); } catch { }
+    }
+
+    /// <summary>Describes the readiness state at a timeline position for seek-hover UI.</summary>
+    public static string DescribeReadinessAt(double positionSeconds, IReadOnlyList<CueReadinessSpan>? spans,
+        TimeSpan bufferedStart, TimeSpan bufferedEnd, bool dubbingEnabled)
+    {
+        if (dubbingEnabled && spans is not null)
+        {
+            CueReadinessSpan? match = spans.Where(s =>
+                positionSeconds >= s.Start.TotalSeconds - 0.15 && positionSeconds <= s.End.TotalSeconds + 0.15)
+                .Select(s => (CueReadinessSpan?)s).FirstOrDefault();
+            if (match is { } span)
+            {
+                return span.Status switch
+                {
+                    CueDubStatus.Playing => "Playing Dub",
+                    CueDubStatus.Ready => "Dub Ready",
+                    CueDubStatus.Played => "Dub Ready (Played)",
+                    CueDubStatus.Synthesizing => "Dubbing…",
+                    CueDubStatus.Failed => "Dub Error",
+                    CueDubStatus.Skipped => "Dub Skipped",
+                    _ => "Sub Ready · Queued",
+                };
+            }
+        }
+
+        if (bufferedEnd > bufferedStart && positionSeconds >= bufferedStart.TotalSeconds && positionSeconds <= bufferedEnd.TotalSeconds)
+            return dubbingEnabled ? "Sub Ready (No Speech/Cue)" : "Subtitle Ready";
+        return "Not scanned yet";
     }
 }
