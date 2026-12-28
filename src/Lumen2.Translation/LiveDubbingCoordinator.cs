@@ -15,7 +15,14 @@ public sealed record LiveDubbingSettings(
     double PlaybackSpeed = 1.0,
     int MaxConcurrentSyntheses = 2,
     int DuckRampMs = 200,
-    string? ReferenceAudioPath = null);
+    string? ReferenceAudioPath = null,
+    int DuckHoldMs = 350,
+    double DuckPreRollSeconds = 0.15,
+    string? MediaCacheNamespace = null,
+    double SourceAttenuationDb = 0.0);
+
+/// <summary>Point-in-time diagnostics for a live dubbing coordinator.</summary>
+public readonly record struct DubbingDiagnosticsSnapshot(string State, string BackendName, int PendingSynthesisCount, int ReadyCueCount, int PlayedCueCount, int ErrorCount, long CacheHits, long CacheMisses, bool IsCircuitOpen, string? LastError);
 
 /// <summary>Coordinates cached TTS synthesis, timed clip playback, and smooth source-audio ducking.</summary>
 public sealed class LiveDubbingCoordinator : IAsyncDisposable
@@ -55,6 +62,9 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     private int _rampUpdatesInFlight;
     private int _disposed;
     private int _pendingSynthesis;
+    private int _errorCount;
+    private string? _lastError;
+    private string _diagnosticState = "Idle";
 
     /// <summary>Creates a live dubbing coordinator.</summary>
     public LiveDubbingCoordinator(
@@ -86,11 +96,21 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     /// <summary>Raised for non-fatal synthesis or scheduling diagnostics.</summary>
     public event Action<string>? DiagnosticMessage;
 
+    /// <summary>Raised when meaningful coordinator diagnostics change.</summary>
+    public event Action<DubbingDiagnosticsSnapshot>? DiagnosticsChanged;
+
+    /// <summary>Gets the current coordinator diagnostics.</summary>
+    public DubbingDiagnosticsSnapshot GetDiagnosticsSnapshot()
+    {
+        lock (_gate) return BuildDiagnosticsSnapshot(_diagnosticState);
+    }
+
     /// <summary>Updates settings used for subsequent synthesis and playback.</summary>
     public void UpdateSettings(LiveDubbingSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
         lock (_gate) _settings = settings;
+        PublishDiagnostics("Idle");
         if (_activeKey is not null)
         {
             _audioPlayer.SetVolume(Math.Clamp(settings.DubVolumePercent, 0.0, 150.0));
@@ -124,6 +144,8 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             _stopped = false;
         }
 
+        PublishDiagnostics("Buffering");
+
         QueueLookahead(_positionSeconds);
     }
 
@@ -134,6 +156,11 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         lock (_gate) _positionSeconds = Math.Max(0.0, positionSeconds);
         QueueLookahead(positionSeconds);
         TryStartReadyCue(positionSeconds);
+        LiveDubbingSettings settings;
+        bool active;
+        lock (_gate) { settings = _settings; active = _activeKey is not null; }
+        if (!active && _duckTarget.DuckFactor < 0.999 && !HasUpcomingCue(positionSeconds, Math.Max(0, settings.DuckHoldMs) / 1000.0 + 0.15, settings.DuckPreRollSeconds))
+            BeginRamp(_duckTarget.DuckFactor, 1.0, settings.DuckRampMs);
     }
 
     /// <summary>Forwards the source pause state to the active dub player.</summary>
@@ -238,7 +265,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         CacheKey = DubbingClipCache.ComputeKey(_provider.BackendName, _settings.VoiceId ?? string.Empty, _settings.TargetLanguage,
             _settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                 ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText,
-            _settings.BaseRate, _settings.ReferenceAudioPath),
+            _settings.BaseRate, _settings.ReferenceAudioPath, _settings.MediaCacheNamespace),
     };
 
     private static string NormalizeCueIdentityText(string text, string targetLanguage)
@@ -266,6 +293,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             if (_cache.TryGet(state.CacheKey, out string cachedPath))
             {
                 lock (_gate) state.Clip = new DubbedClip(cachedPath, state.Cue.Duration, _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
+                PublishDiagnostics("CacheHit");
             }
             else if (!cacheOnly)
             {
@@ -277,13 +305,16 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     private void StartSynthesis(CueState state, LiveDubbingSettings settings)
     {
         CancellationToken token;
+        bool started = false;
         lock (_gate)
         {
             if (state.SynthesisTask is not null || state.Clip is not null || _stopped) return;
             token = _synthesisCts.Token;
             Interlocked.Increment(ref _pendingSynthesis);
             state.SynthesisTask = Task.Run(() => SynthesizeAsync(state, settings, token), token);
+            started = true;
         }
+        if (started) PublishDiagnostics("Synthesizing");
     }
 
     private async Task SynthesizeAsync(CueState state, LiveDubbingSettings settings, CancellationToken token)
@@ -307,8 +338,9 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            lock (_gate) state.Failed = true;
+            lock (_gate) { state.Failed = true; _lastError = ex.Message; _errorCount++; }
             DiagnosticMessage?.Invoke($"Dubbing synthesis failed: {ex.Message}");
+            PublishDiagnostics("Error");
         }
         finally
         {
@@ -337,7 +369,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             return;
         }
 
-        if (positionSeconds < next.Cue.Start.TotalSeconds - 0.10) return;
+        if (positionSeconds < next.Cue.Start.TotalSeconds - Math.Max(0.10, settings.DuckPreRollSeconds)) return;
         TimeSpan slot = GetSlot(next);
         double speed = ComputeSlotFitSpeed(next.Clip!.EstimatedDuration, slot, settings.PlaybackSpeed, settings.MaxDubSpeed);
         lock (_gate)
@@ -346,7 +378,9 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             _playedCueKeys.Add(next.Key);
         }
         _audioPlayer.PlayClip(next.Clip.AudioPath, Math.Clamp(settings.DubVolumePercent, 0.0, 150.0), speed);
-        BeginRamp(_duckTarget.DuckFactor, Math.Clamp(settings.DuckLevel, 0.0, 1.0), settings.DuckRampMs);
+        double attenuation = AudioPreflightAnalyzer.DbToLinearGain(Math.Min(0.0, settings.SourceAttenuationDb));
+        BeginRamp(_duckTarget.DuckFactor, Math.Clamp(settings.DuckLevel * attenuation, 0.0, 1.0), settings.DuckRampMs);
+        PublishDiagnostics("Playing");
     }
 
     private TimeSpan GetSlot(CueState state)
@@ -371,7 +405,11 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         {
             if (_activeKey is not null) return;
         }
-        BeginRamp(_duckTarget.DuckFactor, 1.0, _settings.DuckRampMs);
+        LiveDubbingSettings settings;
+        lock (_gate) settings = _settings;
+        double holdWindow = Math.Max(0, settings.DuckHoldMs) / 1000.0 + 0.15;
+        bool hold = HasUpcomingCue(position, holdWindow, settings.DuckPreRollSeconds);
+        if (!hold) BeginRamp(_duckTarget.DuckFactor, 1.0, settings.DuckRampMs);
     }
 
     private void BeginRamp(double start, double target, int rampMs)
@@ -459,5 +497,35 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             if (current <= 0) return;
         }
         while (Interlocked.CompareExchange(ref _pendingSynthesis, current - 1, current) != current);
+    }
+
+    private bool HasUpcomingCue(double positionSeconds, double holdWindow, double preRoll)
+    {
+        lock (_gate)
+        {
+            return _cues.Any(s => !_playedCueKeys.Contains(s.Key) && !s.Failed &&
+                s.Cue.Start.TotalSeconds >= positionSeconds - Math.Max(0, preRoll) &&
+                s.Cue.Start.TotalSeconds <= positionSeconds + holdWindow);
+        }
+    }
+
+    private DubbingDiagnosticsSnapshot BuildDiagnosticsSnapshot(string state)
+    {
+        int ready = _cues.Count(s => s.Clip is not null && !_playedCueKeys.Contains(s.Key));
+        int played = _playedCueKeys.Count;
+        bool circuitOpen = _provider is EdgeWsTtsProvider edge && edge.IsCircuitOpen;
+        return new DubbingDiagnosticsSnapshot(state, _provider.BackendName, Volatile.Read(ref _pendingSynthesis), ready, played, _errorCount, _cache.HitCount, _cache.MissCount, circuitOpen, _lastError);
+    }
+
+    private void PublishDiagnostics(string state)
+    {
+        DubbingDiagnosticsSnapshot snapshot;
+        lock (_gate)
+        {
+            if (string.Equals(_diagnosticState, state, StringComparison.Ordinal) && state is not ("CacheHit" or "Error")) return;
+            _diagnosticState = state;
+            snapshot = BuildDiagnosticsSnapshot(state);
+        }
+        try { DiagnosticsChanged?.Invoke(snapshot); } catch { }
     }
 }

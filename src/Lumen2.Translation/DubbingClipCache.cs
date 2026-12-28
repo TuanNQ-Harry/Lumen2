@@ -26,12 +26,36 @@ public sealed class DubbingClipCache
     /// <summary>Gets the maximum cache size in bytes.</summary>
     public long MaxBytes { get; }
 
+    /// <summary>Gets the number of successful cache lookups.</summary>
+    public long HitCount { get { lock (gate) return _hitCount; } }
+    /// <summary>Gets the number of cache misses.</summary>
+    public long MissCount { get { lock (gate) return _missCount; } }
+    /// <summary>Gets the number of entries evicted due to the size cap.</summary>
+    public long EvictionCount { get { lock (gate) return _evictionCount; } }
+    /// <summary>Gets the current total size of tracked cache files.</summary>
+    public long TotalBytes { get { lock (gate) return entries.Values.Sum(e => e.Bytes); } }
+    /// <summary>Gets the current number of tracked cache entries.</summary>
+    public int EntryCount { get { lock (gate) return entries.Count; } }
+
+    private long _hitCount;
+    private long _missCount;
+    private long _evictionCount;
+
     /// <summary>Computes a deterministic cache key.</summary>
-    public static string ComputeKey(string backendName, string voiceId, string targetLanguage, string text, double baseRate, string? referenceAudioPath = null)
+    public static string ComputeKey(string backendName, string voiceId, string targetLanguage, string text, double baseRate, string? referenceAudioPath = null, string? videoNamespace = null)
     {
         var normalized = string.Join(' ', (text ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         var input = string.Join("\n", backendName ?? string.Empty, voiceId ?? string.Empty, (targetLanguage ?? string.Empty).ToLowerInvariant(), normalized, baseRate.ToString("F2", CultureInfo.InvariantCulture), referenceAudioPath ?? string.Empty);
+        if (!string.IsNullOrWhiteSpace(videoNamespace)) input += "\n" + videoNamespace;
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input))).ToLowerInvariant();
+    }
+
+    /// <summary>Computes a stable short namespace from a media file's normalized full path.</summary>
+    public static string ComputeVideoNamespace(string mediaPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(mediaPath);
+        string normalized = Path.GetFullPath(mediaPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant()[..12];
     }
 
     /// <summary>Returns the expected cache path for a key.</summary>
@@ -47,14 +71,14 @@ public sealed class DubbingClipCache
     {
         lock (gate)
         {
-            if (!entries.TryGetValue(key, out var entry)) { path = string.Empty; return false; }
+            if (!entries.TryGetValue(key, out var entry)) { _missCount++; path = string.Empty; return false; }
             try
             {
                 if (File.Exists(entry.Path) && new FileInfo(entry.Path).Length > 0)
-                { entries[key] = entry with { Sequence = ++sequence }; path = entry.Path; return true; }
+                { entries[key] = entry with { Sequence = ++sequence }; _hitCount++; path = entry.Path; return true; }
             }
             catch (IOException) { }
-            entries.Remove(key); path = string.Empty; return false;
+            entries.Remove(key); _missCount++; path = string.Empty; return false;
         }
     }
 
@@ -112,7 +136,7 @@ public sealed class DubbingClipCache
         foreach (var pair in entries.OrderBy(e => e.Value.Sequence).ToArray())
         {
             if (total <= MaxBytes) break;
-            if (entries.Remove(pair.Key)) { total -= pair.Value.Bytes; TryDelete(pair.Value.Path); }
+            if (entries.Remove(pair.Key)) { total -= pair.Value.Bytes; _evictionCount++; TryDelete(pair.Value.Path); }
         }
     }
 

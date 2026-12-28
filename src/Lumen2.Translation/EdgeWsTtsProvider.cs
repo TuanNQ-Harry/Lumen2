@@ -11,6 +11,16 @@ namespace Lumen2.Translation;
 /// <summary>Edge Read Aloud WebSocket text-to-speech provider.</summary>
 public sealed class EdgeWsTtsProvider : IDubbingTtsProvider
 {
+    internal const int ConsecutiveFailuresThreshold = 5;
+    internal static readonly TimeSpan CooldownDuration = TimeSpan.FromSeconds(20);
+    private readonly object _breakerGate = new();
+    private readonly Func<DateTimeOffset> _utcNow;
+    private int _consecutiveFailures;
+    private DateTimeOffset? _circuitOpenedAt;
+
+    /// <summary>Creates an Edge WebSocket provider.</summary>
+    public EdgeWsTtsProvider(Func<DateTimeOffset>? utcNow = null) => _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
+
     /// <summary>Trusted Edge client token.</summary>
     public const string TrustedClientToken = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
     /// <summary>Edge Sec-MS-GEC version.</summary>
@@ -30,6 +40,49 @@ public sealed class EdgeWsTtsProvider : IDubbingTtsProvider
     public string BackendName => "EdgeWs";
     /// <inheritdoc />
     public bool IsAvailable => true;
+
+    /// <summary>Gets whether repeated failures currently pause Edge synthesis.</summary>
+    public bool IsCircuitOpen
+    {
+        get
+        {
+            lock (_breakerGate)
+            {
+                if (_circuitOpenedAt is null) return false;
+                if (_utcNow() - _circuitOpenedAt.Value >= CooldownDuration)
+                { _circuitOpenedAt = null; _consecutiveFailures = 0; return false; }
+                return true;
+            }
+        }
+    }
+
+    internal static TimeSpan ComputeRetryDelay(int attempt, double jitterSample)
+    {
+        double boundedAttempt = Math.Clamp(attempt, 0, 4);
+        double baseMs = Math.Min(4000.0, 300.0 * Math.Pow(2.0, boundedAttempt));
+        double jitter = 0.8 + (Math.Clamp(jitterSample, 0.0, 1.0) * 0.4);
+        return TimeSpan.FromMilliseconds(baseMs * jitter);
+    }
+
+    internal void RecordFailureForTest() => RecordFailure();
+    internal void RecordSuccessForTest() => RecordSuccess();
+
+    private void RecordFailure()
+    {
+        lock (_breakerGate)
+        {
+            _consecutiveFailures++;
+            if (_consecutiveFailures >= ConsecutiveFailuresThreshold) _circuitOpenedAt ??= _utcNow();
+        }
+    }
+
+    private void RecordSuccess()
+    { lock (_breakerGate) { _consecutiveFailures = 0; _circuitOpenedAt = null; } }
+
+    private static bool IsRetryable(Exception ex) => ex is WebSocketException or IOException or TimeoutException ||
+        (ex is HttpRequestException http && (http.StatusCode == HttpStatusCode.TooManyRequests || (int?)http.StatusCode is >= 500 and <= 599)) ||
+        ex.Message.Contains("429", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("5xx", StringComparison.OrdinalIgnoreCase) ||
+        ex.Message.Contains("503", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("502", StringComparison.OrdinalIgnoreCase);
 
     internal static ulong ComputeEdgeTimestamp100ns(DateTimeOffset utcNow)
     {
@@ -116,11 +169,23 @@ public sealed class EdgeWsTtsProvider : IDubbingTtsProvider
     {
         if (options is null || string.IsNullOrWhiteSpace(options.Text)) throw new ArgumentException("Text is required.", nameof(options));
         if (string.IsNullOrWhiteSpace(outputPath)) throw new ArgumentException("Output path is required.", nameof(outputPath));
+        if (IsCircuitOpen) throw new InvalidOperationException("Edge TTS temporarily paused after repeated failures; retry after the circuit cooldown.");
         for (var attempt = 0; ; attempt++)
         {
-            try { return await SynthesizeAttemptAsync(options, outputPath, ct).ConfigureAwait(false); }
-            catch (WebSocketException) when (attempt < 2) { await Task.Delay(attempt == 0 ? 250 : 750, ct).ConfigureAwait(false); }
-            catch (IOException) when (attempt < 2) { await Task.Delay(attempt == 0 ? 250 : 750, ct).ConfigureAwait(false); }
+            try
+            {
+                DubbedClip result = await SynthesizeAttemptAsync(options, outputPath, ct).ConfigureAwait(false);
+                RecordSuccess();
+                return result;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) when ((IsRetryable(ex) || ex is OperationCanceledException) && attempt < 2)
+            { await Task.Delay(ComputeRetryDelay(attempt, Random.Shared.NextDouble()), ct).ConfigureAwait(false); }
+            catch (Exception)
+            {
+                RecordFailure();
+                throw;
+            }
         }
     }
 
