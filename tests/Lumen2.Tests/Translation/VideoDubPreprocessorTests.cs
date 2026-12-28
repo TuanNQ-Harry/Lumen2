@@ -39,7 +39,7 @@ public sealed class VideoDubPreprocessorTests
         var store = new DubPackStore(Path.Combine(root, "packs"));
         var cues = Enumerable.Range(0, 5).Select(i => new TranslatedCue(TimeSpan.FromSeconds(i), TimeSpan.FromSeconds(i + .5), $"raw{i}", $"raw{i}")).ToArray();
         var provider = new TransientFailureProvider(3);
-        var options = new VideoDubPreprocessOptions(media, TimeSpan.FromSeconds(5), "zh", "fr", "fake", ChunkDurationSeconds: 10);
+        var options = new VideoDubPreprocessOptions(media, TimeSpan.FromSeconds(5), "zh", "fr", "fake", ChunkDurationSeconds: 10, EnableCinemaRewrite: false);
 
         VideoDubPreprocessResult result = await new VideoDubPreprocessor().PreprocessAsync(
             options,
@@ -60,7 +60,7 @@ public sealed class VideoDubPreprocessorTests
         int extracts = 0, translations = 0; var cancel = new CancellationTokenSource(); var provider = new FakeProvider(cancel);
         var extractor = new Func<TimeSpan, TimeSpan, CancellationToken, Task<IReadOnlyList<TranslatedCue>>>((_, _, _) => { extracts++; return Task.FromResult<IReadOnlyList<TranslatedCue>>(cues.Skip(extracts == 1 ? 0 : 3).Take(3).ToArray()); });
         var translator = new FakeTranslator(() => translations++);
-        var options = new VideoDubPreprocessOptions(media, TimeSpan.FromSeconds(6), "zh", "fr", "fake", ChunkDurationSeconds: 3);
+        var options = new VideoDubPreprocessOptions(media, TimeSpan.FromSeconds(6), "zh", "fr", "fake", ChunkDurationSeconds: 3, EnableCinemaRewrite: false);
         await Assert.ThrowsAsync<OperationCanceledException>(() => new VideoDubPreprocessor().PreprocessAsync(options, extractor, translator, provider, store, ct: cancel.Token));
         string dir = store.GetPackDirectory(media, "fr", "fake", null);
         store.TryLoadManifest(dir, out DubPackManifest? partial).Should().BeTrue(); partial!.Cues.Should().HaveCount(6); partial.Cues.Count(x => x.ClipRelativePath is not null).Should().Be(2);
@@ -68,6 +68,28 @@ public sealed class VideoDubPreprocessorTests
         var resumed = await new VideoDubPreprocessor().PreprocessAsync(options with { ResumeExisting = true }, extractor, translator, new FakeProvider(), store);
         resumed.Manifest.Completed.Should().BeTrue(); resumed.ReusedCount.Should().Be(2); resumed.SynthesizedCount.Should().Be(4);
         extracts.Should().Be(extractBefore); translations.Should().Be(translateBefore);
+    }
+
+    [Fact]
+    public async Task VideoDubPreprocessor_MergeShortAdjacentCues_DoesNotRunWhenResumingExistingManifest()
+    {
+        string root = TempDir(); string media = Path.Combine(root, "source.bin"); File.WriteAllBytes(media, [1]);
+        var store = new DubPackStore(Path.Combine(root, "packs"));
+        string dir = store.GetPackDirectory(media, "fr", "fake", null);
+        var manifest = new DubPackManifest(DubPackStore.CurrentSchemaVersion, DubPackStore.ComputeMediaFingerprint(media), "source.bin", 1, 2, "zh", "fr", "fake", "", "", false, DateTimeOffset.UtcNow,
+            [new(0, .5, "one", null, null, 0), new(.6, 1.1, "two", null, null, 0)]);
+        store.SaveManifestAtomic(dir, manifest);
+        int extracts = 0, translations = 0;
+        var extractor = new Func<TimeSpan, TimeSpan, CancellationToken, Task<IReadOnlyList<TranslatedCue>>>((_, _, _) => { extracts++; return Task.FromResult<IReadOnlyList<TranslatedCue>>([]); });
+        var translator = new FakeTranslator(() => translations++);
+        var options = new VideoDubPreprocessOptions(media, TimeSpan.FromSeconds(2), "zh", "fr", "fake", ResumeExisting: true, EnableCinemaRewrite: true);
+
+        VideoDubPreprocessResult result = await new VideoDubPreprocessor().PreprocessAsync(options, extractor, translator, new FakeProvider(), store);
+
+        result.Manifest.Cues.Should().HaveCount(2);
+        result.SynthesizedCount.Should().Be(2);
+        extracts.Should().Be(0);
+        translations.Should().Be(0);
     }
 
     [Fact]

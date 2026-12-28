@@ -124,7 +124,9 @@ public sealed class AppConfigTests
             nameof(AppConfig.DubbingMaxSpeed),
             nameof(AppConfig.DubbingAudioProfile),
             nameof(AppConfig.DubbingRefAudioPath),
-            nameof(AppConfig.DubbingStylePrompt)
+            nameof(AppConfig.DubbingStylePrompt),
+            nameof(AppConfig.DubbingPreprocessCinemaRewrite),
+            nameof(AppConfig.DubbingAutoExtractGlossary)
         });
     }
 

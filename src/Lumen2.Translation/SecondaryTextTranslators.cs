@@ -4,11 +4,36 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Encodings.Web;
 using System.Text.RegularExpressions;
 using System.Security.Cryptography;
 using Lumen2.Core.Models;
 
 namespace Lumen2.Translation;
+
+public sealed record VideoGlossaryResult(string Summary, IReadOnlyList<(string Source, string Target, string Note)> Terms)
+{
+    public string ToPromptBlock()
+    {
+        var sb = new StringBuilder();
+        if (!string.IsNullOrWhiteSpace(Summary)) sb.AppendLine("Scene summary: ").AppendLine(Summary.Trim());
+        foreach (var term in Terms)
+        {
+            if (!string.IsNullOrWhiteSpace(term.Source))
+                sb.Append("- ").Append(term.Source.Trim()).Append(" => ").Append(term.Target.Trim()).Append(" (").Append(term.Note.Trim()).AppendLine(")");
+        }
+        return sb.ToString().Trim();
+    }
+}
+
+public sealed record CinemaCueInput(string Text, double SlotSeconds, string? SpeakerId = null);
+
+public interface IAdvancedLlmTextTranslator : ITextTranslator
+{
+    Task<VideoGlossaryResult> ExtractGlossaryAsync(string sampleTranscript, string sourceLanguage, string targetLanguage, string? existingGlossary = null, CancellationToken ct = default);
+    Task<IReadOnlyList<string>> TranslateCinemaBatchAsync(IReadOnlyList<CinemaCueInput> batch, IReadOnlyList<string> priorContext, IReadOnlyList<string> lookaheadContext, string sourceLanguage, string targetLanguage, string? glossaryAndSummary = null, bool enableReflectPass = true, CancellationToken ct = default);
+    Task<string> TrimCueForDurationAsync(string translatedText, double targetSlotSeconds, string targetLanguage, CancellationToken ct = default);
+}
 
 /// <summary>
 /// Free, zero-configuration fast multilingual translator using batched HTTPS requests cleanly cancellable on seek.
@@ -279,7 +304,7 @@ public sealed partial class WebNeuralTextTranslator : ITextTranslator
 /// Context-aware subtitle dialogue translator supporting OpenAI-compatible HTTP endpoints
 /// (OpenAI, DeepSeek, Groq, Ollama, LM Studio) as well as native Gemini REST endpoints.
 /// </summary>
-public sealed partial class LlmDialogueTextTranslator : ITextTranslator
+public sealed partial class LlmDialogueTextTranslator : IAdvancedLlmTextTranslator
 {
     private const long DefaultRateLimitCooldownMs = 65_000L;
     private const long AuthErrorCooldownMs = 5 * 60_000L;
@@ -487,6 +512,82 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
         throw new InvalidOperationException($"LLM response did not return {lines.Count} aligned subtitle lines.");
     }
 
+    public async Task<VideoGlossaryResult> ExtractGlossaryAsync(string sampleTranscript, string sourceLanguage, string targetLanguage, string? existingGlossary = null, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(sampleTranscript)) return new VideoGlossaryResult(string.Empty, []);
+        try
+        {
+            string prompt = $"Extract a compact video-wide scene summary and at most 15 recurring terms, names, relationship/pronoun/register rules for translation from {sourceLanguage} to {targetLanguage}. Preserve rules such as Vietnamese anh/em. Return strict JSON only: {{ \"summary\": \"...\", \"terms\": [{{ \"source\": \"...\", \"target\": \"...\", \"note\": \"...\" }}] }}. Existing glossary, if any: {existingGlossary ?? string.Empty}\nTranscript sample:\n{sampleTranscript}";
+            string raw = await ExecuteWithKeyRotationAsync("You extract translation continuity metadata. Return JSON only.", prompt, ct).ConfigureAwait(false);
+            string json = StripJsonFence(raw);
+            using JsonDocument doc = JsonDocument.Parse(json);
+            string summary = doc.RootElement.TryGetProperty("summary", out JsonElement summaryEl) && summaryEl.ValueKind == JsonValueKind.String ? summaryEl.GetString() ?? string.Empty : string.Empty;
+            var terms = new List<(string Source, string Target, string Note)>();
+            if (doc.RootElement.TryGetProperty("terms", out JsonElement termsEl) && termsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement term in termsEl.EnumerateArray().Take(15))
+                {
+                    string source = term.TryGetProperty("source", out JsonElement s) ? s.GetString() ?? string.Empty : string.Empty;
+                    string target = term.TryGetProperty("target", out JsonElement t) ? t.GetString() ?? string.Empty : string.Empty;
+                    string note = term.TryGetProperty("note", out JsonElement n) ? n.GetString() ?? string.Empty : string.Empty;
+                    if (source.Length > 0) terms.Add((source, target, note));
+                }
+            }
+            return new VideoGlossaryResult(summary, terms);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { return new VideoGlossaryResult(string.Empty, []); }
+    }
+
+    public async Task<IReadOnlyList<string>> TranslateCinemaBatchAsync(IReadOnlyList<CinemaCueInput> batch, IReadOnlyList<string> priorContext, IReadOnlyList<string> lookaheadContext, string sourceLanguage, string targetLanguage, string? glossaryAndSummary = null, bool enableReflectPass = true, CancellationToken ct = default)
+    {
+        if (batch.Count == 0) return [];
+        string system = BuildSystemPrompt(sourceLanguage, targetLanguage, glossaryAndSummary) + " Speak naturally and concisely for cinema dubbing; preserve exact cue count and meaning.";
+        var prompt = new StringBuilder();
+        prompt.AppendLine("<glossary_and_scene>").AppendLine(glossaryAndSummary ?? string.Empty).AppendLine("</glossary_and_scene>");
+        prompt.AppendLine("<previous_content>").AppendLine(string.Join("\n", priorContext)).AppendLine("</previous_content>");
+        prompt.AppendLine("<subsequent_content>").AppendLine(string.Join("\n", lookaheadContext)).AppendLine("</subsequent_content>");
+        prompt.AppendLine("Translate each cue one-for-one:");
+        for (int i = 0; i < batch.Count; i++) prompt.Append('[').Append(i).Append(" | ").Append(batch[i].SlotSeconds.ToString("0.###", CultureInfo.InvariantCulture)).Append("] ").AppendLine(batch[i].Text);
+        string firstRaw = await ExecuteWithKeyRotationAsync(system, prompt.ToString(), ct).ConfigureAwait(false);
+        if (!TryParseNumberedLines(firstRaw, batch.Count, out string[] first)) throw new InvalidOperationException("Cinema translation response was not aligned.");
+        if (!enableReflectPass) return first;
+        try
+        {
+            string reflectPrompt = "Polish these cinema dubbing lines for natural, concise, speakable delivery. Preserve meaning and exact numbered line count.\n" + string.Join("\n", first.Select((line, i) => $"[{i}] {line}"));
+            string reflectedRaw = await ExecuteWithKeyRotationAsync(system, reflectPrompt, ct).ConfigureAwait(false);
+            return TryParseNumberedLines(reflectedRaw, batch.Count, out string[] reflected) ? reflected : first;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { return first; }
+    }
+
+    public async Task<string> TrimCueForDurationAsync(string translatedText, double targetSlotSeconds, string targetLanguage, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(translatedText)) return translatedText;
+        try
+        {
+            string raw = await ExecuteWithKeyRotationAsync("You tighten dubbed dialogue without changing its core meaning.", $"Rewrite this {targetLanguage} line naturally to fit {targetSlotSeconds.ToString("0.###", CultureInfo.InvariantCulture)} seconds. Return only the revised line:\n{translatedText}", ct).ConfigureAwait(false);
+            string result = StripJsonFence(raw).Trim();
+            if (result.StartsWith("[0]", StringComparison.Ordinal) && TryParseNumberedLines(result, 1, out string[] parsed)) result = parsed[0];
+            return !string.IsNullOrWhiteSpace(result) && result.Length <= translatedText.Trim().Length ? result : translatedText;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { return translatedText; }
+    }
+
+    private static string StripJsonFence(string text)
+    {
+        string value = text.Trim();
+        if (value.StartsWith("```", StringComparison.Ordinal))
+        {
+            int newline = value.IndexOf('\n');
+            int end = value.LastIndexOf("```", StringComparison.Ordinal);
+            if (newline >= 0 && end > newline) value = value[(newline + 1)..end].Trim();
+        }
+        return value;
+    }
+
     private async Task<string> ExecuteWithKeyRotationAsync(string systemPrompt, string userPrompt, CancellationToken ct)
     {
         bool isGemini = IsGeminiNativeEndpoint(_endpointUrl);
@@ -594,7 +695,7 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
             }
         };
 
-        string json = JsonSerializer.Serialize(payload);
+        string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
         using var request = new HttpRequestMessage(HttpMethod.Post, _endpointUrl)
         {
             Content = new StringContent(json, Encoding.UTF8, "application/json")
@@ -636,7 +737,7 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
             }
         };
 
-        string json = JsonSerializer.Serialize(payload);
+        string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
         using var request = new HttpRequestMessage(HttpMethod.Post, _endpointUrl)
         {
             Content = new StringContent(json, Encoding.UTF8, "application/json")
@@ -882,7 +983,7 @@ public sealed partial class LlmDialogueTextTranslator : ITextTranslator
 /// <summary>
 /// Caching, fault-tolerant Stage-2 translator coordinating primary LLM/WebNeural backends with zero-overhead line cache.
 /// </summary>
-public sealed class SmartResilientTextTranslator : ITextTranslator
+public sealed class SmartResilientTextTranslator : IAdvancedLlmTextTranslator
 {
     private const int MaxCacheEntries = 8_000;
     private readonly ITextTranslator? _primaryLlm;
@@ -919,6 +1020,48 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
     public string? LastError => Volatile.Read(ref _lastError);
 
     public string? FallbackWarning => Volatile.Read(ref _fallbackWarning);
+
+    private bool PrimaryAvailable =>
+        _primaryLlm is IAdvancedLlmTextTranslator &&
+        _mode is SecondaryTranslationBackend.Auto or SecondaryTranslationBackend.LlmEndpoint &&
+        !(_utcNow().UtcTicks < Volatile.Read(ref _primaryCooldownUntilTicks));
+
+    public async Task<VideoGlossaryResult> ExtractGlossaryAsync(string sampleTranscript, string sourceLanguage, string targetLanguage, string? existingGlossary = null, CancellationToken ct = default)
+    {
+        if (!PrimaryAvailable) return new VideoGlossaryResult(string.Empty, []);
+        try { var result = await ((IAdvancedLlmTextTranslator)_primaryLlm!).ExtractGlossaryAsync(sampleTranscript, sourceLanguage, targetLanguage, existingGlossary, ct).ConfigureAwait(false); Volatile.Write(ref _fallbackWarning, null); return result; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { RecordPrimaryFailure(ex); return new VideoGlossaryResult(string.Empty, []); }
+    }
+
+    public async Task<IReadOnlyList<string>> TranslateCinemaBatchAsync(IReadOnlyList<CinemaCueInput> batch, IReadOnlyList<string> priorContext, IReadOnlyList<string> lookaheadContext, string sourceLanguage, string targetLanguage, string? glossaryAndSummary = null, bool enableReflectPass = true, CancellationToken ct = default)
+    {
+        if (PrimaryAvailable)
+        {
+            try { var result = await ((IAdvancedLlmTextTranslator)_primaryLlm!).TranslateCinemaBatchAsync(batch, priorContext, lookaheadContext, sourceLanguage, targetLanguage, glossaryAndSummary, enableReflectPass, ct).ConfigureAwait(false); Volatile.Write(ref _fallbackWarning, null); return result; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { RecordPrimaryFailure(ex); }
+        }
+        if (_webFallback is not null)
+            return await _webFallback.TranslateBatchAsync(batch.Select(c => c.Text).ToArray(), sourceLanguage, targetLanguage, priorContext, glossaryAndSummary, ct).ConfigureAwait(false);
+        return batch.Select(c => c.Text).ToArray();
+    }
+
+    public async Task<string> TrimCueForDurationAsync(string translatedText, double targetSlotSeconds, string targetLanguage, CancellationToken ct = default)
+    {
+        if (!PrimaryAvailable) return translatedText;
+        try { return await ((IAdvancedLlmTextTranslator)_primaryLlm!).TrimCueForDurationAsync(translatedText, targetSlotSeconds, targetLanguage, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { RecordPrimaryFailure(ex); return translatedText; }
+    }
+
+    private void RecordPrimaryFailure(Exception ex)
+    {
+        Volatile.Write(ref _lastError, ex.Message);
+        int cooldownSeconds = ex.Message.Contains("429", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("quota", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("404", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("401", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("403", StringComparison.OrdinalIgnoreCase) ? 120 : 30;
+        Volatile.Write(ref _primaryCooldownUntilTicks, _utcNow().AddSeconds(cooldownSeconds).UtcTicks);
+        Volatile.Write(ref _fallbackWarning, SummarizeFallbackReason(ex));
+    }
 
     internal static string SummarizeFallbackReason(Exception ex)
     {

@@ -17,7 +17,9 @@ public sealed record VideoDubPreprocessOptions(
     double ChunkDurationSeconds = 20.0,
     double MaxDubSpeed = 1.35,
     double BaseRate = 1.0,
-    bool ResumeExisting = true);
+    bool ResumeExisting = true,
+    bool EnableCinemaRewrite = true,
+    bool AutoExtractGlossary = true);
 
 public sealed record VideoDubPreprocessProgress(
     int StageIndex,
@@ -93,6 +95,29 @@ public sealed class VideoDubPreprocessor
         return merged;
     }
 
+    public static IReadOnlyList<TranslatedCue> MergeShortAdjacentCues(IReadOnlyList<TranslatedCue> cues, double minCueDurationSeconds = 1.2, double maxGapSeconds = 0.35, int maxMergedChars = 110)
+    {
+        ArgumentNullException.ThrowIfNull(cues);
+        var merged = new List<TranslatedCue>(cues.Count);
+        foreach (TranslatedCue cue in cues)
+        {
+            if (merged.Count == 0) { merged.Add(cue); continue; }
+            TranslatedCue previous = merged[^1];
+            bool sentenceBreak = previous.EnglishText.TrimEnd().LastOrDefault() is '.' or '!' or '?' or '。' or '！' or '？';
+            bool canMerge = previous.Duration.TotalSeconds < minCueDurationSeconds &&
+                            cue.Start >= previous.End && (cue.Start - previous.End).TotalSeconds <= maxGapSeconds &&
+                            !sentenceBreak && previous.EnglishText.Length + cue.EnglishText.Length + 1 <= maxMergedChars;
+            if (canMerge)
+            {
+                string text = string.Join(' ', new[] { previous.EnglishText.Trim(), cue.EnglishText.Trim() }.Where(static s => s.Length > 0));
+                string? source = string.Join(' ', new[] { previous.SourceText?.Trim(), cue.SourceText?.Trim() }.Where(static s => !string.IsNullOrWhiteSpace(s)));
+                merged[^1] = previous with { End = cue.End > previous.End ? cue.End : previous.End, EnglishText = text, RawChineseText = source.Length == 0 ? null : source };
+            }
+            else merged.Add(cue);
+        }
+        return merged;
+    }
+
     public async Task<VideoDubPreprocessResult> PreprocessAsync(
         VideoDubPreprocessOptions options,
         Func<TimeSpan, TimeSpan, CancellationToken, Task<IReadOnlyList<TranslatedCue>>> extractChunkCuesAsync,
@@ -140,18 +165,40 @@ public sealed class VideoDubPreprocessor
             cues = StitchCrossChunkCues(raw, options.SourceLanguage, options.TargetLanguage);
         }
 
+        if (existing is null && options.EnableCinemaRewrite) cues = MergeShortAdjacentCues(cues, maxGapSeconds: 0.35);
+        string? glossarySummary = existing?.AutoGlossarySummary;
         bool alreadyTranslated = existing is not null && existing.Cues.All(c => string.IsNullOrWhiteSpace(c.SourceText) || !string.Equals(c.SourceText, c.TranslatedText, StringComparison.Ordinal));
         if (translator is not null && !string.Equals(options.SourceLanguage, options.TargetLanguage, StringComparison.OrdinalIgnoreCase) && !alreadyTranslated)
         {
             var translated = new List<TranslatedCue>(cues.Count);
-            for (int offset = 0; offset < cues.Count; offset += 12)
+            if (options.AutoExtractGlossary && translator is IAdvancedLlmTextTranslator advanced && string.IsNullOrWhiteSpace(glossarySummary))
+            {
+                string sample = BuildEvenTranscriptSample(cues, 6000);
+                VideoGlossaryResult glossary = await advanced.ExtractGlossaryAsync(sample, options.SourceLanguage, options.TargetLanguage, options.GlossaryPrompt, ct).ConfigureAwait(false);
+                glossarySummary = glossary.ToPromptBlock();
+            }
+            for (int offset = 0; offset < cues.Count; offset += translator is IAdvancedLlmTextTranslator ? 10 : 12)
             {
                 ct.ThrowIfCancellationRequested();
-                TranslatedCue[] batch = cues.Skip(offset).Take(12).ToArray();
+                int batchSize = translator is IAdvancedLlmTextTranslator ? 10 : 12;
+                TranslatedCue[] batch = cues.Skip(offset).Take(batchSize).ToArray();
                 string[] lines = batch.Select(c => c.SourceText ?? c.EnglishText).ToArray();
                 string[] context = translated.TakeLast(3).Select(c => c.EnglishText).ToArray();
-                IReadOnlyList<string> output = await translator.TranslateBatchAsync(lines, options.SourceLanguage, options.TargetLanguage, context, options.GlossaryPrompt, ct).ConfigureAwait(false);
-                for (int i = 0; i < batch.Length; i++) translated.Add(batch[i] with { EnglishText = i < output.Count ? output[i] : batch[i].EnglishText, RawChineseText = lines[i] });
+                IReadOnlyList<string> lookahead = cues.Skip(offset + batch.Length).Take(3).Select(c => c.SourceText ?? c.EnglishText).ToArray();
+                IReadOnlyList<string> output = translator is IAdvancedLlmTextTranslator adv
+                    ? await adv.TranslateCinemaBatchAsync(batch.Select(c => new CinemaCueInput(c.SourceText ?? c.EnglishText, c.Duration.TotalSeconds)).ToArray(), context, lookahead, options.SourceLanguage, options.TargetLanguage, string.IsNullOrWhiteSpace(glossarySummary) ? options.GlossaryPrompt : glossarySummary, options.EnableCinemaRewrite, ct).ConfigureAwait(false)
+                    : await translator.TranslateBatchAsync(lines, options.SourceLanguage, options.TargetLanguage, context, options.GlossaryPrompt, ct).ConfigureAwait(false);
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    string text = i < output.Count ? output[i] : batch[i].EnglishText;
+                    if (translator is IAdvancedLlmTextTranslator advancedTranslator && DubDurationEstimator.ExceedsSlotBudget(text, options.TargetLanguage, batch[i].Duration.TotalSeconds, options.MaxDubSpeed))
+                    {
+                        try { text = await advancedTranslator.TrimCueForDurationAsync(text, batch[i].Duration.TotalSeconds, options.TargetLanguage, ct).ConfigureAwait(false); }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                        catch { }
+                    }
+                    translated.Add(batch[i] with { EnglishText = text, RawChineseText = lines[i] });
+                }
                 Report(progress, 3, "Context Translation", Math.Min(100, (offset + batch.Length) * 100.0 / Math.Max(1, cues.Count)), offset + batch.Length, cues.Count, $"Translated {offset + batch.Length}/{cues.Count}");
             }
             cues = translated;
@@ -171,7 +218,7 @@ public sealed class VideoDubPreprocessor
                 keepClip ? prior!.ClipRelativePath : null, keepClip ? prior!.ClipDurationSeconds : 0);
         }).ToArray();
         int synthesized = 0, reused = 0, skipped = 0, completed = 0;
-        SaveManifest(packStore, options, packDir, fingerprint, entries, false);
+        SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary);
         int consecutiveFailures = 0;
         object manifestGate = new();
         async Task ProcessCueAsync(int index)
@@ -214,7 +261,7 @@ public sealed class VideoDubPreprocessor
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         bool abort;
-                        lock (manifestGate) { skipped++; consecutiveFailures++; entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 }; abort = consecutiveFailures >= 5; if (abort) SaveManifest(packStore, options, packDir, fingerprint, entries, false); }
+                        lock (manifestGate) { skipped++; consecutiveFailures++; entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 }; abort = consecutiveFailures >= 5; if (abort) SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary); }
                         Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Skipped cue {index + 1}/{cues.Count} (TTS error)");
                         if (abort) throw new InvalidOperationException($"Dub preprocessing aborted after {consecutiveFailures} consecutive TTS errors: {ex.Message}", ex);
                         return;
@@ -227,7 +274,7 @@ public sealed class VideoDubPreprocessor
                 lock (manifestGate)
                 {
                     completed++;
-                    if (completed % 5 == 0) SaveManifest(packStore, options, packDir, fingerprint, entries, false);
+                    if (completed % 5 == 0) SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary);
                 }
                 Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Processed {index + 1}/{cues.Count}");
             }
@@ -251,10 +298,10 @@ public sealed class VideoDubPreprocessor
         }
         catch (OperationCanceledException)
         {
-            lock (manifestGate) SaveManifest(packStore, options, packDir, fingerprint, entries, false);
+            lock (manifestGate) SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary);
             throw;
         }
-        DubPackManifest manifest = BuildManifest(options, fingerprint, entries, true);
+        DubPackManifest manifest = BuildManifest(options, fingerprint, entries, true, glossarySummary);
         packStore.SaveManifestAtomic(packDir, manifest);
         return new VideoDubPreprocessResult(packDir, manifest, synthesized, reused, skipped);
     }
@@ -289,11 +336,26 @@ public sealed class VideoDubPreprocessor
         finally { try { File.Delete(tempWav); } catch (IOException) { } }
     }
 
-    private static void SaveManifest(DubPackStore store, VideoDubPreprocessOptions options, string dir, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed) => store.SaveManifestAtomic(dir, BuildManifest(options, fingerprint, entries, completed));
-    private static DubPackManifest BuildManifest(VideoDubPreprocessOptions options, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed)
+    private static void SaveManifest(DubPackStore store, VideoDubPreprocessOptions options, string dir, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed, string? glossarySummary = null) => store.SaveManifestAtomic(dir, BuildManifest(options, fingerprint, entries, completed, glossarySummary));
+    private static DubPackManifest BuildManifest(VideoDubPreprocessOptions options, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed, string? glossarySummary = null)
     {
         long length = 0; try { length = new FileInfo(options.MediaPath).Length; } catch { }
-        return new DubPackManifest(DubPackStore.CurrentSchemaVersion, fingerprint, Path.GetFileName(options.MediaPath), length, options.Duration.TotalSeconds, options.SourceLanguage, options.TargetLanguage, options.BackendName, options.VoiceId ?? string.Empty, options.ReferenceAudioPath ?? string.Empty, completed, DateTimeOffset.UtcNow, entries);
+        return new DubPackManifest(DubPackStore.CurrentSchemaVersion, fingerprint, Path.GetFileName(options.MediaPath), length, options.Duration.TotalSeconds, options.SourceLanguage, options.TargetLanguage, options.BackendName, options.VoiceId ?? string.Empty, options.ReferenceAudioPath ?? string.Empty, completed, DateTimeOffset.UtcNow, entries, glossarySummary);
+    }
+    private static string BuildEvenTranscriptSample(IReadOnlyList<TranslatedCue> cues, int maxChars)
+    {
+        if (cues.Count == 0) return string.Empty;
+        int stride = Math.Max(1, (int)Math.Ceiling(cues.Count / 80.0));
+        var parts = new List<string>();
+        int length = 0;
+        for (int i = 0; i < cues.Count && length < maxChars; i += stride)
+        {
+            string line = (cues[i].SourceText ?? cues[i].EnglishText).Trim();
+            if (line.Length == 0) continue;
+            int take = Math.Min(line.Length, maxChars - length);
+            parts.Add(line[..take]); length += take + 1;
+        }
+        return string.Join("\n", parts);
     }
     private static void Report(IProgress<VideoDubPreprocessProgress>? progress, int stage, string name, double percent, int done, int total, string text) => progress?.Report(new VideoDubPreprocessProgress(stage, 4, name, Math.Clamp(percent, 0, 100), done, total, text));
     private static bool SemanticEqual(string? left, string? right) => !string.IsNullOrWhiteSpace(left) && !string.IsNullOrWhiteSpace(right) && string.Equals(string.Join(' ', left.Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), string.Join(' ', right.Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), StringComparison.OrdinalIgnoreCase);
