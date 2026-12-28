@@ -131,6 +131,10 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private IDubAudioPlayer? _dubAudioPlayer;
     private DubbingClipCache? _dubClipCache;
     private string _activeDubbingBackend = string.Empty;
+    private string? _dubbingFallbackNote;
+    private bool _vocalSeparatorAvailable;
+    private bool _acousticDiarizerAvailable;
+    private AppConfig? _lastPipelineConfig;
     private string _dubbingBadgeText = "Off";
     private string _dubbingBadgeTooltip = "Live dubbing is off.";
     private readonly Dictionary<string, AudioPreflightProfile> _audioPreflightCache = new(StringComparer.OrdinalIgnoreCase);
@@ -217,10 +221,16 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _folderPicker = folderPickerOverride ?? DefaultOpenFolderDialog;
         _filePicker = filePickerOverride ?? DefaultOpenFileDialog;
         _uiDispatch = uiDispatch;
+        PipelineLog = new PipelineEventLog(secretProvider: () =>
+        {
+            var snapshot = _configService.GetSnapshot();
+            return new[] { snapshot.TranslationLlmKey, snapshot.DubbingOpenAiCompatApiKey };
+        });
 
         WireSubViewModels();
         _configService.ConfigChanged += OnConfigChanged;
         ApplyDubbingConfig(_configService.GetSnapshot());
+        RefreshPipelineStatus();
 
         if (_uiDispatch is null &&
             Application.Current?.Dispatcher is { HasShutdownStarted: false, HasShutdownFinished: false } appDispatcher &&
@@ -338,6 +348,35 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Shared ConfigService singleton exposed for window bounds persistence.</summary>
     public ConfigService ConfigService => _configService;
+
+    public PipelineEventLog PipelineLog { get; }
+
+    public PipelineStatusSnapshot PipelineStatus { get; private set; } = new(
+        new PipelineCardStatus("input", "Input", PipelineCardHealth.Off, "Off", "Disabled"),
+        new PipelineCardStatus("translator", "Translator", PipelineCardHealth.Off, "Off", "Disabled"),
+        new PipelineCardStatus("dub-tts", "Dub TTS", PipelineCardHealth.Off, "Off", "Disabled"),
+        new PipelineCardStatus("studio-addons", "Studio Add-ons", PipelineCardHealth.Off, "Off", "Disabled"),
+        new PipelineCardStatus("audio-mix", "Audio Mix", PipelineCardHealth.Off, "Off", "Disabled"),
+        DateTimeOffset.UtcNow);
+
+    public string StudioPillText => PipelineStatus.CompactSummary;
+    public PipelineCardHealth StudioPillHealth => PipelineStatus.OverallHealth;
+    public string DubbingFallbackNote => _dubbingFallbackNote ?? string.Empty;
+
+    public void RecordStudioEvent(string stage, string severity, string message) => PipelineLog.Add(stage, severity, message);
+
+    public void RefreshPipelineStatus()
+    {
+        var cfg = _configService.GetSnapshot();
+        PipelineStatus = PipelineStatusBuilder.Build(cfg, IsLiveTranslationEnabled, LiveTranslationStatusText, LiveTranslationErrorTooltip,
+            _secondaryTranslationWarning, IsLiveDubbingEnabled, _activeDubbingBackend, _dubbingFallbackNote,
+            _dubbingCoordinator?.GetDiagnosticsSnapshot() ?? default, _vocalSeparatorAvailable, _acousticDiarizerAvailable,
+            _activeAudioPreflight?.IsNearClipping == true, IsPreprocessingDub ? DubPreprocessStatusText : string.Empty);
+        OnPropertyChanged(nameof(PipelineStatus));
+        OnPropertyChanged(nameof(StudioPillText));
+        OnPropertyChanged(nameof(StudioPillHealth));
+        OnPropertyChanged(nameof(DubbingFallbackNote));
+    }
 
     /// <summary>Playback state and libmpv coordinator.</summary>
     public PlaybackViewModel Playback { get; }
@@ -682,7 +721,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         get => _isLiveTranslationEnabled;
         private set
         {
-            if (SetField(ref _isLiveTranslationEnabled, value)) OnPropertyChanged(nameof(ShowTimelineReadinessBar));
+            if (SetField(ref _isLiveTranslationEnabled, value)) { OnPropertyChanged(nameof(ShowTimelineReadinessBar)); RefreshPipelineStatus(); }
         }
     }
 
@@ -769,7 +808,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         get => _isLiveDubbingEnabled;
         private set
         {
-            if (SetField(ref _isLiveDubbingEnabled, value)) OnPropertyChanged(nameof(ShowTimelineReadinessBar));
+            if (SetField(ref _isLiveDubbingEnabled, value)) { OnPropertyChanged(nameof(ShowTimelineReadinessBar)); RefreshPipelineStatus(); }
         }
     }
 
@@ -936,6 +975,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         CancellationToken token = _dubPreprocessCts.Token;
         IsPreprocessingDub = true;
         DubPreprocessProgressPercent = 0;
+        RecordStudioEvent("PreProcess", "info", "Pre-process started");
+        RefreshPipelineStatus();
         IDubbingTtsProvider? provider = null;
         IOcrChunkExtractor? ocr = null;
         ITextTranslator? translator = null;
@@ -956,14 +997,15 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                 if (duration <= TimeSpan.Zero) { UiDispatcher.Post(_uiDispatch, () => ShowOsd("Unable to determine video duration")); return; }
             (ocr, translator) = await PreprocessVideoCoreAsync(mediaPath, duration, cfg, provider, token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { UiDispatcher.Post(_uiDispatch, () => ShowOsd("Dub preprocessing cancelled")); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { RecordStudioEvent("PreProcess", "info", "Pre-process cancelled"); UiDispatcher.Post(_uiDispatch, () => ShowOsd("Dub preprocessing cancelled")); }
         catch (Exception ex) { UiDispatcher.Post(_uiDispatch, () => { DubPreprocessStatusText = $"Preprocessing failed: {ex.Message}"; ShowOsd("Dub preprocessing failed"); }); }
         finally
         {
             if (translator is not null) await translator.DisposeAsync().ConfigureAwait(false);
             if (ocr is not null) await ocr.DisposeAsync().ConfigureAwait(false);
             if (ownsProvider && provider is not null) await provider.DisposeAsync().ConfigureAwait(false);
-            UiDispatcher.Post(_uiDispatch, () => IsPreprocessingDub = false);
+            RecordStudioEvent("PreProcess", "info", "Pre-process complete");
+            UiDispatcher.Post(_uiDispatch, () => { IsPreprocessingDub = false; RefreshPipelineStatus(); });
         }
     }
 
@@ -2648,11 +2690,21 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return;
         }
 
+        if (_lastPipelineConfig is not null)
+        {
+            if (!string.Equals(_lastPipelineConfig.DubbingBackend, cfg.DubbingBackend, StringComparison.OrdinalIgnoreCase))
+                RecordStudioEvent("Config", "info", $"Dubbing backend changed to {cfg.DubbingBackend}");
+            if (_lastPipelineConfig.TranslationInputMode != cfg.TranslationInputMode)
+                RecordStudioEvent("Config", "info", $"Translation input mode changed to {cfg.TranslationInputMode}");
+        }
+        _lastPipelineConfig = cfg.Clone();
+
         OnPropertyChanged(nameof(LiveTranslationShortPair));
         OnPropertyChanged(nameof(LiveTranslationButtonLabel));
         OnPropertyChanged(nameof(DubbingVolumePercent));
         OnPropertyChanged(nameof(DubbingDuckLevelPercent));
         ApplyDubbingConfig(cfg);
+        RefreshPipelineStatus();
         if (_translationSession is null)
         {
             if ((IsLiveTranslationEnabled || _stickyTranslationIntent) &&
@@ -3010,8 +3062,16 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             _dubbingCoordinator?.UpdateCues(cues);
     }
 
+    private void RefreshAddonAvailability(AppConfig cfg)
+    {
+        // These are file/configuration checks only; subprocess diagnostics remain background work.
+        _vocalSeparatorAvailable = ExternalVocalSeparator.CreateDefault(cfg.DubbingVocalSeparatorPath) is not null;
+        _acousticDiarizerAvailable = new SpeakerDiarizationService().IsAcousticAvailable;
+    }
+
     private void ApplyDubbingConfig(AppConfig cfg)
     {
+        RefreshAddonAvailability(cfg);
         if (_dubbingCoordinator is not null &&
             !string.Equals(_activeDubbingBackend, cfg.DubbingBackend, StringComparison.OrdinalIgnoreCase))
         {
@@ -3045,7 +3105,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     {
         if (_dubbingCoordinator is not null) return;
         _dubbingProvider = CreateDubbingProvider(cfg, out var fallbackNote);
-        if (!string.IsNullOrWhiteSpace(fallbackNote)) StatusText = fallbackNote;
+        _dubbingFallbackNote = fallbackNote;
+        if (!string.IsNullOrWhiteSpace(fallbackNote)) { StatusText = fallbackNote; RecordStudioEvent("DubTTS", "warn", fallbackNote); }
 
         _activeDubbingBackend = _dubbingProvider.BackendName;
         var dubAudioPlayer = new DubAudioPlayer();
@@ -3057,6 +3118,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _dubbingCoordinator.OnMuteChanged(Playback.IsMuted);
         _dubbingCoordinator.DiagnosticMessage += message => StatusText = message;
         _dubbingCoordinator.DiagnosticsChanged += OnDubbingDiagnosticsChanged;
+        RefreshPipelineStatus();
         _dubbingCoordinator.ReadinessChanged += OnDubbingReadinessChanged;
         StartAudioPreflightIfNeeded();
     }
@@ -3067,6 +3129,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         {
             DubbingBadgeText = FormatDubbingBadgeText(snapshot);
             DubbingBadgeTooltip = FormatDubbingBadgeTooltip(snapshot, _dubClipCache, _activeAudioPreflight);
+            if (string.Equals(snapshot.State, "Error", StringComparison.OrdinalIgnoreCase)) RecordStudioEvent("DubTTS", "error", snapshot.LastError ?? "Dubbing error");
+            RefreshPipelineStatus();
         });
     }
 
@@ -3179,7 +3243,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return new EdgeWsTtsProvider();
         }
         if (cfg.DubbingBackend == "GeminiTts" && provider.IsAvailable)
-            provider = new ResilientDubbingTtsProvider(provider, new EdgeWsTtsProvider(), msg => StatusText = msg);
+            provider = new ResilientDubbingTtsProvider(provider, new EdgeWsTtsProvider(), msg => { _dubbingFallbackNote = msg; RecordStudioEvent("DubTTS", "warn", msg); StatusText = msg; RefreshPipelineStatus(); });
         if (cfg.DubbingBackend == "VoxCpm2Local" && provider.IsAvailable)
             fallbackNote = "VoxCPM2 loads models per cue (~2.5 GB RAM + GPU); Pre-process is recommended over live playback.";
         if (provider.IsAvailable) return provider;
@@ -3261,6 +3325,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         UiDispatcher.Post(_uiDispatch, () =>
         {
             _secondaryTranslationWarning = warning;
+            if (!string.IsNullOrWhiteSpace(warning)) RecordStudioEvent("Translator", "warn", warning);
+            RefreshPipelineStatus();
             OnPropertyChanged(nameof(LiveTranslationBadgeTooltip));
             if (IsLiveTranslationEnabled && _translationSession is not null)
             {
@@ -3468,8 +3534,10 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _dubbingProvider = null;
         _dubClipCache = null;
         _activeDubbingBackend = string.Empty;
+        _dubbingFallbackNote = null;
         DubbingBadgeText = "Off";
         DubbingBadgeTooltip = "Live dubbing is off.";
+        RefreshPipelineStatus();
     }
 
     private void ClearDubReadiness()
