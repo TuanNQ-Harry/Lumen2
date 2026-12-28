@@ -269,6 +269,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ToggleMiniPlayerCommand = new RelayCommand(() => IsMiniPlayer = !IsMiniPlayer);
         ToggleLiveTranslationCommand = new RelayCommand(() => _ = ToggleLiveTranslationAsync());
         ToggleLiveDubbingCommand = new RelayCommand(ToggleLiveDubbing);
+        OpenSubDubStudioCommand = new RelayCommand(() => SubDubStudioRequested?.Invoke());
         SetDubbingDuckPresetCommand = new RelayCommand(parameter =>
         {
             if (int.TryParse(parameter?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int preset))
@@ -320,6 +321,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Raised when the user opens Settings.</summary>
     public event Action? SettingsRequested;
 
+    /// <summary>Raised when the user requests the non-modal Sub &amp; Dub Studio window.</summary>
+    public event Action? SubDubStudioRequested;
+
     /// <summary>Raised when the user requests the keyboard shortcuts reference dialog.</summary>
     public event Action? ShortcutsRequested;
 
@@ -361,9 +365,18 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     public string StudioPillText => PipelineStatus.CompactSummary;
     public PipelineCardHealth StudioPillHealth => PipelineStatus.OverallHealth;
+    public string StudioPillColorHex => HealthColor(StudioPillHealth);
     public string DubbingFallbackNote => _dubbingFallbackNote ?? string.Empty;
 
     public void RecordStudioEvent(string stage, string severity, string message) => PipelineLog.Add(stage, severity, message);
+
+    private static string HealthColor(PipelineCardHealth health) => health switch
+    {
+        PipelineCardHealth.Ok => "#FF22C55E",
+        PipelineCardHealth.Fallback => "#FFF59E0B",
+        PipelineCardHealth.Error => "#FFEF4444",
+        _ => "#FF64748B"
+    };
 
     public void RefreshPipelineStatus()
     {
@@ -375,6 +388,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         OnPropertyChanged(nameof(PipelineStatus));
         OnPropertyChanged(nameof(StudioPillText));
         OnPropertyChanged(nameof(StudioPillHealth));
+        OnPropertyChanged(nameof(StudioPillColorHex));
         OnPropertyChanged(nameof(DubbingFallbackNote));
     }
 
@@ -491,6 +505,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Opens Settings window.</summary>
     public ICommand OpenSettingsCommand { get; }
+
+    /// <summary>Opens the shared non-modal Sub &amp; Dub Studio window.</summary>
+    public ICommand OpenSubDubStudioCommand { get; }
 
     /// <summary>Opens Media Info dialog for the active item.</summary>
     public ICommand ShowMediaInfoCommand { get; }

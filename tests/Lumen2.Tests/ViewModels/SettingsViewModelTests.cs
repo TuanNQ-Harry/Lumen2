@@ -13,6 +13,33 @@ namespace Lumen2.Tests.ViewModels;
 public sealed class SettingsViewModelTests
 {
     [Fact]
+    public void OpenSubDubStudioCommand_InvokesCallbackAndReflectsPipelineSnapshot()
+    {
+        using var scope = new TempTestScope();
+        var configService = new ConfigService(Path.Combine(scope.RootDir, "config.json"));
+        var modelManager = new WhisperModelManager(scope.CreateSubDir("models"));
+        var snapshot = new PipelineStatusSnapshot(
+            new PipelineCardStatus("input", "Input", PipelineCardHealth.Ok, "SpeechWhisper", "Vulkan"),
+            new PipelineCardStatus("translator", "Translator", PipelineCardHealth.Ok, "WebNeural", "EN → VI"),
+            new PipelineCardStatus("dub-tts", "Dub TTS", PipelineCardHealth.Off, "Off", "Disabled"),
+            new PipelineCardStatus("studio-addons", "Studio Add-ons", PipelineCardHealth.Off, "Off", "Disabled"),
+            new PipelineCardStatus("audio-mix", "Audio Mix", PipelineCardHealth.Off, "Off", "Disabled"),
+            DateTimeOffset.UtcNow);
+        int openCalls = 0;
+
+        using var vm = new SettingsViewModel(
+            configService,
+            modelManager,
+            pipelineStatusProvider: () => snapshot,
+            openStudioAction: () => openCalls++);
+
+        vm.SubDubSummaryText.Should().Be(snapshot.CompactSummary);
+        vm.SubDubSummaryHealthColorHex.Should().Be("#FF22C55E");
+        vm.OpenSubDubStudioCommand.Execute(null);
+        openCalls.Should().Be(1);
+    }
+
+    [Fact]
     public void FavoriteSlots_HaveOneThroughNineNumpadLabels()
     {
         using var scope = new TempTestScope();

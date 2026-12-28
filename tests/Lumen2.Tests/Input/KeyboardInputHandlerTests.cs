@@ -10,6 +10,25 @@ namespace Lumen2.Tests.Input;
 public sealed class KeyboardInputHandlerTests
 {
     [Fact]
+    public async Task HandleKey_CtrlShiftD_RaisesSubDubStudioRequested()
+    {
+        using var scope = new TempTestScope();
+        var (mainVm, _, _, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+        await using (mainVm)
+        await using (store)
+        {
+            int requests = 0;
+            mainVm.SubDubStudioRequested += () => requests++;
+            var handler = new KeyboardInputHandler(mainVm);
+
+            handler.HandleKey(Key.D, ModifierKeys.Control | ModifierKeys.Shift).Should().BeTrue();
+            requests.Should().Be(1);
+            handler.HandleKey(Key.D, ModifierKeys.Control).Should().BeFalse();
+            requests.Should().Be(1);
+        }
+    }
+
+    [Fact]
     public async Task HandleKey_T_TogglesLiveTranslation_UnlessTextBoxFocused()
     {
         using var scope = new TempTestScope();

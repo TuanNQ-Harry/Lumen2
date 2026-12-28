@@ -63,6 +63,12 @@ public sealed class KeyboardInputHandler
 
         if (modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
         {
+            if (key == Key.D)
+            {
+                _vm.OpenSubDubStudioCommand.Execute(null);
+                return true;
+            }
+
             if (key == Key.O)
             {
                 _vm.OpenFileCommand.Execute(null);

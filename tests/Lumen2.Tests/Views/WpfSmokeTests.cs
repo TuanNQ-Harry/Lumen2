@@ -66,6 +66,39 @@ public sealed class WpfSmokeTests
     }
 
     [Fact]
+    public void SettingsAndSubDubStudioWindows_InstantiateAndLayoutCleanlyOnSta()
+    {
+        TestFixtureFactory.RunOnSta(() =>
+        {
+            using var scope = new TempTestScope();
+            var (mainVm, _, _, _, store) = TestFixtureFactory.CreateMainViewModelGraph(scope);
+            var modelManager = new WhisperModelManager(scope.CreateSubDir("models"));
+            using var settingsVm = new SettingsViewModel(
+                mainVm.ConfigService,
+                modelManager,
+                pipelineStatusProvider: () => mainVm.PipelineStatus,
+                openStudioAction: () => { });
+            var settingsWindow = new SettingsWindow(settingsVm);
+            var studioVm = new SubDubStudioViewModel(mainVm.ConfigService, mainVm, modelManager);
+            var studioWindow = new SubDubStudioWindow(studioVm);
+
+            settingsWindow.Measure(new Size(760, 760));
+            settingsWindow.Arrange(new Rect(0, 0, 760, 760));
+            settingsWindow.UpdateLayout();
+            studioWindow.Measure(new Size(1120, 760));
+            studioWindow.Arrange(new Rect(0, 0, 1120, 760));
+            studioWindow.UpdateLayout();
+
+            settingsWindow.Content.Should().NotBeNull();
+            studioWindow.Content.Should().NotBeNull();
+            settingsWindow.Close();
+            studioWindow.Close();
+            mainVm.Dispose();
+            store.Dispose();
+        });
+    }
+
+    [Fact]
     public void MainWindow_InstantiatesCleanlyOnStaThreadWithoutCrashing()
     {
         TestFixtureFactory.RunOnSta(() =>

@@ -15,6 +15,10 @@
         PreviewKeyDown="Window_PreviewKeyDown"
         Closing="Window_Closing">
 
+    <Window.Resources>
+        <conv:HexBrushConverter x:Key="HexBrushConverter" />
+    </Window.Resources>
+
     <Grid>
         <Grid.Resources>
             <conv:SortModeLabelConverter x:Key="SortModeLabelConverter" />
@@ -854,6 +858,21 @@
                                 ToolTip="One-click Live Dubbing to Vietnamese (sets target VI and starts translation + dubbing)"
                                 Padding="7,4"
                                 Margin="0,0,6,0" />
+
+                        <Button Command="{Binding OpenSubDubStudioCommand}"
+                                ToolTip="Open Sub &amp; Dub Studio (Ctrl+Shift+D)"
+                                Padding="8,4"
+                                Margin="0,0,6,0">
+                            <StackPanel Orientation="Horizontal">
+                                <Ellipse Width="8"
+                                         Height="8"
+                                         Margin="0,0,6,0"
+                                         VerticalAlignment="Center"
+                                         Fill="{Binding StudioPillColorHex, Converter={StaticResource HexBrushConverter}}" />
+                                <TextBlock Text="Studio • " FontSize="12" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding StudioPillText}" FontSize="12" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
 
                         <Border Background="{StaticResource BgTertiaryBrush}"
                                 BorderBrush="{StaticResource BorderSubtleBrush}"

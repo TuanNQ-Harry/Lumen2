@@ -61,6 +61,7 @@
                         <TextBlock Text="Live Translation" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="0,0,0,8" />
                         <UniformGrid Columns="2">
                             <TextBlock Text="T — Toggle Live Translation" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
+                        <TextBlock Text="Ctrl+Shift+D — Open Sub &amp; Dub Studio" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
                             <TextBlock Text="Shift+T — Toggle Top / Bottom Position" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
                             <TextBlock Text="Alt+Left / Alt+Right — Subtitle Timing &#x00B1;0.2s" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />
                             <TextBlock Text="Alt+Up / Alt+Down — Vertical Margin &#x00B1;20px" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,3" />

@@ -20,6 +20,7 @@
             <conv:MediaTypeGlyphConverter x:Key="MediaTypeGlyphConverter" />
             <conv:TimeFormatConverter x:Key="TimeFormatConverter" />
             <conv:WatchProgressWidthConverter x:Key="WatchProgressWidthConverter" />
+            <conv:HexBrushConverter x:Key="HexBrushConverter" />
         </ResourceDictionary>
     </Application.Resources>
 </Application>

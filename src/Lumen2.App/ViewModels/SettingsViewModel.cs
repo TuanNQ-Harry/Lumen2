@@ -106,6 +106,8 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private readonly Func<AssociationStatusSummary> _getAssociationStatus;
     private readonly Func<AssociationStatusSummary> _registerDefaultApps;
     private readonly Func<string, string, string?, string, CancellationToken, Task<string>> _testLlmFunc;
+    private readonly Func<PipelineStatusSnapshot>? _pipelineStatusProvider;
+    private readonly Action? _openStudioAction;
     private CancellationTokenSource? _downloadCts;
     private CancellationTokenSource? _llmTestCts;
     private DubAudioPlayer? _previewPlayer;
@@ -189,7 +191,9 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         Func<AssociationStatusSummary>? getAssociationStatus = null,
         Func<AssociationStatusSummary>? registerDefaultApps = null,
         OcrModelManager? ocrModelManager = null,
-        Func<string, string, string?, string, CancellationToken, Task<string>>? testLlmFunc = null)
+        Func<string, string, string?, string, CancellationToken, Task<string>>? testLlmFunc = null,
+        Func<PipelineStatusSnapshot>? pipelineStatusProvider = null,
+        Action? openStudioAction = null)
     {
         ArgumentNullException.ThrowIfNull(configService);
         ArgumentNullException.ThrowIfNull(modelManager);
@@ -202,6 +206,8 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         _getAssociationStatus = getAssociationStatus ?? FileAssociationHelper.GetAssociationStatus;
         _registerDefaultApps = registerDefaultApps ?? (() => FileAssociationHelper.RegisterAndOpenDefaultApps());
         _testLlmFunc = testLlmFunc ?? DefaultTestLlmAsync;
+        _pipelineStatusProvider = pipelineStatusProvider;
+        _openStudioAction = openStudioAction;
 
         GpuAdapters.Add("Auto");
         if (gpuService is not null)
@@ -233,6 +239,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         TestLlmCommand = new RelayCommand(ExecuteTestLlm, () => !IsTestingLlm);
         TestVoiceCommand = new RelayCommand(() => _ = ExecuteTestVoiceAsync());
         RefreshOpenAiCompatVoicesCommand = new RelayCommand(() => _ = ExecuteRefreshOpenAiCompatVoicesAsync());
+        OpenSubDubStudioCommand = new RelayCommand(() => _openStudioAction?.Invoke());
         ResetSubVerticalPositionCommand = new RelayCommand(() => SubVerticalPositionPercent = 0);
         SetDefaultMediaAppCommand = new RelayCommand(ExecuteSetDefaultMediaApp);
         SaveCommand = new RelayCommand(() =>
@@ -336,6 +343,23 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
 
     /// <summary>Saves settings and requests dialog closure.</summary>
     public ICommand SaveCommand { get; }
+
+    /// <summary>Opens the shared non-modal Sub &amp; Dub Studio surface.</summary>
+    public ICommand OpenSubDubStudioCommand { get; }
+
+    /// <summary>Compact live summary of the shared Sub &amp; Dub Studio pipeline.</summary>
+    public string SubDubSummaryText => _pipelineStatusProvider?.Invoke().CompactSummary ?? "OFF";
+
+    /// <summary>ARGB color for the shared Sub &amp; Dub Studio status indicator.</summary>
+    public string SubDubSummaryHealthColorHex => HealthColor(_pipelineStatusProvider?.Invoke().OverallHealth ?? PipelineCardHealth.Off);
+
+    private static string HealthColor(PipelineCardHealth health) => health switch
+    {
+        PipelineCardHealth.Ok => "#FF22C55E",
+        PipelineCardHealth.Fallback => "#FFF59E0B",
+        PipelineCardHealth.Error => "#FFEF4444",
+        _ => "#FF64748B"
+    };
 
     /// <summary>Human-readable summary of HKCU file association coverage.</summary>
     public string DefaultAppStatusText
