@@ -240,7 +240,7 @@ public sealed class VideoDubPreprocessor
             if (acousticAssignments.Count == cues.Count)
                 references = await new SpeakerReferenceExtractor().ExtractReferencesAsync(options.MediaPath, Path.Combine(packDir, "refs"), cues, acousticAssignments, ct).ConfigureAwait(false);
         }
-        string extension = options.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" ? ".wav" : ".mp3";
+            string extension = options.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" or "OpenAiCompat" ? ".wav" : ".mp3";
         string clipsDir = Path.Combine(packDir, "clips");
         Directory.CreateDirectory(clipsDir);
         var entries = cues.Select((cue, index) =>

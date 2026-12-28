@@ -33,4 +33,19 @@ public sealed class VietnameseSpeechNormalizerTests
     {
         VietnameseSpeechNormalizer.NormalizeForSpeech(" \t\r\n ").Should().BeEmpty();
     }
+
+    [Fact]
+    public void RemovesBracketedDirectionsAndExpandsCurrenciesAndUnits()
+    {
+        string actual = VietnameseSpeechNormalizer.NormalizeForSpeech("Xin chào (cười)（thở dài）[music], $50, 100 USD, 50000 VND, 50000đ, 10km, 25°C, 14:30.");
+
+        actual.Should().Be("Xin chào, 50 đô la, 100 đô la Mỹ, 50000 đồng, 50000 đồng, 10 ki lô mét, 25 độ C, 14 giờ 30.");
+    }
+
+    [Fact]
+    public void KeepsNormalVietnameseTextUntouched()
+    {
+        VietnameseSpeechNormalizer.NormalizeForSpeech("Tôi yêu tiếng Việt và những dấu sắc, huyền, hỏi, ngã, nặng.")
+            .Should().Contain("Tôi yêu tiếng Việt");
+    }
 }

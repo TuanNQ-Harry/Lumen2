@@ -57,6 +57,11 @@ public sealed class AppConfigTests
         config.DubbingEnableVocalSeparation.Should().BeTrue();
         config.DubbingVocalSeparatorPath.Should().BeEmpty();
         config.DubbingUseSeparatedBgmInPlayer.Should().BeTrue();
+        config.DubbingEnableSpeakerDiarization.Should().BeTrue();
+        config.DubbingEnablePerSpeakerCloning.Should().BeFalse();
+        config.DubbingOpenAiCompatEndpoint.Should().Be("http://127.0.0.1:17493/v1");
+        config.DubbingOpenAiCompatModel.Should().Be("tts-1");
+        config.DubbingOpenAiCompatApiKey.Should().BeEmpty();
     }
 
     [Fact]
@@ -132,7 +137,12 @@ public sealed class AppConfigTests
             nameof(AppConfig.DubbingAutoExtractGlossary),
             nameof(AppConfig.DubbingEnableVocalSeparation),
             nameof(AppConfig.DubbingVocalSeparatorPath),
-            nameof(AppConfig.DubbingUseSeparatedBgmInPlayer)
+            nameof(AppConfig.DubbingUseSeparatedBgmInPlayer),
+            nameof(AppConfig.DubbingEnableSpeakerDiarization),
+            nameof(AppConfig.DubbingEnablePerSpeakerCloning),
+            nameof(AppConfig.DubbingOpenAiCompatEndpoint),
+            nameof(AppConfig.DubbingOpenAiCompatModel),
+            nameof(AppConfig.DubbingOpenAiCompatApiKey)
         });
     }
 
@@ -163,6 +173,11 @@ public sealed class AppConfigTests
             DubbingEnableVocalSeparation = false,
             DubbingVocalSeparatorPath = @" C:\tools\UVR_CLI.exe ",
             DubbingUseSeparatedBgmInPlayer = false
+            ,DubbingEnableSpeakerDiarization = false,
+            DubbingEnablePerSpeakerCloning = true,
+            DubbingOpenAiCompatEndpoint = " http://localhost:17493/v1 ",
+            DubbingOpenAiCompatModel = " voice-model ",
+            DubbingOpenAiCompatApiKey = " secret "
         };
 
         var clone = original.Clone();
@@ -192,5 +207,10 @@ public sealed class AppConfigTests
         clone.DubbingEnableVocalSeparation.Should().BeFalse();
         clone.DubbingVocalSeparatorPath.Should().Be(@" C:\tools\UVR_CLI.exe ");
         clone.DubbingUseSeparatedBgmInPlayer.Should().BeFalse();
+        clone.DubbingEnableSpeakerDiarization.Should().BeFalse();
+        clone.DubbingEnablePerSpeakerCloning.Should().BeTrue();
+        clone.DubbingOpenAiCompatEndpoint.Should().Be(" http://localhost:17493/v1 ");
+        clone.DubbingOpenAiCompatModel.Should().Be(" voice-model ");
+        clone.DubbingOpenAiCompatApiKey.Should().Be(" secret ");
     }
 }

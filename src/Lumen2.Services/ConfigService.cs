@@ -172,7 +172,7 @@ public sealed class ConfigService
 
         clone.DubbingOutputMode = clone.DubbingOutputMode is "SubtitlesOnly" or "DubbingOnly" or "DubbingAndSubtitles"
             ? clone.DubbingOutputMode : "DubbingAndSubtitles";
-        clone.DubbingBackend = clone.DubbingBackend is "EdgeWs" or "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts"
+        clone.DubbingBackend = clone.DubbingBackend is "EdgeWs" or "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" or "OpenAiCompat"
             ? clone.DubbingBackend : "EdgeWs";
         clone.DubbingVoiceId = clone.DubbingVoiceId?.Trim() ?? string.Empty;
         clone.DubbingDuckLevelPercent = Math.Clamp(clone.DubbingDuckLevelPercent, 0, 100);
@@ -183,6 +183,11 @@ public sealed class ConfigService
         clone.DubbingRefAudioPath = clone.DubbingRefAudioPath?.Trim() ?? string.Empty;
         clone.DubbingStylePrompt = clone.DubbingStylePrompt?.Trim() ?? string.Empty;
         clone.DubbingVocalSeparatorPath = clone.DubbingVocalSeparatorPath?.Trim() ?? string.Empty;
+        clone.DubbingOpenAiCompatEndpoint = string.IsNullOrWhiteSpace(clone.DubbingOpenAiCompatEndpoint)
+            ? "http://127.0.0.1:17493/v1" : clone.DubbingOpenAiCompatEndpoint.Trim();
+        clone.DubbingOpenAiCompatModel = string.IsNullOrWhiteSpace(clone.DubbingOpenAiCompatModel)
+            ? "tts-1" : clone.DubbingOpenAiCompatModel.Trim();
+        clone.DubbingOpenAiCompatApiKey = clone.DubbingOpenAiCompatApiKey?.Trim() ?? string.Empty;
 
         return clone;
     }

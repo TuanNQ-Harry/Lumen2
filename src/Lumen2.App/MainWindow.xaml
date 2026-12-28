@@ -679,6 +679,15 @@
                                                    FontSize="11"
                                                    Margin="0,1,8,0"
                                                    VerticalAlignment="Top" />
+                                        <Border DockPanel.Dock="Left"
+                                                Background="{StaticResource AccentBrush}"
+                                                CornerRadius="7"
+                                                Padding="5,1"
+                                                Margin="0,0,7,0"
+                                                VerticalAlignment="Top"
+                                                Visibility="{Binding HasSpeakerBadge, Converter={StaticResource BoolToVisibilityConverter}}">
+                                            <TextBlock Text="{Binding SpeakerBadgeLabel}" Foreground="White" FontSize="10" FontWeight="SemiBold" />
+                                        </Border>
                                         <StackPanel>
                                             <TextBlock Text="{Binding Text}"
                                                        Foreground="{StaticResource TextPrimaryBrush}"

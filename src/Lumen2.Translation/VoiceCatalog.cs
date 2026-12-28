@@ -63,6 +63,10 @@ public static class VoiceCatalog
                 new("vox-cinema-male", "Cinema Narrator (Male, Best for Pre-Process)", "multi", "Male"),
                 new("vox-cinema-female", "Cinema Actress (Female, Best for Pre-Process)", "multi", "Female"),
                 new("vox-dramatic", "Dramatic Actor (Intense, Best for Pre-Process)", "multi", "Male")],
+            "OpenAiCompat" => [
+                new("alloy", "Alloy (OpenAI Default)", "multi", "Neutral"),
+                new("nova", "Nova", "multi", "Female"),
+                new("onyx", "Onyx", "multi", "Male")],
             _ => GetVoicesForLanguage(targetLanguage)
         };
     }

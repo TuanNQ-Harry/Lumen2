@@ -93,6 +93,11 @@ public sealed class AppConfig
     public bool DubbingEnableVocalSeparation { get; set; } = true;
     public string DubbingVocalSeparatorPath { get; set; } = string.Empty;
     public bool DubbingUseSeparatedBgmInPlayer { get; set; } = true;
+    public bool DubbingEnableSpeakerDiarization { get; set; } = true;
+    public bool DubbingEnablePerSpeakerCloning { get; set; } = false;
+    public string DubbingOpenAiCompatEndpoint { get; set; } = "http://127.0.0.1:17493/v1";
+    public string DubbingOpenAiCompatModel { get; set; } = "tts-1";
+    public string DubbingOpenAiCompatApiKey { get; set; } = string.Empty;
 
     /// <summary>
     /// Returns a deep copy of this configuration with normalized favorite slots.

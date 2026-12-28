@@ -28,7 +28,8 @@ public sealed record LiveTranscriptEntry(
     string TimeLabel,
     string Text,
     string? SourceText = null,
-    CueDubStatus DubStatus = CueDubStatus.Pending)
+    CueDubStatus DubStatus = CueDubStatus.Pending,
+    string? SpeakerId = null)
 {
     public bool IsActive { get; init; }
     public string DubStatusGlyph => DubStatus switch
@@ -48,6 +49,18 @@ public sealed record LiveTranscriptEntry(
         CueDubStatus.Failed => "Dub synthesis failed — click to retry", CueDubStatus.Skipped => "Skipped to catch up — click to hear",
         _ => "Queued for dubbing — click to prioritize",
     };
+    public string SpeakerBadgeLabel
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(SpeakerId)) return string.Empty;
+            string value = SpeakerId.Trim();
+            if (value.StartsWith("spk", StringComparison.OrdinalIgnoreCase) && int.TryParse(value[3..], out int index)) return $"S{index + 1}";
+            return value.StartsWith("S", StringComparison.OrdinalIgnoreCase) && int.TryParse(value[1..], out _)
+                ? value.ToUpperInvariant() : string.Empty;
+        }
+    }
+    public bool HasSpeakerBadge => !string.IsNullOrEmpty(SpeakerBadgeLabel);
 }
 
 /// <summary>Top-level application coordinator linking folder browsing, playlist, libmpv playback, and live ZH-to-EN translation.</summary>
@@ -975,9 +988,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                 translator = WhisperLiveTranslationSessionFactory.CreateSecondaryTranslator(cfg);
             var progress = new Progress<VideoDubPreprocessProgress>(p =>
             {
-                UiDispatcher.Post(_uiDispatch, () => { DubPreprocessProgressPercent = (p.StageIndex - 1) * 25.0 + p.PercentComplete * 0.25; DubPreprocessStatusText = p.StatusText; StatusText = p.StatusText; });
+                UiDispatcher.Post(_uiDispatch, () => { double stages = Math.Max(1, p.StageCount); DubPreprocessProgressPercent = ((p.StageIndex - 1) + Math.Clamp(p.PercentComplete, 0, 100) / 100.0) / stages * 100.0; DubPreprocessStatusText = p.StatusText; StatusText = p.StatusText; });
             });
-            var options = new VideoDubPreprocessOptions(mediaPath, duration, sourceLanguage, targetLanguage, cfg.DubbingBackend, string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId, string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath, cfg.TranslationGlossaryPrompt, EnableVocalSeparation: cfg.DubbingEnableVocalSeparation);
+            var options = new VideoDubPreprocessOptions(mediaPath, duration, sourceLanguage, targetLanguage, cfg.DubbingBackend, string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId, string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath, cfg.TranslationGlossaryPrompt, EnableCinemaRewrite: cfg.DubbingPreprocessCinemaRewrite, AutoExtractGlossary: cfg.DubbingAutoExtractGlossary, EnableVocalSeparation: cfg.DubbingEnableVocalSeparation, EnableSpeakerDiarization: cfg.DubbingEnableSpeakerDiarization, EnablePerSpeakerCloning: cfg.DubbingEnablePerSpeakerCloning);
             var result = await new VideoDubPreprocessor().PreprocessAsync(options, async (start, length, innerCt) =>
             {
                 if (ocr is not null) return (await ocr.ExtractCuesFromChunkAsync(mediaPath, start, length, start + length >= duration, innerCt).ConfigureAwait(false)).Cues;
@@ -3150,6 +3163,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             "VieNeuLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.VieNeu),
             "ChatterboxLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.Chatterbox),
             "GeminiTts" => new GeminiTtsProvider(cfg.TranslationLlmKey, cfg.TranslationLlmEndpoint),
+            "OpenAiCompat" => new OpenAiCompatTtsProvider(cfg.DubbingOpenAiCompatEndpoint, cfg.DubbingOpenAiCompatModel, cfg.DubbingOpenAiCompatApiKey),
             _ => new EdgeWsTtsProvider()
         };
         if (provider.IsAvailable) return provider;
@@ -3160,6 +3174,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             "VieNeuLocal" => "VieNeu Python or reference WAV not found; falling back to EdgeWs.",
             "ChatterboxLocal" => "Chatterbox Python or reference WAV not found; falling back to EdgeWs.",
             "GeminiTts" => "Gemini API key not configured in Translation LLM settings; falling back to EdgeWs.",
+            "OpenAiCompat" => "OpenAI-compatible endpoint is invalid; falling back to EdgeWs.",
             _ => null
         };
         provider.DisposeAsync().AsTask().GetAwaiter().GetResult();
@@ -3211,7 +3226,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             string? sourceText = !string.IsNullOrWhiteSpace(cue.RawChineseText) &&
                                  !string.Equals(cue.RawChineseText, cue.EnglishText, StringComparison.Ordinal)
                 ? cue.RawChineseText : null;
-            return new LiveTranscriptEntry(cue.Start, cue.End, timeLabel, cue.EnglishText, sourceText)
+            return new LiveTranscriptEntry(cue.Start, cue.End, timeLabel, cue.EnglishText, sourceText, SpeakerId: cue.SpeakerId)
             { DubStatus = GetDubStatus(cue.Start, cue.End), IsActive = Playback.Position >= cue.Start.TotalSeconds && Playback.Position < cue.End.TotalSeconds };
         }).ToArray();
         if (!IsTranscriptDrawerOpen)

@@ -10,7 +10,7 @@ public readonly record struct CueReadinessSpan(TimeSpan Start, TimeSpan End, Cue
 public enum DubbingOutputMode { SubtitlesOnly = 0, DubbingOnly = 1, DubbingAndSubtitles = 2 }
 
 /// <summary>Available dubbing backends.</summary>
-public enum DubbingBackend { EdgeWs = 0, VoxCpm2Local = 1, VieNeuLocal = 2, ChatterboxLocal = 3, GeminiTts = 4 }
+public enum DubbingBackend { EdgeWs = 0, VoxCpm2Local = 1, VieNeuLocal = 2, ChatterboxLocal = 3, GeminiTts = 4, OpenAiCompat = 5 }
 
 /// <summary>Controls how the original audio is ducked during dubbing.</summary>
 public enum DubbingDuckProfile { Subtle = 0, Strong = 1, Mute = 2, Custom = 3 }

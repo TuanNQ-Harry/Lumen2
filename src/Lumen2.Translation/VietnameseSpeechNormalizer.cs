@@ -16,6 +16,9 @@ public static partial class VietnameseSpeechNormalizer
     [GeneratedRegex(@"\[(?:music|applause|laugh(?:ter)?|sound effects?|ui|watermark)[^\]]*\]|\((?:music|applause|laugh(?:ter)?|sound effects?)[^)]*\)", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
     private static partial Regex StandaloneTagRegex();
 
+    [GeneratedRegex(@"\([^()]{1,40}\)|（[^（）]{1,40}）|\[[^\[\]]{1,40}\]", RegexOptions.Compiled)]
+    private static partial Regex BracketedDirectionRegex();
+
     [GeneratedRegex(@"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})(?!\d)|(?<!\d)(\d{1,2})/(\d{1,2})(?!\d)", RegexOptions.Compiled)]
     private static partial Regex DateRegex();
 
@@ -31,13 +34,21 @@ public static partial class VietnameseSpeechNormalizer
         value = SocialAndUrlRegex().Replace(value, " ");
         value = BareDomainRegex().Replace(value, " ");
         value = StandaloneTagRegex().Replace(value, " ");
+        value = BracketedDirectionRegex().Replace(value, " ");
         value = DateRegex().Replace(value, static m => m.Groups[3].Success
             ? $"ngày {m.Groups[1].Value} tháng {m.Groups[2].Value} năm {m.Groups[3].Value}"
             : $"ngày {m.Groups[4].Value} tháng {m.Groups[5].Value}");
         value = TimeRegex().Replace(value, "$1 giờ $2");
 
         value = Regex.Replace(value, @"(?<=\d)°\s*C\b", " độ C", RegexOptions.IgnoreCase);
+        value = Regex.Replace(value, @"\$(\d+(?:[.,]\d+)?)", "$1 đô la");
+        value = Regex.Replace(value, @"(\d+(?:[.,]\d+)?)\s*(?:USD)\b", "$1 đô la Mỹ", RegexOptions.IgnoreCase);
+        value = Regex.Replace(value, @"(\d+(?:[.,]\d+)?)\s*(?:VND|đ)\b", "$1 đồng", RegexOptions.IgnoreCase);
         value = Regex.Replace(value, @"\s*km\s*/\s*h\b", " ki lô mét mỗi giờ", RegexOptions.IgnoreCase);
+        value = Regex.Replace(value, @"(?<=\d)°F\b", " độ F", RegexOptions.IgnoreCase);
+        value = Regex.Replace(value, @"(?<=\d)km\b", " ki lô mét", RegexOptions.IgnoreCase);
+        value = Regex.Replace(value, @"(?<=\d)cm\b", " xen ti mét", RegexOptions.IgnoreCase);
+        value = Regex.Replace(value, @"(?<=\d)mm\b", " mi li mét", RegexOptions.IgnoreCase);
         value = Regex.Replace(value, @"(?<=\d)kg\b", " ki lô gam", RegexOptions.IgnoreCase);
         value = Regex.Replace(value, @"(?<=\d)GB\b", " ghi ga bai", RegexOptions.IgnoreCase);
         value = Regex.Replace(value, @"(?<=\d)MB\b", " mê ga bai", RegexOptions.IgnoreCase);
@@ -50,6 +61,7 @@ public static partial class VietnameseSpeechNormalizer
         value = Regex.Replace(value, @"\.{4,}", "...");
         value = Regex.Replace(value, @"~+", " ");
         value = Regex.Replace(value, @"\s+", " ").Trim();
+        value = Regex.Replace(value, @"\s+([,.;!?])", "$1");
         return TrimAtSpeechBoundary(value, maxCharacters);
     }
 

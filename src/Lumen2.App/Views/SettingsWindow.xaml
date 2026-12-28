@@ -357,7 +357,7 @@
                         <Grid.ColumnDefinitions><ColumnDefinition Width="190" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <CheckBox Grid.Row="0" Grid.Column="1" Content="Enable Live Dubbing" IsChecked="{Binding DubbingEnabled, Mode=TwoWay}" Margin="0,2,0,8" />
                         <TextBlock Grid.Row="1" Text="Output Mode:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
@@ -378,7 +378,20 @@
                         <TextBox Grid.Row="8" Grid.Column="1" Text="{Binding DubbingRefAudioPath, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="0,4" />
                         <TextBlock Grid.Row="9" Text="Cinema Style Prompt (optional):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                         <TextBox Grid.Row="9" Grid.Column="1" Text="{Binding DubbingStylePrompt, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="0,4" />
-                        <StackPanel Grid.Row="10" Grid.Column="1" Orientation="Horizontal" Margin="0,6,0,2"><Button Content="Test Voice" Command="{Binding TestVoiceCommand}" Padding="12,5" /><TextBlock Text="{Binding TestVoiceStatusText}" Margin="10,5,0,0" TextWrapping="Wrap" Foreground="{StaticResource TextSecondaryBrush}" /></StackPanel>
+                        <TextBlock Grid.Row="10" Text="Cinema Pre-Process:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                        <StackPanel Grid.Row="10" Grid.Column="1" Orientation="Horizontal"><CheckBox Content="Cinema Rewrite &amp; Glossary" IsChecked="{Binding DubbingPreprocessCinemaRewrite, Mode=TwoWay}" Margin="0,2,14,2" /><CheckBox Content="Auto Extract Glossary" IsChecked="{Binding DubbingAutoExtractGlossary, Mode=TwoWay}" Margin="0,2" /></StackPanel>
+                        <CheckBox Grid.Row="11" Grid.Column="1" Content="Separate Vocals / Clean BGM" IsChecked="{Binding DubbingEnableVocalSeparation, Mode=TwoWay}" Margin="0,4" />
+                        <CheckBox Grid.Row="12" Grid.Column="1" Content="Multi-Speaker Casting" IsChecked="{Binding DubbingEnableSpeakerDiarization, Mode=TwoWay}" Margin="0,4" />
+                        <CheckBox Grid.Row="13" Grid.Column="1" Content="Per-Speaker Voice Cloning" IsChecked="{Binding DubbingEnablePerSpeakerCloning, Mode=TwoWay}" Margin="0,4" />
+                        <TextBlock Grid.Row="14" Text="Vocal Separator Path (optional):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                        <TextBox Grid.Row="14" Grid.Column="1" Text="{Binding DubbingVocalSeparatorPath, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="0,4" />
+                        <TextBlock Grid.Row="15" Text="OpenAI-Compatible / Voicebox Endpoint:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                        <StackPanel Grid.Row="15" Grid.Column="1" Orientation="Horizontal"><TextBox Width="330" Text="{Binding DubbingOpenAiCompatEndpoint, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="0,4" /><Button Content="Refresh Voices" Command="{Binding RefreshOpenAiCompatVoicesCommand}" Padding="10,4" Margin="8,0,0,0" /><TextBlock Text="{Binding OpenAiCompatVoicesStatusText}" Margin="10,5,0,0" TextWrapping="Wrap" Foreground="{StaticResource TextSecondaryBrush}" /></StackPanel>
+                        <TextBlock Grid.Row="16" Text="OpenAI-Compatible Model:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                        <TextBox Grid.Row="16" Grid.Column="1" Text="{Binding DubbingOpenAiCompatModel, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="0,4" />
+                        <TextBlock Grid.Row="17" Text="OpenAI-Compatible API Key (optional):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                        <TextBox Grid.Row="17" Grid.Column="1" Text="{Binding DubbingOpenAiCompatApiKey, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="0,4" />
+                        <StackPanel Grid.Row="18" Grid.Column="1" Orientation="Horizontal" Margin="0,6,0,2"><Button Content="Test Voice" Command="{Binding TestVoiceCommand}" Padding="12,5" /><TextBlock Text="{Binding TestVoiceStatusText}" Margin="10,5,0,0" TextWrapping="Wrap" Foreground="{StaticResource TextSecondaryBrush}" /></StackPanel>
                     </Grid>
                 </Border>
 
