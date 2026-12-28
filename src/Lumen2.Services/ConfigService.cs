@@ -154,6 +154,13 @@ public sealed class ConfigService
             clone.GpuAdapter = "Auto";
         }
 
+        clone.StudioWindowWidth = double.IsFinite(clone.StudioWindowWidth) && clone.StudioWindowWidth >= 640
+            ? clone.StudioWindowWidth
+            : 980;
+        clone.StudioWindowHeight = double.IsFinite(clone.StudioWindowHeight) && clone.StudioWindowHeight >= 480
+            ? clone.StudioWindowHeight
+            : 700;
+
         if (string.IsNullOrWhiteSpace(clone.TranslationModel))
         {
             clone.TranslationModel = TranslationModelOption.DefaultModelFileName;
@@ -188,6 +195,27 @@ public sealed class ConfigService
         clone.DubbingOpenAiCompatModel = string.IsNullOrWhiteSpace(clone.DubbingOpenAiCompatModel)
             ? "tts-1" : clone.DubbingOpenAiCompatModel.Trim();
         clone.DubbingOpenAiCompatApiKey = clone.DubbingOpenAiCompatApiKey?.Trim() ?? string.Empty;
+
+        if (clone.SubDubPresets is null || clone.SubDubPresets.Count == 0)
+        {
+            clone.SubDubPresets = SubDubPresetCatalog.CreateDefaultPresets().ToList();
+        }
+        else
+        {
+            var normalizedPresets = new List<SubDubPreset>();
+            foreach (var preset in clone.SubDubPresets)
+            {
+                if (preset is null)
+                {
+                    continue;
+                }
+
+                SubDubPresetCatalog.NormalizePreset(preset);
+                normalizedPresets.Add(preset);
+            }
+
+            clone.SubDubPresets = normalizedPresets;
+        }
 
         return clone;
     }
