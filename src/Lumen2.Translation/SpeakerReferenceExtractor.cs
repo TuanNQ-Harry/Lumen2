@@ -52,7 +52,7 @@ public sealed class SpeakerReferenceExtractor
                 var args = new List<string> { "-y", "-v", "error" };
                 foreach (var cue in selected) { args.Add("-ss"); args.Add(cue.Start.TotalSeconds.ToString(CultureInfo.InvariantCulture)); args.Add("-to"); args.Add(cue.End.TotalSeconds.ToString(CultureInfo.InvariantCulture)); args.Add("-i"); args.Add(sourceAudioPath); }
                 string filter = string.Concat(Enumerable.Range(0, selected.Count).Select(i => $"[{i}:a]")) + $"concat=n={selected.Count}:v=0:a=1[a]";
-                args.AddRange(new[] { "-filter_complex", filter, "-map", "[a]", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", tempWav });
+                args.AddRange(new[] { "-filter_complex", filter, "-map", "[a]", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", tempWav });
                 using var process = new Process { StartInfo = new ProcessStartInfo { FileName = ffmpeg, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true } };
                 foreach (string arg in args) process.StartInfo.ArgumentList.Add(arg);
                 if (!process.Start()) continue;

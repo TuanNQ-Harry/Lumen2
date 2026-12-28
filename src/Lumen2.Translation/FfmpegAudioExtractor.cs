@@ -319,7 +319,7 @@ public sealed class FfmpegAudioExtractor : IAudioExtractor
         }
     }
 
-    private static void TryKillProcessTree(Process process)
+    internal static void TryKillProcessTree(Process process)
     {
         try
         {

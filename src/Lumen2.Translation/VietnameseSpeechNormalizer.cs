@@ -16,7 +16,7 @@ public static partial class VietnameseSpeechNormalizer
     [GeneratedRegex(@"\[(?:music|applause|laugh(?:ter)?|sound effects?|ui|watermark)[^\]]*\]|\((?:music|applause|laugh(?:ter)?|sound effects?)[^)]*\)", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
     private static partial Regex StandaloneTagRegex();
 
-    [GeneratedRegex(@"\([^()]{1,40}\)|（[^（）]{1,40}）|\[[^\[\]]{1,40}\]", RegexOptions.Compiled)]
+    [GeneratedRegex(@"\([^()]{1,40}\)|（[^（）]{1,40}）|\[(?!(?:spk|s)\d+(?:\|[MF])?\])[^\[\]]{1,40}\]", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
     private static partial Regex BracketedDirectionRegex();
 
     [GeneratedRegex(@"(?<!\d)(\d{1,2})/(\d{1,2})/(\d{4})(?!\d)|(?<!\d)(\d{1,2})/(\d{1,2})(?!\d)", RegexOptions.Compiled)]
@@ -30,7 +30,7 @@ public static partial class VietnameseSpeechNormalizer
     {
         if (string.IsNullOrWhiteSpace(text)) return string.Empty;
         maxCharacters = Math.Max(1, maxCharacters);
-        string value = text.Normalize(NormalizationForm.FormC);
+        string value = LlmDialogueTextTranslator.StripLeadingBatchBracketPrefix(text).Normalize(NormalizationForm.FormC);
         value = SocialAndUrlRegex().Replace(value, " ");
         value = BareDomainRegex().Replace(value, " ");
         value = StandaloneTagRegex().Replace(value, " ");

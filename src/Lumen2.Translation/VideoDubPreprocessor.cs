@@ -123,6 +123,39 @@ public sealed class VideoDubPreprocessor
         return merged;
     }
 
+    internal static IReadOnlyList<string> BuildStemExtractArguments(string mediaPath, string outputWav) =>
+        ["-y", "-v", "error", "-i", mediaPath, "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", outputWav];
+
+    private static async Task SeparateStemsAsync(string mediaPath, string packDir, IVocalSeparator separator,
+        IProgress<string> progress, CancellationToken ct)
+    {
+        string? ffmpeg = FfmpegAudioExtractor.FindFfmpegExecutable();
+        string sourceWav = Path.Combine(packDir, "source.wav");
+        string stemsDir = Path.Combine(packDir, "stems");
+        try
+        {
+            if (ffmpeg is null) throw new InvalidOperationException("ffmpeg.exe is required for vocal separation.");
+            Directory.CreateDirectory(stemsDir);
+            using var extract = new Process { StartInfo = new ProcessStartInfo { FileName = ffmpeg, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true } };
+            foreach (string arg in BuildStemExtractArguments(mediaPath, sourceWav)) extract.StartInfo.ArgumentList.Add(arg);
+            if (!extract.Start()) throw new InvalidOperationException("Failed to start ffmpeg.exe.");
+            using var cancellation = ct.Register(() => FfmpegAudioExtractor.TryKillProcessTree(extract));
+            Task<string> extractOut = extract.StandardOutput.ReadToEndAsync();
+            Task<string> extractErr = extract.StandardError.ReadToEndAsync();
+            await extract.WaitForExitAsync().ConfigureAwait(false);
+            string stdout = await extractOut.ConfigureAwait(false);
+            string stderr = await extractErr.ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (extract.ExitCode != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
+            VocalSeparationResult separation = await separator.SeparateAsync(sourceWav, stemsDir, progress, ct).ConfigureAwait(false);
+            if (!ExternalVocalSeparator.ValidateStems(sourceWav, separation.VocalsPath, separation.InstrumentalPath, out string? validationError)) throw new InvalidOperationException(validationError);
+            string vocalsTarget = Path.Combine(stemsDir, "vocals.wav"), instrumentalTarget = Path.Combine(stemsDir, "instrumental.wav");
+            if (!string.Equals(Path.GetFullPath(separation.VocalsPath), Path.GetFullPath(vocalsTarget), StringComparison.OrdinalIgnoreCase)) File.Move(separation.VocalsPath, vocalsTarget, true);
+            if (!string.Equals(Path.GetFullPath(separation.InstrumentalPath), Path.GetFullPath(instrumentalTarget), StringComparison.OrdinalIgnoreCase)) File.Move(separation.InstrumentalPath, instrumentalTarget, true);
+        }
+        finally { try { File.Delete(sourceWav); } catch (IOException) { } }
+    }
+
     public async Task<VideoDubPreprocessResult> PreprocessAsync(
         VideoDubPreprocessOptions options,
         Func<TimeSpan, TimeSpan, CancellationToken, Task<IReadOnlyList<TranslatedCue>>> extractChunkCuesAsync,
@@ -132,7 +165,8 @@ public sealed class VideoDubPreprocessor
         IProgress<VideoDubPreprocessProgress>? progress = null,
         CancellationToken ct = default,
         IVocalSeparator? vocalSeparator = null,
-        SpeakerDiarizationService? diarizer = null)
+        SpeakerDiarizationService? diarizer = null,
+        Func<TimeSpan, TimeSpan, string?, CancellationToken, Task<IReadOnlyList<TranslatedCue>>>? extractChunkCuesWithAudioAsync = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.MediaPath);
@@ -144,10 +178,36 @@ public sealed class VideoDubPreprocessor
         string fingerprint = DubPackStore.ComputeMediaFingerprint(options.MediaPath);
         DubPackManifest? existing = null;
         if (options.ResumeExisting && packStore.TryLoadManifest(packDir, out DubPackManifest? loaded) &&
-            loaded is { Cues.Count: > 0 } && string.Equals(loaded.VideoFingerprint, fingerprint, StringComparison.Ordinal)) existing = loaded;
+            loaded is not null && string.Equals(loaded.VideoFingerprint, fingerprint, StringComparison.Ordinal)) existing = loaded;
 
         Report(progress, 1, "Audio Preflight", 0, 0, existing?.Cues.Count ?? 0, "Checking audio preflight…");
         _ = await new AudioPreflightAnalyzer().AnalyzeAsync(options.MediaPath, options.Duration, ct).ConfigureAwait(false);
+
+        var stems = existing is null ? default : packStore.ResolveStemPaths(packDir, existing);
+        bool hasStems = stems.VocalsPath is not null && stems.InstrumentalPath is not null;
+        string? vocalsRelativePath = hasStems ? existing!.VocalsRelativePath : null;
+        string? instrumentalRelativePath = hasStems ? existing!.InstrumentalRelativePath : null;
+        if (options.EnableVocalSeparation && !hasStems)
+        {
+            void ReportSeparation(string message) => Report(progress, 1, "Vocal Separation", 0, 0, 0, message);
+            try
+            {
+                if (vocalSeparator is not { IsAvailable: true }) throw new InvalidOperationException("Separator unavailable.");
+                ReportSeparation("Separating vocals…");
+                await SeparateStemsAsync(options.MediaPath, packDir, vocalSeparator, new Progress<string>(ReportSeparation), ct).ConfigureAwait(false);
+                vocalsRelativePath = Path.Combine("stems", "vocals.wav");
+                instrumentalRelativePath = Path.Combine("stems", "instrumental.wav");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                ReportSeparation("Vocal separation unavailable; falling back to dynamic ducking");
+            }
+            // Persist completed stems even if extraction or translation is cancelled.
+            SaveManifest(packStore, options, packDir, fingerprint, existing?.Cues ?? [], existing?.Completed ?? false,
+                existing?.AutoGlossarySummary, vocalsRelativePath, instrumentalRelativePath, existing?.SpeakerVoiceMap);
+        }
+        string? vocalsPath = vocalsRelativePath is null ? null : Path.GetFullPath(Path.Combine(packDir, vocalsRelativePath));
+        if (existing is { Cues.Count: 0 }) existing = null;
 
         IReadOnlyList<TranslatedCue> cues;
         if (existing is not null)
@@ -166,10 +226,20 @@ public sealed class VideoDubPreprocessor
                 TimeSpan start = TimeSpan.FromSeconds(index * chunk);
                 TimeSpan length = TimeSpan.FromSeconds(Math.Min(chunk, options.Duration.TotalSeconds - start.TotalSeconds));
                 if (length <= TimeSpan.Zero) break;
-                raw.AddRange(await extractChunkCuesAsync(start, length, ct).ConfigureAwait(false));
+                raw.AddRange(extractChunkCuesWithAudioAsync is null
+                    ? await extractChunkCuesAsync(start, length, ct).ConfigureAwait(false)
+                    : await extractChunkCuesWithAudioAsync(start, length, vocalsPath, ct).ConfigureAwait(false));
                 Report(progress, 2, "Extracting Subtitles", (index + 1) * 100.0 / total, raw.Count, raw.Count, $"Extracted chunk {index + 1}/{total}");
             }
             cues = StitchCrossChunkCues(raw, options.SourceLanguage, options.TargetLanguage);
+        }
+
+        IReadOnlyList<SpeakerTurn> diarizationTurns = [];
+        if (options.EnableSpeakerDiarization && diarizer is { IsAcousticAvailable: true })
+        {
+            diarizationTurns = await diarizer.DiarizeAsync(vocalsPath ?? options.MediaPath, ct).ConfigureAwait(false);
+            if (diarizationTurns.Count > 0)
+                cues = SpeakerAssignmentEngine.ApplyAssignments(cues, SpeakerAssignmentEngine.AssignSpeakers(cues, diarizationTurns));
         }
 
         if (existing is null && options.EnableCinemaRewrite) cues = MergeShortAdjacentCues(cues, maxGapSeconds: 0.35);
@@ -193,7 +263,7 @@ public sealed class VideoDubPreprocessor
                 string[] context = translated.TakeLast(3).Select(c => c.EnglishText).ToArray();
                 IReadOnlyList<string> lookahead = cues.Skip(offset + batch.Length).Take(3).Select(c => c.SourceText ?? c.EnglishText).ToArray();
                 IReadOnlyList<string> output = translator is IAdvancedLlmTextTranslator adv
-                    ? await adv.TranslateCinemaBatchAsync(batch.Select(c => new CinemaCueInput(c.SourceText ?? c.EnglishText, c.Duration.TotalSeconds)).ToArray(), context, lookahead, options.SourceLanguage, options.TargetLanguage, string.IsNullOrWhiteSpace(glossarySummary) ? options.GlossaryPrompt : glossarySummary, options.EnableCinemaRewrite, ct).ConfigureAwait(false)
+                    ? await adv.TranslateCinemaBatchAsync(batch.Select(c => new CinemaCueInput(c.SourceText ?? c.EnglishText, c.Duration.TotalSeconds, c.SpeakerId)).ToArray(), context, lookahead, options.SourceLanguage, options.TargetLanguage, string.IsNullOrWhiteSpace(glossarySummary) ? options.GlossaryPrompt : glossarySummary, options.EnableCinemaRewrite, ct).ConfigureAwait(false)
                     : await translator.TranslateBatchAsync(lines, options.SourceLanguage, options.TargetLanguage, context, options.GlossaryPrompt, ct).ConfigureAwait(false);
                 for (int i = 0; i < batch.Length; i++)
                 {
@@ -212,25 +282,17 @@ public sealed class VideoDubPreprocessor
         }
         else Report(progress, 3, "Context Translation", 100, cues.Count, cues.Count, alreadyTranslated ? "Reused translated cues" : "Translation not required");
 
-        IReadOnlyDictionary<string, string> speakerGenderHints = SpeakerDiarizationService.InferSpeakerHintsFromTags(cues);
-        IReadOnlyList<SpeakerTurn> diarizationTurns = Array.Empty<SpeakerTurn>();
-        string diarizationAudioPath = options.MediaPath;
-        if (existing is not null)
+        IReadOnlyDictionary<string, string>? speakerGenderHints = null;
+        if (diarizationTurns.Count == 0)
         {
-            var existingStems = packStore.ResolveStemPaths(packDir, existing);
-            diarizationAudioPath = existingStems.VocalsPath ?? options.MediaPath;
+            speakerGenderHints = SpeakerDiarizationService.InferSpeakerHintsFromTags(cues);
+            cues = SpeakerDiarizationService.ApplyInlineSpeakerTags(cues);
         }
-        if (options.EnableSpeakerDiarization && diarizer is not null)
-        {
-            if (diarizer.IsAcousticAvailable)
-            {
-                diarizationTurns = await diarizer.DiarizeAsync(diarizationAudioPath, ct).ConfigureAwait(false);
-                if (diarizationTurns.Count > 0) cues = SpeakerAssignmentEngine.ApplyAssignments(cues, SpeakerAssignmentEngine.AssignSpeakers(cues, diarizationTurns));
-            }
-            else cues = SpeakerDiarizationService.ApplyInlineSpeakerTags(cues);
-        }
-        else cues = SpeakerDiarizationService.ApplyInlineSpeakerTags(cues);
-        IReadOnlyDictionary<string, string> speakerVoiceMap = VoiceCatalog.BuildSpeakerVoiceMap(cues, options.BackendName, options.TargetLanguage, options.VoiceId, speakerGenderHints);
+        // Resumed cues already have their inline gender tags removed.
+        IReadOnlyDictionary<string, string> speakerVoiceMap = existing?.SpeakerVoiceMap is { Count: > 0 } savedVoices
+            && cues.All(c => c.SpeakerId is null || savedVoices.ContainsKey(c.SpeakerId))
+            ? savedVoices
+            : VoiceCatalog.BuildSpeakerVoiceMap(cues, options.BackendName, options.TargetLanguage, options.VoiceId, speakerGenderHints);
         IReadOnlyDictionary<string, SpeakerReferenceClip> references = new Dictionary<string, SpeakerReferenceClip>(StringComparer.Ordinal);
         if (options.EnablePerSpeakerCloning && speakerVoiceMap.Count > 0)
         {
@@ -238,9 +300,9 @@ public sealed class VideoDubPreprocessor
                 ? SpeakerAssignmentEngine.AssignSpeakers(cues, diarizationTurns)
                 : Array.Empty<AssignedSpeakerCue>();
             if (acousticAssignments.Count == cues.Count)
-                references = await new SpeakerReferenceExtractor().ExtractReferencesAsync(options.MediaPath, Path.Combine(packDir, "refs"), cues, acousticAssignments, ct).ConfigureAwait(false);
+                references = await new SpeakerReferenceExtractor().ExtractReferencesAsync(vocalsPath ?? options.MediaPath, Path.Combine(packDir, "refs"), cues, acousticAssignments, ct).ConfigureAwait(false);
         }
-            string extension = options.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" or "OpenAiCompat" ? ".wav" : ".mp3";
+        string extension = options.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" or "OpenAiCompat" ? ".wav" : ".mp3";
         string clipsDir = Path.Combine(packDir, "clips");
         Directory.CreateDirectory(clipsDir);
         var entries = cues.Select((cue, index) =>
@@ -253,39 +315,6 @@ public sealed class VideoDubPreprocessor
                 keepClip ? prior!.ClipRelativePath : null, keepClip ? prior!.ClipDurationSeconds : 0, cue.SpeakerId,
                 cue.SpeakerId is not null && speakerVoiceMap.TryGetValue(cue.SpeakerId, out string? voice) ? voice : null);
         }).ToArray();
-        string? vocalsRelativePath = existing?.VocalsRelativePath;
-        string? instrumentalRelativePath = existing?.InstrumentalRelativePath;
-        if (options.EnableVocalSeparation && vocalSeparator is { IsAvailable: true })
-        {
-            var resolved = packStore.ResolveStemPaths(packDir, existing ?? BuildManifest(options, fingerprint, entries, false, glossarySummary));
-            if (resolved.VocalsPath is null || resolved.InstrumentalPath is null)
-            {
-                string? ffmpeg = FfmpegAudioExtractor.FindFfmpegExecutable();
-                string sourceWav = Path.Combine(packDir, "source.wav");
-                string stemsDir = Path.Combine(packDir, "stems");
-                try
-                {
-                    if (ffmpeg is null) throw new InvalidOperationException("ffmpeg.exe is required for vocal separation.");
-                    Directory.CreateDirectory(stemsDir);
-                    using var extract = new Process { StartInfo = new ProcessStartInfo { FileName = ffmpeg, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true } };
-                    foreach (string arg in new[] { "-y", "-v", "error", "-i", options.MediaPath, "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", sourceWav }) extract.StartInfo.ArgumentList.Add(arg);
-                    if (!extract.Start()) throw new InvalidOperationException("Failed to start ffmpeg.exe.");
-                    Task<string> extractOut = extract.StandardOutput.ReadToEndAsync(ct); Task<string> extractErr = extract.StandardError.ReadToEndAsync(ct);
-                    await extract.WaitForExitAsync(ct).ConfigureAwait(false); string eo = await extractOut.ConfigureAwait(false); string ee = await extractErr.ConfigureAwait(false);
-                    if (extract.ExitCode != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(ee) ? eo : ee);
-                    VocalSeparationResult separation = await vocalSeparator.SeparateAsync(sourceWav, stemsDir, new Progress<string>(s => Report(progress, 1, "Audio Preflight", 0, 0, cues.Count, s)), ct).ConfigureAwait(false);
-                    if (!ExternalVocalSeparator.ValidateStems(sourceWav, separation.VocalsPath, separation.InstrumentalPath, out string? validationError)) throw new InvalidOperationException(validationError);
-                    string vocalsTarget = Path.Combine(stemsDir, "vocals.wav"), instrumentalTarget = Path.Combine(stemsDir, "instrumental.wav");
-                    if (!string.Equals(Path.GetFullPath(separation.VocalsPath), Path.GetFullPath(vocalsTarget), StringComparison.OrdinalIgnoreCase)) File.Move(separation.VocalsPath, vocalsTarget, true);
-                    if (!string.Equals(Path.GetFullPath(separation.InstrumentalPath), Path.GetFullPath(instrumentalTarget), StringComparison.OrdinalIgnoreCase)) File.Move(separation.InstrumentalPath, instrumentalTarget, true);
-                    vocalsRelativePath = Path.Combine("stems", "vocals.wav"); instrumentalRelativePath = Path.Combine("stems", "instrumental.wav");
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch { vocalsRelativePath = null; instrumentalRelativePath = null; Report(progress, 1, "Audio Preflight", 0, 0, cues.Count, "Vocal separation unavailable; falling back to dynamic ducking"); }
-                finally { try { File.Delete(sourceWav); } catch (IOException) { } }
-            }
-            else { vocalsRelativePath = existing!.VocalsRelativePath; instrumentalRelativePath = existing.InstrumentalRelativePath; }
-        }
         int synthesized = 0, reused = 0, skipped = 0, completed = 0;
         SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary, vocalsRelativePath, instrumentalRelativePath, speakerVoiceMap);
         int consecutiveFailures = 0;
@@ -384,7 +413,7 @@ public sealed class VideoDubPreprocessor
         if (string.Equals(Path.GetFullPath(outputVideoPath), Path.GetFullPath(sourceVideoPath), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("The output video must not overwrite the source video.");
         string iso3 = targetLanguage.ToLowerInvariant() switch { "vi" or "vie" => "vie", "en" or "eng" => "eng", "zh" or "zho" or "cmn" => "zho", "ja" or "jpn" => "jpn", "ko" or "kor" => "kor", _ => targetLanguage[..Math.Min(3, targetLanguage.Length)] };
         string lang = targetLanguage.ToUpperInvariant();
-        string chain = "[1:a]aresample=48000,aformat=channel_layouts=stereo,highpass=f=85:poles=2,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=5.0,alimiter=level=false:limit=0.92:attack=2:release=40,asplit=2[dub][dubsc]";
+        string chain = "[1:a]aresample=48000,aformat=channel_layouts=stereo,highpass=f=85:poles=2,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.08:ratio=2.4:attack=10:release=120:makeup=2.6,alimiter=level=false:limit=0.84:attack=2:release=40,asplit=2[dub][dubsc]";
         string filter = string.IsNullOrWhiteSpace(instrumentalAudioPath)
             ? $"[0:a]aresample=48000,aformat=channel_layouts=stereo[orig];{chain};[orig][dubsc]sidechaincompress=threshold={duckThreshold.ToString("0.###", CultureInfo.InvariantCulture)}:ratio={duckRatio.ToString("0.###", CultureInfo.InvariantCulture)}:attack=10:release=350[ducked];[ducked][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]"
             : $"[2:a]aresample=48000,aformat=channel_layouts=stereo,volume={backgroundGain.ToString("0.###", CultureInfo.InvariantCulture)}[bgm];{chain};[bgm][dubsc]sidechaincompress=threshold=0.03:ratio=2.2:attack=15:release=300[ducked];[ducked][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]";

@@ -13,7 +13,8 @@ public sealed record DubbedAudioExportOptions(
     double BaseRate = 1.0,
     string? ReferenceAudioPath = null,
     int SampleRateHz = 48_000,
-    TimeSpan? TotalDuration = null);
+    TimeSpan? TotalDuration = null,
+    IReadOnlyDictionary<string, string>? SpeakerVoiceMap = null);
 
 /// <summary>Summary of a dubbed audio export.</summary>
 public sealed record DubbedAudioExportResult(string OutputPath, int SynthesizedCount, int ReusedCacheCount, int SkippedCount, TimeSpan Duration);
@@ -128,7 +129,9 @@ public sealed class DubbedAudioExporter
 
         var selected = cues.Where(c => !string.IsNullOrWhiteSpace(c.EnglishText)).OrderBy(c => c.Start).ToArray();
         if (selected.Length == 0) throw new ArgumentException("At least one cue must contain English text.", nameof(cues));
-        IReadOnlyDictionary<string, string> speakerVoiceMap = VoiceCatalog.BuildSpeakerVoiceMap(selected, provider.BackendName, options.TargetLanguage, options.VoiceId);
+        IReadOnlyDictionary<string, string> speakerVoiceMap = options.SpeakerVoiceMap is { Count: > 0 }
+            ? options.SpeakerVoiceMap
+            : VoiceCatalog.BuildSpeakerVoiceMap(selected, provider.BackendName, options.TargetLanguage, options.VoiceId);
         var prepared = new List<PreparedClip>(selected.Length);
         int synthesized = 0, reused = 0, skipped = 0;
 
@@ -138,7 +141,6 @@ public sealed class DubbedAudioExporter
             TranslatedCue cue = selected[index];
             string voiceId = cue.SpeakerId is not null && speakerVoiceMap.TryGetValue(cue.SpeakerId, out string? mappedVoice)
                 ? mappedVoice : VoiceCatalog.ResolveVoiceId(options.TargetLanguage, options.VoiceId);
-            string? referenceAudioPath = options.ReferenceAudioPath;
             string speechText = options.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                 ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText)
                 : cue.EnglishText;

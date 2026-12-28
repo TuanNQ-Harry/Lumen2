@@ -28,10 +28,10 @@ public sealed class LiveDubbingCoordinatorTests
     }
 
     [Theory]
-    [InlineData("CinemaBroadcast", "scaletempo2,lavfi=[highpass=f=85:poles=2,equalizer=f=180:width_type=o:width=1.1:g=-1.5,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]")]
-    [InlineData("CleanLoud", "scaletempo2,lavfi=[highpass=f=80:poles=2,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]")]
+    [InlineData("CinemaBroadcast", "scaletempo2,lavfi=[highpass=f=85:poles=2,equalizer=f=180:width_type=o:width=1.1:g=-1.5,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.08:ratio=2.4:attack=10:release=120:makeup=2.6,alimiter=level=false:limit=0.84:attack=2:release=40]")]
+    [InlineData("CleanLoud", "scaletempo2,lavfi=[highpass=f=80:poles=2,acompressor=threshold=0.08:ratio=2.4:attack=10:release=120:makeup=2.6,alimiter=level=false:limit=0.84:attack=2:release=40]")]
     [InlineData("Raw", "scaletempo2")]
-    [InlineData("Unknown", "scaletempo2,lavfi=[highpass=f=85:poles=2,equalizer=f=180:width_type=o:width=1.1:g=-1.5,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]")]
+    [InlineData("Unknown", "scaletempo2,lavfi=[highpass=f=85:poles=2,equalizer=f=180:width_type=o:width=1.1:g=-1.5,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.08:ratio=2.4:attack=10:release=120:makeup=2.6,alimiter=level=false:limit=0.84:attack=2:release=40]")]
     public void DubAudioPlayer_BuildsExpectedAudioFilterChain(string profile, string expected) =>
         DubAudioPlayer.BuildAudioFilterChain(profile).Should().Be(expected);
 

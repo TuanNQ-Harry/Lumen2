@@ -8,6 +8,100 @@ namespace Lumen2.Tests.Translation;
 public sealed class VideoDubPreprocessorTests
 {
     [Fact]
+    public async Task EmptyAcousticResultUsesInlineVoiceAndRetainsItOnResume()
+    {
+        string root = TempDir();
+        string media = Path.Combine(root, "source.bin");
+        File.WriteAllBytes(media, [1]);
+        var store = new DubPackStore(Path.Combine(root, "packs"));
+        var options = new VideoDubPreprocessOptions(media, TimeSpan.FromSeconds(4), "zh", "vi", "EdgeWs",
+            EnableSpeakerDiarization: true, EnableVocalSeparation: true);
+        var acoustic = new Mock<ISpeakerDiarizer>();
+        acoustic.SetupGet(a => a.IsAvailable).Returns(true);
+        acoustic.Setup(a => a.DiarizeAsync(media, It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<SpeakerTurn>());
+        var translator = new Mock<ITextTranslator>();
+        translator.Setup(t => t.TranslateBatchAsync(It.IsAny<IReadOnlyList<string>>(), "zh", "vi",
+            It.IsAny<IReadOnlyList<string>>(), null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { "[spk0|F] Xin chào" });
+        var pipeline = new VideoDubPreprocessor();
+        var first = await pipeline.PreprocessAsync(options, (_, _, _) => throw new InvalidOperationException(),
+            translator.Object, new FakeProvider(), store, diarizer: new SpeakerDiarizationService(acoustic.Object),
+            extractChunkCuesWithAudioAsync: (start, length, path, _) =>
+            {
+                path.Should().BeNull();
+                return Task.FromResult<IReadOnlyList<TranslatedCue>>([new(start, length, "Hello there", "Hello there")]);
+            });
+        acoustic.VerifyAll();
+        first.Manifest.Cues.Single().TranslatedText.Should().Be("Xin chào");
+        first.Manifest.SpeakerVoiceMap!["spk0"].Should().Be("vi-VN-HoaiMyNeural");
+        var resumed = await pipeline.PreprocessAsync(options, (_, _, _) => throw new InvalidOperationException(),
+            null, new FakeProvider(), store);
+        resumed.Manifest.SpeakerVoiceMap.Should().BeEquivalentTo(first.Manifest.SpeakerVoiceMap);
+    }
+
+    [Fact]
+    public void StemExtractionUsesStereoPcmAt44100Hz() =>
+        VideoDubPreprocessor.BuildStemExtractArguments("input", "source.wav").Should().Equal(
+            "-y", "-v", "error", "-i", "input", "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", "source.wav");
+
+    [Fact]
+    public async Task CleanVocalsAreCheckpointedBeforeExtractionAndUsedForSpeakersAndReferences()
+    {
+        string root = TempDir();
+        string media = Path.Combine(root, "silent.wav");
+        DubbedAudioExporter.WritePcm16MonoWav(media, new float[6 * 16000], 16000);
+        var store = new DubPackStore(Path.Combine(root, "packs"));
+        var options = new VideoDubPreprocessOptions(media, TimeSpan.FromSeconds(6), "zh", "vi", "fake",
+            EnableVocalSeparation: true, EnableSpeakerDiarization: true, EnablePerSpeakerCloning: true, AutoExtractGlossary: false);
+        string pack = store.GetPackDirectory(media, "vi", "fake", null);
+        string vocals = Path.Combine(pack, "stems", "vocals.wav");
+        string reference = Path.Combine(pack, "refs", "spk0.wav");
+        var calls = new List<string>();
+        var separator = new Mock<IVocalSeparator>();
+        separator.SetupGet(s => s.IsAvailable).Returns(true);
+        separator.Setup(s => s.SeparateAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<IProgress<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string source, string dir, IProgress<string> _, CancellationToken _) =>
+            {
+                calls.Add("separate");
+                string music = Path.Combine(dir, "instrumental.wav");
+                File.Copy(source, music);
+                DubbedAudioExporter.WritePcm16MonoWav(vocals, Enumerable.Repeat(0.25f, 6 * 16000).ToArray(), 16000);
+                return Task.FromResult(new VocalSeparationResult(vocals, music, "fake", TimeSpan.Zero));
+            });
+        var acoustic = new Mock<ISpeakerDiarizer>();
+        acoustic.SetupGet(a => a.IsAvailable).Returns(true);
+        acoustic.Setup(a => a.DiarizeAsync(vocals, It.IsAny<CancellationToken>()))
+            .Returns(() => { calls.Add("diarize"); return Task.FromResult<IReadOnlyList<SpeakerTurn>>([new(0, 6, "spk0")]); });
+        var translator = new Mock<IAdvancedLlmTextTranslator>();
+        translator.Setup(t => t.TranslateCinemaBatchAsync(It.Is<IReadOnlyList<CinemaCueInput>>(b => b[0].SpeakerId == "spk0"),
+            It.IsAny<IReadOnlyList<string>>(), It.IsAny<IReadOnlyList<string>>(), "zh", "vi", null, true, It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                File.Exists(reference).Should().BeFalse();
+                calls.Add("translate");
+                return Task.FromResult<IReadOnlyList<string>>(["Xin chào"]);
+            });
+        var pipeline = new VideoDubPreprocessor();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => pipeline.PreprocessAsync(options,
+            (_, _, _) => throw new OperationCanceledException(), null, new FakeProvider(), store, vocalSeparator: separator.Object));
+        store.TryLoadManifest(pack, out var checkpoint).Should().BeTrue();
+        store.ResolveStemPaths(pack, checkpoint!).VocalsPath.Should().Be(vocals);
+        var result = await pipeline.PreprocessAsync(options, (_, _, _) => throw new InvalidOperationException(),
+            translator.Object, new FakeProvider(), store, vocalSeparator: separator.Object, diarizer: new SpeakerDiarizationService(acoustic.Object),
+            extractChunkCuesWithAudioAsync: (start, length, path, _) =>
+            {
+                calls.Add("extract");
+                path.Should().Be(vocals);
+                return Task.FromResult<IReadOnlyList<TranslatedCue>>([new(start, length, "Hello there", "Hello there")]);
+            });
+        result.Manifest.Cues.Single().SpeakerId.Should().Be("spk0");
+        File.Exists(reference).Should().BeTrue();
+        // The mixed input was silent. Only the fake vocal stem contains nonzero samples.
+        BitConverter.ToInt16(File.ReadAllBytes(reference), 32000).Should().BeGreaterThan(1000);
+        calls.Should().Equal("separate", "extract", "diarize", "translate");
+    }
+
+    [Fact]
     public void DubPackStore_SavesLoadsAndResolvesReadyClipsAtomically()
     {
         string root = TempDir();
@@ -111,6 +205,7 @@ public sealed class VideoDubPreprocessorTests
         var args = VideoDubPreprocessor.BuildDualTrackRemuxArguments("source.mkv", "dub.wav", "out.mkv", "fr");
         args.Should().ContainInOrder("-y", "-v", "error"); args.Should().Contain("-c:v").And.Contain("copy"); args.Count(x => x == "-map").Should().Be(3);
         args.Should().ContainInOrder("-disposition:a:0", "default", "-disposition:a:1", "0");
+        args.Should().Contain(x => x.Contains("makeup=2.6") && x.Contains("limit=0.84"));
         args.Should().Contain("-ar").And.Contain("48000");
         args.Should().Contain(x => x.Contains("aresample=48000", StringComparison.Ordinal));
         args.Should().Contain(x => x.Contains("sidechaincompress", StringComparison.Ordinal));

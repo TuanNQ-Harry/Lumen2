@@ -320,7 +320,13 @@ public sealed partial class LlmDialogueTextTranslator : IAdvancedLlmTextTranslat
     private int _activeKeyIndex;
     private int _disposed;
 
-    [GeneratedRegex(@"^\[(?<idx>\d+)\]\s*(?<text>.+)$", RegexOptions.Compiled)]
+    [GeneratedRegex(@"^\s*\[\d+\s*(?:\|[^\]]*)?\]\s*")]
+    private static partial Regex BatchBracketPrefixRegex();
+
+    internal static string StripLeadingBatchBracketPrefix(string text) =>
+        BatchBracketPrefixRegex().Replace(text, string.Empty);
+
+    [GeneratedRegex(@"^\s*\[(?<idx>\d+)(?:\s*\|\s*[^\]]+)?\]\s*(?<text>.+)$", RegexOptions.Compiled)]
     private static partial Regex NumberedLineRegex();
 
     [GeneratedRegex(@"/models/(?<model>[^/:]+):generateContent", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
@@ -548,7 +554,13 @@ public sealed partial class LlmDialogueTextTranslator : IAdvancedLlmTextTranslat
         prompt.AppendLine("<previous_content>").AppendLine(string.Join("\n", priorContext)).AppendLine("</previous_content>");
         prompt.AppendLine("<subsequent_content>").AppendLine(string.Join("\n", lookaheadContext)).AppendLine("</subsequent_content>");
         prompt.AppendLine("Translate each cue one-for-one:");
-        for (int i = 0; i < batch.Count; i++) prompt.Append('[').Append(i).Append(" | ").Append(batch[i].SlotSeconds.ToString("0.###", CultureInfo.InvariantCulture)).Append("] ").AppendLine(batch[i].Text);
+        prompt.AppendLine("Output ONLY [0] <translation> — DO NOT echo any duration hint (like | 2.4s) in your output.");
+        for (int i = 0; i < batch.Count; i++)
+        {
+            prompt.Append('[').Append(i).Append(" | ").Append(batch[i].SlotSeconds.ToString("0.###", CultureInfo.InvariantCulture)).Append('s');
+            if (!string.IsNullOrWhiteSpace(batch[i].SpeakerId)) prompt.Append(" | ").Append(batch[i].SpeakerId);
+            prompt.Append("] ").AppendLine(batch[i].Text);
+        }
         string firstRaw = await ExecuteWithKeyRotationAsync(system, prompt.ToString(), ct).ConfigureAwait(false);
         if (!TryParseNumberedLines(firstRaw, batch.Count, out string[] first)) throw new InvalidOperationException("Cinema translation response was not aligned.");
         if (!enableReflectPass) return first;
@@ -565,11 +577,11 @@ public sealed partial class LlmDialogueTextTranslator : IAdvancedLlmTextTranslat
     public async Task<string> TrimCueForDurationAsync(string translatedText, double targetSlotSeconds, string targetLanguage, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(translatedText)) return translatedText;
+        translatedText = StripLeadingBatchBracketPrefix(translatedText);
         try
         {
             string raw = await ExecuteWithKeyRotationAsync("You tighten dubbed dialogue without changing its core meaning.", $"Rewrite this {targetLanguage} line naturally to fit {targetSlotSeconds.ToString("0.###", CultureInfo.InvariantCulture)} seconds. Return only the revised line:\n{translatedText}", ct).ConfigureAwait(false);
-            string result = StripJsonFence(raw).Trim();
-            if (result.StartsWith("[0]", StringComparison.Ordinal) && TryParseNumberedLines(result, 1, out string[] parsed)) result = parsed[0];
+            string result = StripLeadingBatchBracketPrefix(StripJsonFence(raw).Trim());
             return !string.IsNullOrWhiteSpace(result) && result.Length <= translatedText.Trim().Length ? result : translatedText;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -923,7 +935,7 @@ public sealed partial class LlmDialogueTextTranslator : IAdvancedLlmTextTranslat
                 int.TryParse(m.Groups["idx"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx) &&
                 idx >= 0 && idx < expectedCount)
             {
-                map[idx] = m.Groups["text"].Value.Trim();
+                map[idx] = StripLeadingBatchBracketPrefix(m.Groups["text"].Value.Trim());
             }
         }
 
@@ -939,7 +951,7 @@ public sealed partial class LlmDialogueTextTranslator : IAdvancedLlmTextTranslat
 
         string[] plain = rawResponse
             .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-            .Select(static l => NumberedLineRegex().Replace(l.Trim(), "${text}").Trim())
+            .Select(static l => StripLeadingBatchBracketPrefix(l.Trim()))
             .Where(static l => l.Length > 0 && !l.StartsWith("```", StringComparison.Ordinal))
             .ToArray();
 

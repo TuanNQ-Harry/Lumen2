@@ -30,8 +30,8 @@ public sealed class DubAudioPlayer : IDubAudioPlayer
     public static string BuildAudioFilterChain(string? profile) => NormalizeAudioProfile(profile) switch
     {
         "Raw" => "scaletempo2",
-        "CleanLoud" => "scaletempo2,lavfi=[highpass=f=80:poles=2,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]",
-        _ => "scaletempo2,lavfi=[highpass=f=85:poles=2,equalizer=f=180:width_type=o:width=1.1:g=-1.5,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]",
+        "CleanLoud" => "scaletempo2,lavfi=[highpass=f=80:poles=2,acompressor=threshold=0.08:ratio=2.4:attack=10:release=120:makeup=2.6,alimiter=level=false:limit=0.84:attack=2:release=40]",
+        _ => "scaletempo2,lavfi=[highpass=f=85:poles=2,equalizer=f=180:width_type=o:width=1.1:g=-1.5,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.08:ratio=2.4:attack=10:release=120:makeup=2.6,alimiter=level=false:limit=0.84:attack=2:release=40]",
     };
 
     /// <inheritdoc />

@@ -5,6 +5,13 @@ namespace Lumen2.Tests.Translation;
 
 public sealed class VietnameseSpeechNormalizerTests
 {
+    [Theory]
+    [InlineData("[1 | 7.14] Xin chào", "Xin chào")]
+    [InlineData("[0 | 2] Cảm ơn bạn", "Cảm ơn bạn")]
+    [InlineData("[0 | 2] [spk0|F] Xin chào", "[spk0|F] Xin chào")]
+    public void RemovesOnlyNumericBatchPrefix(string input, string expected) =>
+        VietnameseSpeechNormalizer.NormalizeForSpeech(input).Should().Be(expected);
+
     [Fact]
     public void NormalizesSymbolsDatesTimesAndPromotions()
     {

@@ -8,6 +8,22 @@ namespace Lumen2.Tests.Translation;
 public sealed class DubbedAudioExporterTests
 {
     [Fact]
+    public async Task ExportUsesManifestVoicesAndSeparateCacheKeysForIdenticalText()
+    {
+        var root = Directory.CreateTempSubdirectory("Lumen2-voices-");
+        var cache = new DubbingClipCache(Path.Combine(root.FullName, "cache"));
+        var provider = new FakeProvider();
+        var voices = new Dictionary<string, string> { ["spk0"] = "voice-A", ["spk1"] = "voice-B" };
+        TranslatedCue[] cues = [new(TimeSpan.Zero, TimeSpan.FromSeconds(1), "hello", null, "spk0"),
+            new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), "hello", null, "spk1")];
+        var exporter = new DubbedAudioExporter(FfmpegAudioExtractor.FindFfmpegExecutable()!);
+        await exporter.ExportAsync(cues, provider, cache, new(SpeakerVoiceMap: voices), Path.Combine(root.FullName, "result.wav"));
+        provider.Voices.Should().Equal("voice-A", "voice-B");
+        foreach (string voice in voices.Values)
+            cache.TryGet(DubbingClipCache.ComputeKey(provider.BackendName, voice, "vi", "hello", 1, null), out _).Should().BeTrue();
+    }
+
+    [Fact]
     public void BuildAtempoFilterChain_SplitsFactorsOutsideRange()
     {
         DubbedAudioExporter.BuildAtempoFilterChain(1.0).Should().Be("atempo=1.000");
@@ -110,11 +126,13 @@ public sealed class DubbedAudioExporterTests
 
     private sealed class FakeProvider : IDubbingTtsProvider
     {
+        public List<string?> Voices { get; } = [];
         public int SynthesisCount { get; private set; }
         public string BackendName => "Fake";
         public bool IsAvailable => true;
         public Task<DubbedClip> SynthesizeAsync(DubbingOptions options, string outputPath, CancellationToken ct = default)
         {
+            Voices.Add(options.VoiceId);
             SynthesisCount++;
             Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
             DubbedAudioExporter.WritePcm16MonoWav(outputPath, [0.1f, 0.2f, 0.1f, 0f], 24_000);
