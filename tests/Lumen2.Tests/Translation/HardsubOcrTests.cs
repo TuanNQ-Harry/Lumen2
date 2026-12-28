@@ -22,6 +22,82 @@ namespace Lumen2.Tests.Translation;
 public sealed class HardsubOcrTests
 {
     [Fact]
+    public void SortAndJoinFrameBlocks_ClustersRowsBeforeLeftToRightSort()
+    {
+        string text = HardsubOcrTranslator.AssembleSubtitleWithConfidence(
+        [
+            new OcrDetectedBlock(0.20f, 0.30f, 0.42f, 0.50f, "were", 0.98f),
+            new OcrDetectedBlock(0.18f, 0.28f, 0.08f, 0.18f, "this", 0.98f),
+            new OcrDetectedBlock(0.21f, 0.31f, 0.20f, 0.40f, "village", 0.98f),
+            new OcrDetectedBlock(0.19f, 0.29f, 0.54f, 0.66f, "cursed.", 0.98f),
+            new OcrDetectedBlock(0.58f, 0.68f, 0.45f, 0.53f, "were", 0.98f),
+            new OcrDetectedBlock(0.56f, 0.66f, 0.10f, 0.20f, "this", 0.98f),
+            new OcrDetectedBlock(0.59f, 0.69f, 0.22f, 0.42f, "village", 0.98f),
+            new OcrDetectedBlock(0.57f, 0.67f, 0.57f, 0.69f, "cursed.", 0.98f)
+        ]).Text;
+
+        text.Should().Be("this village were cursed. this village were cursed.");
+    }
+
+    [Fact]
+    public void CoalesceCues_CollapsesScreenshotDuplicatesAndScrambledFrames()
+    {
+        string[] lines =
+        [
+            "Over a hundred years ago,",
+            "this village were all cursed.",
+            "this village the women in were allcursed.",
+            "this village in were all Icursed.",
+            "this village cursed. were",
+            "die the moment virginity. their",
+            "They'll die the moment virginity. their",
+            "Virgmnitt. die the lose their",
+            "die the moment virginity. their",
+            "by receiving Only re yang pu inside, essence",
+            "esscnicinnsidee Only by pure yang essence"
+        ];
+        var observations = lines.Select((line, index) =>
+            new OcrFrameObservation(TimeSpan.FromSeconds(index * 0.7), line, 0.92f)).ToArray();
+
+        IReadOnlyList<TranslatedCue> cues = HardsubOcrTranslator.CoalesceFrameObservations(
+            observations, TimeSpan.FromSeconds(0.5));
+
+        cues.Should().HaveCountLessThanOrEqualTo(4);
+        cues.Select(c => c.EnglishText).Should().NotContain(x => x.Contains("Virgmnitt", StringComparison.OrdinalIgnoreCase));
+        cues.Select(c => c.EnglishText).Should().NotContain(x => x.Contains("esscnicinnsidee", StringComparison.OrdinalIgnoreCase));
+        cues.Should().Contain(c => c.EnglishText.Contains("They'll", StringComparison.Ordinal));
+        cues.Should().Contain(c => c.EnglishText.Contains("yang", StringComparison.OrdinalIgnoreCase) &&
+            c.EnglishText.Contains("essence", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void CoalesceCues_DoesNotMergeUnrelatedSentencesWithShortSubsequenceTokens()
+    {
+        var observations = new[]
+        {
+            new OcrFrameObservation(TimeSpan.Zero, "The man waited for another train.", 0.92f),
+            new OcrFrameObservation(TimeSpan.FromSeconds(0.7), "Together they stood near the door.", 0.92f)
+        };
+
+        HardsubOcrTranslator.CoalesceFrameObservations(observations, TimeSpan.FromSeconds(0.5))
+            .Should().HaveCount(2);
+    }
+
+    [Fact]
+    public void CoalesceCues_CollapsesGenericFuzzyDuplicates()
+    {
+        var observations = new[]
+        {
+            new OcrFrameObservation(TimeSpan.Zero, "The captain opened the locked gate.", 0.92f),
+            new OcrFrameObservation(TimeSpan.FromSeconds(0.7), "captain locked gate.", 0.92f),
+            new OcrFrameObservation(TimeSpan.FromSeconds(1.4), "The captian opend the locked gate.", 0.92f)
+        };
+
+        HardsubOcrTranslator.CoalesceFrameObservations(observations, TimeSpan.FromSeconds(0.5))
+            .Should().ContainSingle();
+    }
+
+    [Fact]
     public void SelectSubtitleCropBand_PicksStrongBandAndFallsBackOnLowConfidence()
     {
         FfmpegSubtitleFrameExtractor.SelectSubtitleCropBand([(0.48, 0.9), (0.78, 0.2)]).TopFraction.Should().BeInRange(0.40, 0.60);

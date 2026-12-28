@@ -37,6 +37,8 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         public bool Failed { get; set; }
     }
 
+    private readonly record struct PlayedCue(double StartSec, double PlayedAtSec, string NormalizedText, HashSet<string> Tokens);
+
     private readonly IDubbingTtsProvider _provider;
     private readonly DubbingClipCache _cache;
     private readonly IDubAudioPlayer _audioPlayer;
@@ -45,6 +47,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     private readonly object _gate = new();
     private readonly List<CueState> _cues = [];
     private readonly HashSet<string> _playedCueKeys = new(StringComparer.Ordinal);
+    private readonly List<PlayedCue> _recentPlayed = [];
     private readonly CancellationTokenSource _lifetimeCts = new();
     private readonly SemaphoreSlim _synthesisSlots;
     private readonly Timer _rampTimer;
@@ -167,6 +170,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             double end = durationSeconds is null ? double.PositiveInfinity : startSeconds + durationSeconds.Value;
             states = _cues.Where(s => !s.Failed && !ShouldSkipUntranslatedCue(s.Cue, settings.TargetLanguage) &&
                 s.Cue.Start.TotalSeconds >= startSeconds - 0.1 && s.Cue.Start.TotalSeconds <= end).ToArray();
+            states = states.OrderBy(s => Math.Abs(s.Cue.Start.TotalSeconds - startSeconds)).ToArray();
         }
 
         int synthesized = 0, reused = 0, skipped = 0, done = 0;
@@ -177,6 +181,18 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             ct.ThrowIfCancellationRequested();
             try
             {
+                lock (_gate)
+                {
+                    if (IsDuplicateOfRecentOrNearbyLocked(state, startSeconds) || startSeconds - state.Cue.Start.TotalSeconds > 1.0)
+                    {
+                        _playedCueKeys.Add(state.Key);
+                        skipped++;
+                        DiagnosticMessage?.Invoke("Skipped duplicate/stale cue to catch up");
+                        done++;
+                        progress?.Report((done, states.Length, "Skipped"));
+                        continue;
+                    }
+                }
                 if (_cache.TryGet(state.CacheKey, out string cachedPath))
                 {
                     lock (_gate)
@@ -281,6 +297,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         {
             _positionSeconds = Math.Max(0.0, newPositionSeconds);
             _activeKey = null;
+            _recentPlayed.RemoveAll(p => p.StartSec >= newPositionSeconds - 0.25);
             foreach (CueState state in _cues.Where(s => s.Cue.Start.TotalSeconds >= newPositionSeconds - 0.25))
             {
                 _playedCueKeys.Remove(state.Key);
@@ -339,6 +356,35 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     internal static bool IsCueStale(TranslatedCue cue, double positionSeconds, double maxDriftSeconds = 1.5) =>
         positionSeconds - cue.Start.TotalSeconds > maxDriftSeconds;
 
+    internal static bool IsDuplicateOrNearDuplicate(string a, string b)
+    {
+        string first = NormalizeSemanticText(a);
+        string second = NormalizeSemanticText(b);
+        if (first.Length == 0 || second.Length == 0) return false;
+        if (string.Equals(first, second, StringComparison.OrdinalIgnoreCase)) return true;
+        HashSet<string> firstTokens = ComputeTokens(first);
+        HashSet<string> secondTokens = ComputeTokens(second);
+        return firstTokens.Count >= 3 && secondTokens.Count >= 3 && ComputeTokenJaccard(first, second) >= 0.55;
+    }
+
+    internal static double ComputeTokenJaccard(string a, string b)
+    {
+        HashSet<string> first = ComputeTokens(a);
+        HashSet<string> second = ComputeTokens(b);
+        if (first.Count == 0 || second.Count == 0) return 0;
+        return (double)first.Intersect(second, StringComparer.OrdinalIgnoreCase).Count() /
+            first.Union(second, StringComparer.OrdinalIgnoreCase).Count();
+    }
+
+    private static string NormalizeSemanticText(string text) =>
+        string.Join(' ', (text ?? string.Empty).Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).Trim();
+
+    private static HashSet<string> ComputeTokens(string text) =>
+        NormalizeSemanticText(text).Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select(static token => new string(token.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant())
+            .Where(static token => token.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
     internal static bool ShouldSkipUntranslatedCue(TranslatedCue cue, string targetLanguage)
     {
         if (string.IsNullOrWhiteSpace(cue.EnglishText)) return true;
@@ -385,11 +431,28 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             if (_stopped) return;
             settings = _settings;
             candidates = _cues.Where(s => !s.Failed && s.Clip is null && s.SynthesisTask is null && !_playedCueKeys.Contains(s.Key) &&
-                s.Cue.Start.TotalSeconds <= positionSeconds + Math.Max(0.0, settings.LookaheadSeconds)).ToArray();
+                s.Cue.Start.TotalSeconds >= positionSeconds - 1.0 &&
+                s.Cue.Start.TotalSeconds <= positionSeconds + Math.Max(0.0, settings.LookaheadSeconds))
+                .OrderBy(s => Math.Abs(s.Cue.Start.TotalSeconds - positionSeconds)).ToArray();
         }
 
         foreach (CueState state in candidates)
         {
+            bool duplicate;
+            lock (_gate)
+            {
+                duplicate = IsDuplicateOfRecentOrNearbyLocked(state, positionSeconds) ||
+                    candidates.Any(other => other != state &&
+                        Math.Abs(other.Cue.Start.TotalSeconds - state.Cue.Start.TotalSeconds) <= 3.0 &&
+                        Math.Abs(other.Cue.Start.TotalSeconds - positionSeconds) < Math.Abs(state.Cue.Start.TotalSeconds - positionSeconds) &&
+                        IsDuplicateOrNearDuplicate(other.Cue.EnglishText, state.Cue.EnglishText));
+                if (duplicate) _playedCueKeys.Add(state.Key);
+            }
+            if (duplicate)
+            {
+                DiagnosticMessage?.Invoke("Skipped duplicate/stale cue to catch up");
+                continue;
+            }
             if (_cache.TryGet(state.CacheKey, out string cachedPath))
             {
                 lock (_gate) state.Clip = new DubbedClip(cachedPath, state.Cue.Duration, _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
@@ -456,15 +519,25 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         lock (_gate)
         {
             if (_stopped || _paused || _activeKey is not null) return;
-            next = _cues.FirstOrDefault(s => !_playedCueKeys.Contains(s.Key) && !s.Failed && s.Clip is not null);
+            next = _cues.Where(s => !_playedCueKeys.Contains(s.Key) && !s.Failed && s.Clip is not null)
+                .OrderBy(s => Math.Abs(s.Cue.Start.TotalSeconds - positionSeconds))
+                .FirstOrDefault();
             settings = _settings;
         }
 
         if (next is null) return;
-        if (IsCueStale(next.Cue, positionSeconds))
+        bool newerReady = false;
+        lock (_gate)
+        {
+            newerReady = _cues.Any(s => s != next && !_playedCueKeys.Contains(s.Key) && !s.Failed && s.Clip is not null &&
+                s.Cue.Start > next.Cue.Start && s.Cue.Start.TotalSeconds <= positionSeconds + 0.15);
+        }
+        if (IsCueStale(next.Cue, positionSeconds) ||
+            (newerReady && positionSeconds - next.Cue.Start.TotalSeconds > 0.6) ||
+            IsDuplicateOfRecentOrNearby(next, positionSeconds))
         {
             lock (_gate) _playedCueKeys.Add(next.Key);
-            DiagnosticMessage?.Invoke($"Skipped stale dubbing cue at {next.Cue.Start.TotalSeconds:F2}s.");
+            DiagnosticMessage?.Invoke("Skipped duplicate/stale cue to catch up");
             TryStartReadyCue(positionSeconds);
             return;
         }
@@ -476,11 +549,35 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         {
             _activeKey = next.Key;
             _playedCueKeys.Add(next.Key);
+            foreach (CueState state in _cues.Where(s => s != next && !_playedCueKeys.Contains(s.Key) && s.Cue.Start < next.Cue.Start))
+            {
+                _playedCueKeys.Add(state.Key);
+            }
+            string normalized = NormalizeSemanticText(next.Cue.EnglishText);
+            _recentPlayed.Add(new PlayedCue(next.Cue.Start.TotalSeconds, positionSeconds, normalized, ComputeTokens(normalized)));
+            _recentPlayed.RemoveAll(p => positionSeconds - p.PlayedAtSec > 20.0);
         }
         _audioPlayer.PlayClip(next.Clip.AudioPath, Math.Clamp(settings.DubVolumePercent, 0.0, 150.0), speed);
         double attenuation = AudioPreflightAnalyzer.DbToLinearGain(Math.Min(0.0, settings.SourceAttenuationDb));
         BeginRamp(_duckTarget.DuckFactor, Math.Clamp(settings.DuckLevel * attenuation, 0.0, 1.0), settings.DuckRampMs);
         PublishDiagnostics("Playing");
+    }
+
+    private bool IsDuplicateOfRecentOrNearby(CueState candidate, double positionSeconds)
+    {
+        lock (_gate) return IsDuplicateOfRecentOrNearbyLocked(candidate, positionSeconds);
+    }
+
+    private bool IsDuplicateOfRecentOrNearbyLocked(CueState candidate, double positionSeconds)
+    {
+        string text = candidate.Cue.EnglishText;
+        if (_recentPlayed.Any(p => Math.Abs(p.StartSec - candidate.Cue.Start.TotalSeconds) <= 3.0 &&
+            IsDuplicateOrNearDuplicate(p.NormalizedText, text))) return true;
+
+        return _cues.Any(other => other != candidate && !_playedCueKeys.Contains(other.Key) &&
+            Math.Abs(other.Cue.Start.TotalSeconds - candidate.Cue.Start.TotalSeconds) <= 3.0 &&
+            IsDuplicateOrNearDuplicate(other.Cue.EnglishText, text) &&
+            Math.Abs(other.Cue.Start.TotalSeconds - positionSeconds) < Math.Abs(candidate.Cue.Start.TotalSeconds - positionSeconds));
     }
 
     private TimeSpan GetSlot(CueState state)

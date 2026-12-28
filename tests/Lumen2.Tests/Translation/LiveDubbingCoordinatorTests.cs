@@ -9,6 +9,20 @@ namespace Lumen2.Tests.Translation;
 public sealed class LiveDubbingCoordinatorTests
 {
     [Fact]
+    public void IsDuplicateOrNearDuplicate_DetectsRepetitiveScreenshotCues()
+    {
+        LiveDubbingCoordinator.IsDuplicateOrNearDuplicate(
+            "Ngôi làng này đều bị nguyền rủa.",
+            "ngôi làng này đều bị nguyền rủa.").Should().BeTrue();
+        LiveDubbingCoordinator.IsDuplicateOrNearDuplicate(
+            "Ngôi làng này đều bị nguyền rủa.",
+            "Ngôi làng này bị nguyền rủa. đã").Should().BeTrue();
+        LiveDubbingCoordinator.ComputeTokenJaccard(
+            "Ngôi làng này đều bị nguyền rủa.",
+            "Ngôi làng này bị nguyền rủa. đã").Should().BeGreaterThanOrEqualTo(0.55);
+    }
+
+    [Fact]
     public void ComputeSlotFitSpeed_ScalesWithinCapAndRespectsPlaybackSpeed() =>
         LiveDubbingCoordinator.ComputeSlotFitSpeed(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(2), 1.1, 1.35).Should().BeApproximately(1.485, 0.001);
 
@@ -126,6 +140,25 @@ public sealed class LiveDubbingCoordinatorTests
     }
 
     [Fact]
+    public async Task Coordinator_CatchUpStartsNewestReadyCueAndSkipsEarlierCue()
+    {
+        var provider = new FakeProvider();
+        var player = new FakePlayer();
+        await using var coordinator = NewCoordinator(provider, player, new FakeDuck());
+        coordinator.UpdateSettings(new LiveDubbingSettings(DuckPreRollSeconds: 0.3, DuckRampMs: 0));
+        coordinator.UpdateCues([Cue(0.5, 1.5, "earlier"), Cue(1.8, 2.8, "newer")]);
+        coordinator.OnPositionChanged(0);
+        await WaitUntil(() => provider.CallCount == 2 && coordinator.PendingSynthesisCount == 0);
+
+        coordinator.OnPositionChanged(1.6);
+        player.PlayCalls.Should().ContainSingle();
+        provider.TextByPath[player.PlayCalls[0].Path].Should().Be("newer");
+
+        player.Finish();
+        player.PlayCalls.Should().ContainSingle();
+    }
+
+    [Fact]
     public async Task Coordinator_OnPauseChanged_ForwardsToAudioPlayer()
     {
         var player = new FakePlayer();
@@ -151,8 +184,8 @@ public sealed class LiveDubbingCoordinatorTests
     private static LiveDubbingCoordinator NewCoordinator(FakeProvider provider, FakePlayer player, FakeDuck duck) =>
         new(provider, new DubbingClipCache(Path.Combine(Path.GetTempPath(), "Lumen2Tests", Guid.NewGuid().ToString("N"))), player, duck);
 
-    private static TranslatedCue Cue(double start, double end) =>
-        new(TimeSpan.FromSeconds(start), TimeSpan.FromSeconds(end), "hello");
+    private static TranslatedCue Cue(double start, double end, string text = "hello") =>
+        new(TimeSpan.FromSeconds(start), TimeSpan.FromSeconds(end), text);
 
     private static async Task WaitUntil(Func<bool> condition)
     {
@@ -166,6 +199,7 @@ public sealed class LiveDubbingCoordinatorTests
         public bool IsAvailable => true;
         public int CallCount { get; private set; }
         public TimeSpan Delay { get; init; }
+        public ConcurrentDictionary<string, string> TextByPath { get; } = new();
 
         public async Task<DubbedClip> SynthesizeAsync(DubbingOptions options, string outputPath, CancellationToken ct = default)
         {
@@ -173,6 +207,7 @@ public sealed class LiveDubbingCoordinatorTests
             await Task.Delay(Delay, ct);
             Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
             await File.WriteAllBytesAsync(outputPath, [1, 2, 3], ct);
+            TextByPath[outputPath] = options.Text;
             return new DubbedClip(outputPath, TimeSpan.FromSeconds(1), "voice", BackendName, [], false);
         }
 

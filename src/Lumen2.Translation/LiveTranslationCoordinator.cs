@@ -390,14 +390,18 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
         string? targetLanguage,
         bool allowNativeSourceScript = false)
     {
+        IReadOnlyList<TranslatedCue> Finish(IEnumerable<TranslatedCue> cues) =>
+            CollapseNearDuplicateCues(
+                SubtitleTextCleaner.FilterAndNormalizeCues(cues.ToArray(), sourceLanguage, targetLanguage, allowNativeSourceScript));
+
         if (existing.Count == 0)
         {
-            return SubtitleTextCleaner.FilterAndNormalizeCues(incoming, sourceLanguage, targetLanguage, allowNativeSourceScript);
+            return Finish(incoming);
         }
 
         if (incoming.Count == 0)
         {
-            return existing;
+            return Finish(existing);
         }
 
         if (overlapEnd <= overlapStart)
@@ -405,7 +409,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             var combinedSimple = new List<TranslatedCue>(existing.Count + incoming.Count);
             combinedSimple.AddRange(existing);
             combinedSimple.AddRange(incoming);
-            return SubtitleTextCleaner.FilterAndNormalizeCues(combinedSimple, sourceLanguage, targetLanguage, allowNativeSourceScript);
+            return Finish(combinedSimple);
         }
 
         TimeSpan tolerance = TimeSpan.FromMilliseconds(500);
@@ -473,7 +477,7 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                     merged.Add(cue);
                 }
 
-                return SubtitleTextCleaner.FilterAndNormalizeCues(merged, sourceLanguage, targetLanguage, allowNativeSourceScript);
+                return Finish(merged);
             }
         }
 
@@ -517,7 +521,66 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
             }
         }
 
-        return SubtitleTextCleaner.FilterAndNormalizeCues(merged, sourceLanguage, targetLanguage, allowNativeSourceScript);
+        return Finish(merged);
+    }
+
+    private static IReadOnlyList<TranslatedCue> CollapseNearDuplicateCues(IReadOnlyList<TranslatedCue> cues)
+    {
+        var result = new List<TranslatedCue>();
+        foreach (TranslatedCue cue in cues.OrderBy(static c => c.Start))
+        {
+            int match = -1;
+            for (int i = result.Count - 1; i >= 0; i--)
+            {
+                TranslatedCue prior = result[i];
+                if (cue.Start - prior.End > TimeSpan.FromSeconds(2.0)) break;
+                if (TokenJaccard(prior.RawChineseText, cue.RawChineseText) >= 0.60 ||
+                    TokenJaccard(prior.EnglishText, cue.EnglishText) >= 0.60)
+                {
+                    match = i;
+                    break;
+                }
+            }
+
+            if (match < 0)
+            {
+                result.Add(cue);
+                continue;
+            }
+
+            TranslatedCue priorCue = result[match];
+            bool useIncoming = CleanerCueScore(cue) > CleanerCueScore(priorCue);
+            TranslatedCue winner = useIncoming ? cue : priorCue;
+            result[match] = winner with
+            {
+                Start = priorCue.Start < cue.Start ? priorCue.Start : cue.Start,
+                End = priorCue.End > cue.End ? priorCue.End : cue.End
+            };
+        }
+
+        return result;
+    }
+
+    private static double TokenJaccard(string? first, string? second)
+    {
+        HashSet<string> a = Tokens(first);
+        HashSet<string> b = Tokens(second);
+        if (a.Count == 0 || b.Count == 0) return 0;
+        return (double)a.Intersect(b, StringComparer.OrdinalIgnoreCase).Count() /
+            a.Union(b, StringComparer.OrdinalIgnoreCase).Count();
+    }
+
+    private static HashSet<string> Tokens(string? text) =>
+        (text ?? string.Empty).Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Select(static token => new string(token.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant())
+            .Where(static token => token.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    private static double CleanerCueScore(TranslatedCue cue)
+    {
+        string text = string.IsNullOrWhiteSpace(cue.EnglishText) ? cue.RawChineseText ?? string.Empty : cue.EnglishText;
+        int garbage = System.Text.RegularExpressions.Regex.Matches(text, "[bcdfghjklmnpqrstvwxyz]{4,}", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Count;
+        return Tokens(text).Count + text.Count(char.IsLetter) * 0.01 - garbage * 0.5;
     }
 
     /// <inheritdoc />
