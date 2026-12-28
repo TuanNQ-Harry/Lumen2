@@ -68,13 +68,14 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         _frameExtractor = frameExtractor ?? new FfmpegSubtitleFrameExtractor();
 
         var ocr = new RapidOcr();
-        int threads = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
+        int threads = Math.Clamp(Environment.ProcessorCount * 2 / 3, 2, 8);
         using var sessionOptions = RapidOcr.GetDefaultSessionOptions(threads);
         ocr.InitModels(config.ModelSet, sessionOptions);
         _ownedOcr = ocr;
 
         RapidOcrOptions ocrOpts = config.UsesPPOCRv6
-            ? RapidOcrOptions.PPOCRv6 with { LimitSideLen = 960, DoAngle = false, TextScore = MinCharScore }
+            // LimitSideLen = 480 prevents DB-Net word-box fragmentation and keeps CPU OCR faster than realtime.
+            ? RapidOcrOptions.PPOCRv6 with { LimitSideLen = 480, DoAngle = false, TextScore = MinCharScore }
             : RapidOcrOptions.Default with { ImgResize = 480, Padding = 20, DoAngle = false, TextScore = MinCharScore };
 
         _recognizeFrameBlocks = (frame, ct) => RunRapidOcrOnFrame(ocr, ocrOpts, frame, ct);

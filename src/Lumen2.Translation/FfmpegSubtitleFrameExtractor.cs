@@ -11,7 +11,7 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
 {
     public const int TargetFrameWidth = 960;
     public const int TargetFrameHeight = 192;
-    public const double DefaultSampleFps = 2.0;
+    public const double DefaultSampleFps = 1.0;
 
     private readonly Lazy<string?> _ffmpegPath;
     private int _d3d11vaDisabled;
@@ -35,8 +35,8 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
         TimeSpan duration,
         double fps = DefaultSampleFps,
         bool useHardwareDecode = true,
-        double subtitleCropTopFraction = 0.66,
-        double subtitleCropHeightFraction = 0.32)
+        double subtitleCropTopFraction = 0.62,
+        double subtitleCropHeightFraction = 0.34)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mediaPath);
         ArgumentOutOfRangeException.ThrowIfLessThan(start, TimeSpan.Zero);
@@ -86,8 +86,8 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
     /// <summary>Selects a subtitle crop band from sampled vertical text-energy scores.</summary>
     internal static (double TopFraction, double HeightFraction) SelectSubtitleCropBand(
         IReadOnlyList<(double YFraction, double Score)> bandScores,
-        double defaultTop = 0.66,
-        double defaultHeight = 0.32)
+        double defaultTop = 0.62,
+        double defaultHeight = 0.34)
     {
         if (bandScores is null || bandScores.Count == 0) return (defaultTop, defaultHeight);
         (double y, double score) best = bandScores
@@ -104,8 +104,8 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
     internal async Task<(double TopFraction, double HeightFraction)> DetectSubtitleBandAsync(
         string mediaPath, TimeSpan duration, CancellationToken ct = default)
     {
-        const double defaultTop = 0.66;
-        const double defaultHeight = 0.32;
+        const double defaultTop = 0.62;
+        const double defaultHeight = 0.34;
         try
         {
             if (duration <= TimeSpan.Zero) return (defaultTop, defaultHeight);

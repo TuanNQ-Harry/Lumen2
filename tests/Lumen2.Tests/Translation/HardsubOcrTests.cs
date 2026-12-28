@@ -101,7 +101,7 @@ public sealed class HardsubOcrTests
     public void SelectSubtitleCropBand_PicksStrongBandAndFallsBackOnLowConfidence()
     {
         FfmpegSubtitleFrameExtractor.SelectSubtitleCropBand([(0.48, 0.9), (0.78, 0.2)]).TopFraction.Should().BeInRange(0.40, 0.60);
-        FfmpegSubtitleFrameExtractor.SelectSubtitleCropBand([(0.48, 0.01)]).Should().Be((0.66, 0.32));
+        FfmpegSubtitleFrameExtractor.SelectSubtitleCropBand([(0.48, 0.01)]).Should().Be((0.62, 0.34));
         HardsubOcrTranslator.IsLikelyWatermarkText("TG:@duanjiugou").Should().BeTrue();
         HardsubOcrTranslator.IsPersistentRepeatedText(
         [
@@ -133,7 +133,8 @@ public sealed class HardsubOcrTests
                 useHardwareDecode: true);
 
             hwArgs.Should().ContainInOrder("-hwaccel", "d3d11va", "-ss", "12.5", "-t", "8.25", "-i", @"C:\media\clip.mp4", "-an");
-            hwArgs.Should().Contain(a => a.Contains("fps=2.5,crop=iw:ih*0.32:0:ih*0.66,scale=960:192", StringComparison.Ordinal));
+            hwArgs.Should().Contain(a => a.Contains("fps=2.5,crop=iw:ih*0.34:0:ih*0.62,scale=960:192", StringComparison.Ordinal));
+            FfmpegSubtitleFrameExtractor.DefaultSampleFps.Should().Be(1.0);
             hwArgs.Should().NotContain(a => a.Contains("pad=", StringComparison.Ordinal));
             hwArgs.Should().ContainInOrder("-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1");
 
@@ -223,11 +224,11 @@ public sealed class HardsubOcrTests
         ocrCalls.Should().Be(3); // Frame 1 skipped via pixel diff while still extending Cue 1!
         res.Cues.Should().HaveCount(2);
         res.Cues[0].Start.Should().Be(TimeSpan.FromSeconds(274.0));
-        res.Cues[0].End.Should().Be(TimeSpan.FromSeconds(275.5));
+        res.Cues[0].End.Should().Be(TimeSpan.FromSeconds(276.0));
         res.Cues[0].EnglishText.Should().Be("我靠，要是现在出声！");
         res.Cues[0].RawChineseText.Should().Be("我靠，要是现在出声！");
         res.Cues[1].Start.Should().Be(TimeSpan.FromSeconds(275.5));
-        res.Cues[1].End.Should().Be(TimeSpan.FromSeconds(276.0));
+        res.Cues[1].End.Should().Be(TimeSpan.FromSeconds(276.5));
         res.Cues[1].EnglishText.Should().Be("明月一定会觉得我是个变态");
 
         HardsubOcrTranslator.AssembleSubtitleTextFromBlocks(
