@@ -12,7 +12,7 @@ public sealed record DubbedAudioExportOptions(
     double MaxDubSpeed = 1.35,
     double BaseRate = 1.0,
     string? ReferenceAudioPath = null,
-    int SampleRateHz = 24_000,
+    int SampleRateHz = 48_000,
     TimeSpan? TotalDuration = null);
 
 /// <summary>Summary of a dubbed audio export.</summary>
@@ -21,7 +21,8 @@ public sealed record DubbedAudioExportResult(string OutputPath, int SynthesizedC
 /// <summary>Synthesizes, decodes, mixes, and encodes translated cue audio.</summary>
 public sealed class DubbedAudioExporter
 {
-    private sealed record DecodedClip(int StartSample, float[] Samples);
+    private sealed record PreparedClip(TranslatedCue Cue, string ClipPath, TimeSpan MeasuredDuration);
+    private sealed record DecodedClip(long StartSample, float[] Samples);
     private readonly string? _ffmpegPath;
 
     /// <summary>Creates an exporter using an optional FFmpeg executable path.</summary>
@@ -128,7 +129,7 @@ public sealed class DubbedAudioExporter
         var selected = cues.Where(c => !string.IsNullOrWhiteSpace(c.EnglishText)).OrderBy(c => c.Start).ToArray();
         if (selected.Length == 0) throw new ArgumentException("At least one cue must contain English text.", nameof(cues));
         string voiceId = VoiceCatalog.ResolveVoiceId(options.TargetLanguage, options.VoiceId);
-        var decoded = new List<DecodedClip>(selected.Length);
+        var prepared = new List<PreparedClip>(selected.Length);
         int synthesized = 0, reused = 0, skipped = 0;
 
         for (int index = 0; index < selected.Length; index++)
@@ -146,7 +147,7 @@ public sealed class DubbedAudioExporter
                 if (cache.TryGet(key, out string cachedPath))
                 {
                     clipPath = cachedPath;
-                    clip = new DubbedClip(clipPath, cue.Duration, voiceId, provider.BackendName, [], true);
+                    clip = new DubbedClip(clipPath, cache.GetOrMeasureDuration(clipPath, cue.Duration), voiceId, provider.BackendName, [], true);
                     reused++;
                 }
                 else
@@ -159,10 +160,8 @@ public sealed class DubbedAudioExporter
                     synthesized++;
                 }
 
-                TimeSpan slot = cue.Duration > TimeSpan.Zero ? cue.Duration : TimeSpan.FromSeconds(0.4);
-                double speed = LiveDubbingCoordinator.ComputeSlotFitSpeed(clip.EstimatedDuration, slot, 1.0, options.MaxDubSpeed);
-                float[] samples = await DecodeAsync(clipPath, options.SampleRateHz, speed, ct).ConfigureAwait(false);
-                decoded.Add(new DecodedClip(ToSampleIndex(cue.Start, options.SampleRateHz), samples));
+                TimeSpan measured = clip.EstimatedDuration > TimeSpan.Zero ? clip.EstimatedDuration : cache.GetOrMeasureDuration(clipPath, cue.Duration);
+                prepared.Add(new PreparedClip(cue, clipPath, measured));
                 progress?.Report((index + 1, selected.Length, $"Prepared cue {index + 1}/{selected.Length}"));
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -173,40 +172,79 @@ public sealed class DubbedAudioExporter
             }
         }
 
-        long furthest = decoded.Count == 0 ? 0 : decoded.Max(c => (long)c.StartSample + c.Samples.Length);
-        long requested = options.TotalDuration is { } duration && duration > TimeSpan.Zero
-            ? ToSampleIndex(duration, options.SampleRateHz) : 0;
-        int timelineLength = checked((int)Math.Max(furthest, requested));
-        var timeline = new float[timelineLength];
-        foreach (DecodedClip clip in decoded) MixClipIntoTimeline(timeline, clip.Samples, clip.StartSample);
+        if (prepared.Count == 0) throw new InvalidOperationException("No cue audio could be prepared for export.");
+        CueScheduleInput[] scheduleInputs = prepared.Select(p => new CueScheduleInput(p.Cue.Start.TotalSeconds, p.Cue.End.TotalSeconds, p.MeasuredDuration.TotalSeconds)).ToArray();
+        double requestedSeconds = options.TotalDuration is { } duration && duration > TimeSpan.Zero ? duration.TotalSeconds : 0;
+        double lastRawEnd = prepared.Max(p => p.Cue.End.TotalSeconds + p.MeasuredDuration.TotalSeconds);
+        double horizonSeconds = Math.Max(requestedSeconds, lastRawEnd + 2.0);
+        IReadOnlyList<ScheduledClipSlot> slots = DubTimelineScheduler.Schedule(scheduleInputs, horizonSeconds, 1.0, 1.15, options.MaxDubSpeed);
+        long timelineLength = checked((long)Math.Ceiling(Math.Max(horizonSeconds, slots.Count == 0 ? 0 : slots.Max(s => s.ExpectedEndSeconds)) * options.SampleRateHz));
         string fullOutput = Path.GetFullPath(outputPath);
+        string directory = Path.GetDirectoryName(fullOutput) ?? Directory.GetCurrentDirectory();
+        Directory.CreateDirectory(directory);
+        string tempWav = Path.Combine(directory, $".{Path.GetFileName(fullOutput)}.{Guid.NewGuid():N}.wav");
         string extension = Path.GetExtension(fullOutput);
-        if (extension.Equals(".wav", StringComparison.OrdinalIgnoreCase))
+        string? tempM4a = null;
+        try
         {
-            WritePcm16MonoWav(fullOutput, timeline, options.SampleRateHz);
-        }
-        else
-        {
-            string directory = Path.GetDirectoryName(fullOutput) ?? Directory.GetCurrentDirectory();
-            Directory.CreateDirectory(directory);
-            string tempWav = Path.Combine(directory, $".{Path.GetFileName(fullOutput)}.{Guid.NewGuid():N}.wav");
-            string tempM4a = Path.Combine(directory, $".{Path.GetFileName(fullOutput)}.{Guid.NewGuid():N}.m4a");
-            try
+            await StreamMixToWavAsync(prepared, slots, timelineLength, options.SampleRateHz, tempWav, ct).ConfigureAwait(false);
+            if (extension.Equals(".wav", StringComparison.OrdinalIgnoreCase))
             {
-                WritePcm16MonoWav(tempWav, timeline, options.SampleRateHz);
-                await RunFfmpegAsync(["-y", "-i", tempWav, "-c:a", "aac", "-b:a", "128k", tempM4a], ct).ConfigureAwait(false);
+                File.Move(tempWav, fullOutput, overwrite: true);
+            }
+            else
+            {
+                tempM4a = Path.Combine(directory, $".{Path.GetFileName(fullOutput)}.{Guid.NewGuid():N}.m4a");
+                await RunFfmpegAsync(["-y", "-i", tempWav, "-c:a", "aac", "-b:a", "192k", tempM4a], ct).ConfigureAwait(false);
                 File.Move(tempM4a, fullOutput, overwrite: true);
             }
-            finally
-            {
-                TryDelete(tempWav);
-                TryDelete(tempM4a);
-            }
         }
+        finally { TryDelete(tempWav); if (tempM4a is not null) TryDelete(tempM4a); }
 
-        TimeSpan resultDuration = TimeSpan.FromSeconds(timeline.Length / (double)options.SampleRateHz);
+        TimeSpan resultDuration = TimeSpan.FromSeconds(timelineLength / (double)options.SampleRateHz);
         progress?.Report((selected.Length, selected.Length, $"Exported dubbed audio ({selected.Length - skipped} cues)"));
         return new DubbedAudioExportResult(fullOutput, synthesized, reused, skipped, resultDuration);
+    }
+
+    private async Task StreamMixToWavAsync(IReadOnlyList<PreparedClip> prepared, IReadOnlyList<ScheduledClipSlot> slots, long totalSamples, int sampleRateHz, string outputPath, CancellationToken ct)
+    {
+        using var stream = new FileStream(outputPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 64 * 1024, FileOptions.SequentialScan);
+        using var writer = new BinaryWriter(stream);
+        writer.Write("RIFF"u8.ToArray()); writer.Write(0); writer.Write("WAVE"u8.ToArray()); writer.Write("fmt "u8.ToArray()); writer.Write(16); writer.Write((short)1); writer.Write((short)1); writer.Write(sampleRateHz); writer.Write(sampleRateHz * 2); writer.Write((short)2); writer.Write((short)16); writer.Write("data"u8.ToArray()); writer.Write(0);
+        var active = new List<DecodedClip>();
+        int next = 0;
+        long writtenSamples = 0, dataBytes = 0;
+        float[] block = new float[Math.Max(1, sampleRateHz)];
+        while (writtenSamples < totalSamples)
+        {
+            ct.ThrowIfCancellationRequested();
+            int count = (int)Math.Min(block.Length, totalSamples - writtenSamples);
+            Array.Clear(block, 0, count);
+            long blockEnd = writtenSamples + count;
+            while (next < slots.Count && ToSampleIndex(slots[next].OnsetSeconds, sampleRateHz) < blockEnd)
+            {
+                ScheduledClipSlot slot = slots[next++];
+                float[] samples = await DecodeAsync(prepared[slot.CueIndex].ClipPath, sampleRateHz, slot.SpeedFactor, ct).ConfigureAwait(false);
+                active.Add(new DecodedClip(ToSampleIndex(slot.OnsetSeconds, sampleRateHz), samples));
+            }
+            for (int i = active.Count - 1; i >= 0; i--)
+            {
+                DecodedClip clip = active[i];
+                long clipEnd = clip.StartSample + clip.Samples.LongLength;
+                if (clipEnd <= writtenSamples) { active.RemoveAt(i); continue; }
+                int from = (int)Math.Max(0, writtenSamples - clip.StartSample);
+                int to = (int)Math.Min(clip.Samples.Length, blockEnd - clip.StartSample);
+                for (int source = from; source < to; source++) block[(int)(clip.StartSample + source - writtenSamples)] += clip.Samples[source];
+            }
+            for (int i = 0; i < count; i++)
+            {
+                float value = Math.Clamp(float.IsFinite(block[i]) ? block[i] : 0, -1, 1);
+                writer.Write((short)Math.Round(value * (value < 0 ? 32768.0 : 32767.0), MidpointRounding.AwayFromZero));
+            }
+            writtenSamples += count; dataBytes += count * 2L;
+        }
+        writer.Flush();
+        stream.Position = 4; writer.Write(checked((int)(36 + dataBytes))); stream.Position = 40; writer.Write(checked((int)dataBytes)); writer.Flush();
     }
 
     private async Task<float[]> DecodeAsync(string inputPath, int sampleRateHz, double speed, CancellationToken ct)
@@ -257,7 +295,8 @@ public sealed class DubbedAudioExporter
         return info;
     }
 
-    private static int ToSampleIndex(TimeSpan time, int sampleRateHz) => checked((int)Math.Max(0, Math.Round(time.TotalSeconds * sampleRateHz)));
+    private static long ToSampleIndex(double seconds, int sampleRateHz) => checked((long)Math.Max(0, Math.Round(seconds * sampleRateHz)));
+    private static long ToSampleIndex(TimeSpan time, int sampleRateHz) => ToSampleIndex(time.TotalSeconds, sampleRateHz);
     private static void TryDelete(string path) { try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { } }
     private static void TryKill(Process process, bool onlyIfRunning = false) { try { if (!onlyIfRunning || !process.HasExited) process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { } }
 }

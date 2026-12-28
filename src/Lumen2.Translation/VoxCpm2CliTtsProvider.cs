@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
 
@@ -94,52 +93,7 @@ public sealed class VoxCpm2CliTtsProvider : IDubbingTtsProvider
     }
 
     internal static TimeSpan EstimateWavDuration(string wavPath, string fallbackText)
-    {
-        try
-        {
-            using var stream = File.OpenRead(wavPath);
-            Span<byte> header = stackalloc byte[12];
-            if (stream.Read(header) != header.Length ||
-                !header[..4].SequenceEqual("RIFF"u8) ||
-                !header[8..12].SequenceEqual("WAVE"u8))
-            {
-                return EstimateFallback(fallbackText);
-            }
-
-            long? byteRate = null;
-            long? dataSize = null;
-            Span<byte> chunkHeader = stackalloc byte[8];
-            Span<byte> format = stackalloc byte[4];
-            while (stream.Position + chunkHeader.Length <= stream.Length)
-            {
-                if (stream.Read(chunkHeader) != chunkHeader.Length) break;
-                var chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader[4..]);
-                if (chunkSize > stream.Length - stream.Position) break;
-                var chunkStart = stream.Position;
-                if (chunkHeader[..4].SequenceEqual("fmt "u8) && chunkSize >= 12)
-                {
-                    stream.Position = chunkStart + 8;
-                    if (stream.Read(format) == format.Length) byteRate = BinaryPrimitives.ReadUInt32LittleEndian(format);
-                }
-                else if (chunkHeader[..4].SequenceEqual("data"u8))
-                {
-                    dataSize = chunkSize;
-                }
-
-                stream.Position = chunkStart + chunkSize + (chunkSize & 1);
-            }
-
-            if (byteRate is > 0 && dataSize is >= 0)
-            {
-                return TimeSpan.FromSeconds(dataSize.Value / (double)byteRate.Value);
-            }
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-        catch (ArgumentException) { }
-
-        return EstimateFallback(fallbackText);
-    }
+        => AudioDurationProbe.MeasureDuration(wavPath, EstimateFallback(fallbackText));
 
     private static TimeSpan EstimateFallback(string text)
     {

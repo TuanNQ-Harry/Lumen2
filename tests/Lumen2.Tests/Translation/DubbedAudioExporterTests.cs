@@ -80,6 +80,31 @@ public sealed class DubbedAudioExporterTests
         finally { try { Directory.Delete(root, true); } catch (IOException) { } }
     }
 
+    [Fact]
+    public async Task ExportAsync_CachedClipLongerThanCueDuration_SchedulesWithoutOverlapAt48kHz()
+    {
+        string? ffmpeg = FfmpegAudioExtractor.FindFfmpegExecutable();
+        if (ffmpeg is null) return;
+        string root = Path.Combine(Path.GetTempPath(), "Lumen2-M1-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string output = Path.Combine(root, "scheduled.wav");
+            var cue = new TranslatedCue(TimeSpan.FromSeconds(.1), TimeSpan.FromSeconds(.4), "hello");
+            var provider = new NeverCalledProvider();
+            var cache = new DubbingClipCache(Path.Combine(root, "cache"));
+            string key = DubbingClipCache.ComputeKey(provider.BackendName, VoiceCatalog.ResolveVoiceId("vi", null), "vi", "hello", 1.0, null);
+            string cached = cache.GetCachePath(key, ".wav");
+            Directory.CreateDirectory(Path.GetDirectoryName(cached)!);
+            DubbedAudioExporter.WritePcm16MonoWav(cached, new float[38_400], 48_000);
+            cache.Register(key, cached);
+            var result = await new DubbedAudioExporter(ffmpeg).ExportAsync([cue], provider, cache, new(), output);
+            AudioDurationProbe.MeasureDuration(cached).TotalSeconds.Should().BeApproximately(.8, .001);
+            result.Duration.TotalSeconds.Should().BeGreaterThan(2.8);
+            File.Exists(output).Should().BeTrue();
+        }
+        finally { try { Directory.Delete(root, true); } catch { } }
+    }
+
     private static string TempPath(string extension) => Path.Combine(Path.GetTempPath(), "Lumen2-D6-" + Guid.NewGuid().ToString("N") + extension);
     private static void TryDelete(string path) { try { File.Delete(path); } catch (IOException) { } }
 
@@ -95,6 +120,14 @@ public sealed class DubbedAudioExporterTests
             DubbedAudioExporter.WritePcm16MonoWav(outputPath, [0.1f, 0.2f, 0.1f, 0f], 24_000);
             return Task.FromResult(new DubbedClip(outputPath, TimeSpan.FromSeconds(4.0 / 24_000), "fake", BackendName, [], false));
         }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class NeverCalledProvider : IDubbingTtsProvider
+    {
+        public string BackendName => "Fake";
+        public bool IsAvailable => true;
+        public Task<DubbedClip> SynthesizeAsync(DubbingOptions options, string outputPath, CancellationToken ct = default) => throw new InvalidOperationException("Cache miss");
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

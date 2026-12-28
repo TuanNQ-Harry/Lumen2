@@ -9,6 +9,7 @@ public sealed class DubbingClipCache
 {
     private readonly object gate = new();
     private readonly Dictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TimeSpan> _durationCache = new(StringComparer.OrdinalIgnoreCase);
     private long sequence;
     private sealed record Entry(string Path, long Bytes, long Sequence);
 
@@ -36,6 +37,23 @@ public sealed class DubbingClipCache
     public long TotalBytes { get { lock (gate) return entries.Values.Sum(e => e.Bytes); } }
     /// <summary>Gets the current number of tracked cache entries.</summary>
     public int EntryCount { get { lock (gate) return entries.Count; } }
+
+    public TimeSpan GetOrMeasureDuration(string path, TimeSpan fallback)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return fallback;
+        string fullPath;
+        try { fullPath = Path.GetFullPath(path); } catch { return fallback; }
+        lock (gate)
+        {
+            if (_durationCache.TryGetValue(fullPath, out TimeSpan cached)) return cached;
+        }
+        TimeSpan measured = AudioDurationProbe.MeasureDuration(fullPath, fallback);
+        if (measured > TimeSpan.Zero)
+        {
+            lock (gate) _durationCache[fullPath] = measured;
+        }
+        return measured;
+    }
 
     private long _hitCount;
     private long _missCount;
@@ -110,6 +128,7 @@ public sealed class DubbingClipCache
         {
             foreach (var entry in entries.Values) TryDelete(entry.Path);
             entries.Clear();
+            _durationCache.Clear();
         }
     }
 
@@ -127,7 +146,16 @@ public sealed class DubbingClipCache
     }
 
     private void ScanMissing()
-    { foreach (var pair in entries.ToArray()) { try { if (!File.Exists(pair.Value.Path) || new FileInfo(pair.Value.Path).Length <= 0) entries.Remove(pair.Key); } catch (IOException) { } } }
+    {
+        foreach (var pair in entries.ToArray())
+        {
+            try { if (!File.Exists(pair.Value.Path) || new FileInfo(pair.Value.Path).Length <= 0) { entries.Remove(pair.Key); _durationCache.Remove(Path.GetFullPath(pair.Value.Path)); } } catch (IOException) { }
+        }
+        foreach (string path in _durationCache.Keys.ToArray())
+        {
+            try { if (!File.Exists(path) || new FileInfo(path).Length <= 0) _durationCache.Remove(path); } catch (IOException) { }
+        }
+    }
 
     private void Evict()
     {
@@ -136,7 +164,7 @@ public sealed class DubbingClipCache
         foreach (var pair in entries.OrderBy(e => e.Value.Sequence).ToArray())
         {
             if (total <= MaxBytes) break;
-            if (entries.Remove(pair.Key)) { total -= pair.Value.Bytes; _evictionCount++; TryDelete(pair.Value.Path); }
+            if (entries.Remove(pair.Key)) { total -= pair.Value.Bytes; _evictionCount++; _durationCache.Remove(Path.GetFullPath(pair.Value.Path)); TryDelete(pair.Value.Path); }
         }
     }
 

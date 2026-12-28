@@ -212,7 +212,8 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
                 CueState state = CreateState(cue);
                 if (readyClips.TryGetValue(state.Key, out var clip) && File.Exists(clip.AudioPath))
                 {
-                    state.Clip = new DubbedClip(clip.AudioPath, clip.Duration, _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
+                    TimeSpan duration = clip.Duration > TimeSpan.Zero ? clip.Duration : _cache.GetOrMeasureDuration(clip.AudioPath, cue.Duration);
+                    state.Clip = new DubbedClip(clip.AudioPath, duration, _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
                     _cache.Register(state.CacheKey, clip.AudioPath);
                     hydrated++;
                 }
@@ -270,7 +271,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
                 {
                     lock (_gate)
                     {
-                        state.Clip ??= new DubbedClip(cachedPath, state.Cue.Duration, settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
+                        state.Clip ??= new DubbedClip(cachedPath, _cache.GetOrMeasureDuration(cachedPath, state.Cue.Duration), settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
                     }
                     reused++;
                     done++;
@@ -559,7 +560,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             }
             if (_cache.TryGet(state.CacheKey, out string cachedPath))
             {
-                lock (_gate) state.Clip = new DubbedClip(cachedPath, state.Cue.Duration, _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
+                lock (_gate) state.Clip = new DubbedClip(cachedPath, _cache.GetOrMeasureDuration(cachedPath, state.Cue.Duration), _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
                 PublishDiagnostics("CacheHit");
             }
             else if (!cacheOnly)

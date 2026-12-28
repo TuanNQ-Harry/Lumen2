@@ -170,60 +170,88 @@ public sealed class VideoDubPreprocessor
             return new DubPackCueEntry(cue.Start.TotalSeconds, cue.End.TotalSeconds, cue.EnglishText, cue.SourceText,
                 keepClip ? prior!.ClipRelativePath : null, keepClip ? prior!.ClipDurationSeconds : 0);
         }).ToArray();
-        int synthesized = 0, reused = 0, skipped = 0;
+        int synthesized = 0, reused = 0, skipped = 0, completed = 0;
         SaveManifest(packStore, options, packDir, fingerprint, entries, false);
         int consecutiveFailures = 0;
-        try
+        object manifestGate = new();
+        async Task ProcessCueAsync(int index)
         {
-            for (int index = 0; index < cues.Count; index++)
+            ct.ThrowIfCancellationRequested();
+            TranslatedCue cue = cues[index];
+            string relative = Path.Combine("clips", $"cue_{index:D4}{extension}");
+            string clipPath = Path.Combine(packDir, relative);
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                TranslatedCue cue = cues[index];
-                if (LiveDubbingCoordinator.ShouldSkipUntranslatedCue(cue, options.TargetLanguage)) { skipped++; entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 }; continue; }
-                string relative = Path.Combine("clips", $"cue_{index:D4}{extension}");
-                string clipPath = Path.Combine(packDir, relative);
+                if (LiveDubbingCoordinator.ShouldSkipUntranslatedCue(cue, options.TargetLanguage))
+                {
+                    lock (manifestGate) { skipped++; entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 }; }
+                    return;
+                }
+
                 DubbedClip clip;
                 if (options.ResumeExisting && File.Exists(clipPath) && new FileInfo(clipPath).Length > 0)
-                { clip = new DubbedClip(clipPath, cue.Duration, options.VoiceId ?? string.Empty, options.BackendName, [], true); reused++; consecutiveFailures = 0; }
+                {
+                    DubPackCueEntry? prior = index < (existing?.Cues.Count ?? 0) ? existing!.Cues[index] : null;
+                    TimeSpan duration = prior?.ClipDurationSeconds > 0 ? TimeSpan.FromSeconds(prior.ClipDurationSeconds) : AudioDurationProbe.MeasureDuration(clipPath, cue.Duration);
+                    clip = new DubbedClip(clipPath, duration, options.VoiceId ?? string.Empty, options.BackendName, [], true);
+                    lock (manifestGate) { reused++; consecutiveFailures = 0; }
+                }
                 else
                 {
                     string text = options.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase) ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText;
                     if (string.IsNullOrWhiteSpace(text) || text.All(ch => !char.IsLetterOrDigit(ch)))
                     {
-                        skipped++;
-                        entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 };
-                        Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Skipped cue {index + 1}/{cues.Count} (empty text)");
-                        continue;
+                        lock (manifestGate) { skipped++; entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 }; }
+                        return;
                     }
-
                     try
                     {
                         clip = await ttsProvider.SynthesizeAsync(new DubbingOptions(text, options.TargetLanguage, options.VoiceId, options.BaseRate, options.ReferenceAudioPath), clipPath, ct).ConfigureAwait(false);
-                        synthesized++;
-                        consecutiveFailures = 0;
+                        TimeSpan duration = clip.EstimatedDuration > TimeSpan.Zero ? clip.EstimatedDuration : AudioDurationProbe.MeasureDuration(clip.AudioPath, cue.Duration);
+                        clip = clip with { EstimatedDuration = duration };
+                        lock (manifestGate) { synthesized++; consecutiveFailures = 0; }
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        skipped++;
-                        consecutiveFailures++;
-                        entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 };
+                        bool abort;
+                        lock (manifestGate) { skipped++; consecutiveFailures++; entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 }; abort = consecutiveFailures >= 5; if (abort) SaveManifest(packStore, options, packDir, fingerprint, entries, false); }
                         Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Skipped cue {index + 1}/{cues.Count} (TTS error)");
-                        if (consecutiveFailures >= 5)
-                        {
-                            SaveManifest(packStore, options, packDir, fingerprint, entries, false);
-                            throw new InvalidOperationException($"Dub preprocessing aborted after {consecutiveFailures} consecutive TTS errors: {ex.Message}", ex);
-                        }
-                        continue;
+                        if (abort) throw new InvalidOperationException($"Dub preprocessing aborted after {consecutiveFailures} consecutive TTS errors: {ex.Message}", ex);
+                        return;
                     }
                 }
-                entries[index] = new DubPackCueEntry(cue.Start.TotalSeconds, cue.End.TotalSeconds, cue.EnglishText, cue.SourceText, relative, clip.EstimatedDuration.TotalSeconds);
-                if ((index + 1) % 5 == 0) SaveManifest(packStore, options, packDir, fingerprint, entries, false);
-                Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Synthesized {index + 1}/{cues.Count}");
+                lock (manifestGate) entries[index] = new DubPackCueEntry(cue.Start.TotalSeconds, cue.End.TotalSeconds, cue.EnglishText, cue.SourceText, relative, clip.EstimatedDuration.TotalSeconds);
             }
+            finally
+            {
+                lock (manifestGate)
+                {
+                    completed++;
+                    if (completed % 5 == 0) SaveManifest(packStore, options, packDir, fingerprint, entries, false);
+                }
+                Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Processed {index + 1}/{cues.Count}");
+            }
+        }
+        try
+        {
+            int warmup = Math.Min(3, cues.Count);
+            for (int index = 0; index < warmup; index++)
+            {
+                await ProcessCueAsync(index).ConfigureAwait(false);
+            }
+            int maxWorkers = options.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" ? 1 : 3;
+            using var semaphore = new SemaphoreSlim(maxWorkers, maxWorkers);
+            var tasks = Enumerable.Range(warmup, Math.Max(0, cues.Count - warmup)).Select(async index =>
+            {
+                await semaphore.WaitAsync(ct).ConfigureAwait(false);
+                try { await ProcessCueAsync(index).ConfigureAwait(false); }
+                finally { semaphore.Release(); }
+            }).ToArray();
+            await Task.WhenAll(tasks).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            SaveManifest(packStore, options, packDir, fingerprint, entries, false);
+            lock (manifestGate) SaveManifest(packStore, options, packDir, fingerprint, entries, false);
             throw;
         }
         DubPackManifest manifest = BuildManifest(options, fingerprint, entries, true);
