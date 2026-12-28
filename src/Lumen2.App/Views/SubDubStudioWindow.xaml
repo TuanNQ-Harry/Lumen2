@@ -1,0 +1,378 @@
+<Window x:Class="Lumen2.App.Views.SubDubStudioWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Lumen2 Sub &amp; Dub Studio"
+        MinWidth="820"
+        MinHeight="560"
+        Width="980"
+        Height="700"
+        Style="{StaticResource DarkWindowStyle}"
+        Background="{StaticResource BgSecondaryBrush}">
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <UniformGrid Grid.Row="0" Columns="5" Margin="0,0,0,12">
+            <Border Margin="3" Padding="9" Background="{StaticResource BgPrimaryBrush}" BorderBrush="{Binding InputHealthColor}" BorderThickness="3,1,1,1" CornerRadius="7">
+                <StackPanel>
+                    <TextBlock Text="Input" Foreground="{StaticResource TextSecondaryBrush}" />
+                    <TextBlock Text="{Binding InputCard.PrimaryLabel}" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
+                    <TextBlock Text="{Binding InputCard.DetailLabel}" Foreground="{StaticResource TextMutedBrush}" FontSize="11" />
+                    <Border Background="{StaticResource AccentSoftBrush}" CornerRadius="8" Padding="6,1" Margin="0,5,0,0" HorizontalAlignment="Left" Visibility="{Binding InputCard.BadgeText, Converter={StaticResource NotNullToVisibilityConverter}}">
+                        <TextBlock Text="{Binding InputCard.BadgeText}" FontSize="10" />
+                    </Border>
+                </StackPanel>
+            </Border>
+            <Border Margin="3" Padding="9" Background="{StaticResource BgPrimaryBrush}" BorderBrush="{Binding TranslatorHealthColor}" BorderThickness="3,1,1,1" CornerRadius="7">
+                <StackPanel>
+                    <TextBlock Text="Translator" Foreground="{StaticResource TextSecondaryBrush}" />
+                    <TextBlock Text="{Binding TranslatorCard.PrimaryLabel}" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
+                    <TextBlock Text="{Binding TranslatorCard.DetailLabel}" Foreground="{StaticResource TextMutedBrush}" FontSize="11" />
+                    <Border Background="{StaticResource AccentSoftBrush}" CornerRadius="8" Padding="6,1" Margin="0,5,0,0" HorizontalAlignment="Left" Visibility="{Binding TranslatorCard.BadgeText, Converter={StaticResource NotNullToVisibilityConverter}}">
+                        <TextBlock Text="{Binding TranslatorCard.BadgeText}" FontSize="10" />
+                    </Border>
+                </StackPanel>
+            </Border>
+            <Border Margin="3" Padding="9" Background="{StaticResource BgPrimaryBrush}" BorderBrush="{Binding DubTtsHealthColor}" BorderThickness="3,1,1,1" CornerRadius="7">
+                <StackPanel>
+                    <TextBlock Text="Dub TTS" Foreground="{StaticResource TextSecondaryBrush}" />
+                    <TextBlock Text="{Binding DubTtsCard.PrimaryLabel}" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
+                    <TextBlock Text="{Binding DubTtsCard.DetailLabel}" Foreground="{StaticResource TextMutedBrush}" FontSize="11" />
+                    <Border Background="{StaticResource AccentSoftBrush}" CornerRadius="8" Padding="6,1" Margin="0,5,0,0" HorizontalAlignment="Left" Visibility="{Binding DubTtsCard.BadgeText, Converter={StaticResource NotNullToVisibilityConverter}}">
+                        <TextBlock Text="{Binding DubTtsCard.BadgeText}" FontSize="10" />
+                    </Border>
+                </StackPanel>
+            </Border>
+            <Border Margin="3" Padding="9" Background="{StaticResource BgPrimaryBrush}" BorderBrush="{Binding StudioAddonsHealthColor}" BorderThickness="3,1,1,1" CornerRadius="7">
+                <StackPanel>
+                    <TextBlock Text="Studio Add-ons" Foreground="{StaticResource TextSecondaryBrush}" />
+                    <TextBlock Text="{Binding StudioAddonsCard.PrimaryLabel}" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
+                    <TextBlock Text="{Binding StudioAddonsCard.DetailLabel}" Foreground="{StaticResource TextMutedBrush}" FontSize="11" />
+                    <Border Background="{StaticResource AccentSoftBrush}" CornerRadius="8" Padding="6,1" Margin="0,5,0,0" HorizontalAlignment="Left" Visibility="{Binding StudioAddonsCard.BadgeText, Converter={StaticResource NotNullToVisibilityConverter}}">
+                        <TextBlock Text="{Binding StudioAddonsCard.BadgeText}" FontSize="10" />
+                    </Border>
+                </StackPanel>
+            </Border>
+            <Border Margin="3" Padding="9" Background="{StaticResource BgPrimaryBrush}" BorderBrush="{Binding AudioMixHealthColor}" BorderThickness="3,1,1,1" CornerRadius="7">
+                <StackPanel>
+                    <TextBlock Text="Audio Mix" Foreground="{StaticResource TextSecondaryBrush}" />
+                    <TextBlock Text="{Binding AudioMixCard.PrimaryLabel}" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
+                    <TextBlock Text="{Binding AudioMixCard.DetailLabel}" Foreground="{StaticResource TextMutedBrush}" FontSize="11" />
+                    <Border Background="{StaticResource AccentSoftBrush}" CornerRadius="8" Padding="6,1" Margin="0,5,0,0" HorizontalAlignment="Left" Visibility="{Binding AudioMixCard.BadgeText, Converter={StaticResource NotNullToVisibilityConverter}}">
+                        <TextBlock Text="{Binding AudioMixCard.BadgeText}" FontSize="10" />
+                    </Border>
+                </StackPanel>
+            </Border>
+        </UniformGrid>
+        <TabControl Grid.Row="1">
+            <TabItem Header="Overview">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12">
+                        <TextBlock Text="Master controls" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
+                        <WrapPanel Margin="0,8">
+                            <Button Content="Live Translate" Command="{Binding ToggleLiveTranslationCommand}" Style="{StaticResource AccentButtonStyle}" Margin="0,0,8,0" />
+                            <Button Content="Live Dubbing" Command="{Binding ToggleLiveDubbingCommand}" Style="{StaticResource AccentButtonStyle}" Margin="0,0,8,0" />
+                            <Button Content="Dub to VI" Command="{Binding DubToViCommand}" Style="{StaticResource AccentButtonStyle}" />
+                        </WrapPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="180" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="Output Mode" VerticalAlignment="Center" />
+                            <ComboBox Grid.Column="1" ItemsSource="{Binding DubbingOutputModes}" SelectedItem="{Binding DubbingOutputMode}" Margin="6,3" />
+                            <TextBlock Grid.Row="1" Text="Source Language" VerticalAlignment="Center" />
+                            <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding SourceLanguages}" SelectedValuePath="Code" DisplayMemberPath="DisplayName" SelectedValue="{Binding TranslationSourceLanguage}" Margin="6,3" />
+                            <TextBlock Grid.Row="2" Text="Target Language" VerticalAlignment="Center" />
+                            <ComboBox Grid.Row="2" Grid.Column="1" ItemsSource="{Binding TargetLanguages}" SelectedValuePath="Code" DisplayMemberPath="DisplayName" SelectedValue="{Binding TranslationTargetLanguage}" Margin="6,3" />
+                        </Grid>
+                        <TextBlock Text="Presets" FontSize="15" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,16,0,6" />
+                        <ListBox ItemsSource="{Binding Presets}" SelectedItem="{Binding SelectedPreset}" DisplayMemberPath="Name" Height="120" />
+                        <WrapPanel Margin="0,8">
+                            <Button Content="Apply" Command="{Binding ApplySelectedPresetCommand}" Margin="2" />
+                            <Button Content="Save New" Command="{Binding SaveNewPresetCommand}" Margin="2" />
+                            <Button Content="Update" Command="{Binding UpdateSelectedPresetCommand}" Margin="2" />
+                            <Button Content="Rename" Command="{Binding RenameSelectedPresetCommand}" Margin="2" />
+                            <Button Content="Duplicate" Command="{Binding DuplicateSelectedPresetCommand}" Margin="2" />
+                            <Button Content="Delete" Command="{Binding DeleteSelectedPresetCommand}" Margin="2" />
+                            <Button Content="Restore Defaults" Command="{Binding RestoreDefaultPresetsCommand}" Margin="2" />
+                        </WrapPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="180" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition />
+                                <RowDefinition />
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="Preset Name" VerticalAlignment="Center" />
+                            <TextBox Grid.Column="1" Text="{Binding PresetNameDraft, UpdateSourceTrigger=PropertyChanged}" Margin="6,3" />
+                            <TextBlock Grid.Row="1" Text="Description" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding PresetDescriptionDraft, UpdateSourceTrigger=PropertyChanged}" Margin="6,3" />
+                        </Grid>
+                        <TextBlock Text="{Binding PresetStatusText}" Foreground="{StaticResource TextMutedBrush}" />
+                        <TextBlock Text="Pipeline actions" FontSize="15" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,16,0,6" />
+                        <WrapPanel>
+                            <Button Content="Pre-process" Command="{Binding PreprocessFullVideoCommand}" Margin="2" />
+                            <Button Content="Pre-dub +5m" Command="{Binding PreDubNextFiveMinutesCommand}" Margin="2" />
+                            <Button Content="Cancel" Command="{Binding CancelPreprocessCommand}" Margin="2" />
+                            <Button Content="Export Dub" Command="{Binding ExportDubCommand}" Margin="2" />
+                        </WrapPanel>
+                        <TextBlock Text="{Binding DubReadinessSummaryText}" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,6,0,0" />
+                        <ProgressBar Value="{Binding DubPreprocessProgressPercent, Mode=OneWay}" Height="8" Margin="0,8" />
+                        <TextBlock Text="{Binding DubPreprocessStatusText}" Foreground="{StaticResource TextMutedBrush}" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="Input &amp; OCR">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12">
+                        <TextBlock Text="Input &amp; OCR" FontSize="16" Foreground="{StaticResource TextPrimaryBrush}" />
+                        <Grid Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="180" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="Input Mode" />
+                            <ComboBox Grid.Column="1" ItemsSource="{Binding InputModes}" SelectedItem="{Binding TranslationInputMode}" Margin="6,3" />
+                            <TextBlock Grid.Row="1" Text="Source Language" />
+                            <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding SourceLanguages}" SelectedValuePath="Code" DisplayMemberPath="DisplayName" SelectedValue="{Binding TranslationSourceLanguage}" Margin="6,3" />
+                            <TextBlock Grid.Row="2" Text="Target Language" />
+                            <ComboBox Grid.Row="2" Grid.Column="1" ItemsSource="{Binding TargetLanguages}" SelectedValuePath="Code" DisplayMemberPath="DisplayName" SelectedValue="{Binding TranslationTargetLanguage}" Margin="6,3" />
+                            <TextBlock Grid.Row="3" Text="Whisper Model" />
+                            <ComboBox Grid.Row="3" Grid.Column="1" ItemsSource="{Binding TranslationModels}" SelectedValuePath="FileName" DisplayMemberPath="DisplayName" SelectedValue="{Binding TranslationModel}" Margin="6,3" />
+                            <TextBlock Grid.Row="4" Text="Lookahead Buffer (s)" />
+                            <TextBox Grid.Row="4" Grid.Column="1" Text="{Binding TranslationLookaheadSeconds, UpdateSourceTrigger=PropertyChanged}" Margin="6,3" />
+                            <TextBlock Grid.Row="5" Text="Speech Frequency Filter" />
+                            <CheckBox Grid.Row="5" Grid.Column="1" IsChecked="{Binding TranslationSpeechFilter}" Margin="6,3" />
+                            <TextBlock Grid.Row="6" Text="Enhanced Voice Clarity" />
+                            <CheckBox Grid.Row="6" Grid.Column="1" IsChecked="{Binding TranslationEnhancedAudio}" Margin="6,3" />
+                            <TextBlock Grid.Row="7" Text="Keep Enabled Across Videos" />
+                            <CheckBox Grid.Row="7" Grid.Column="1" IsChecked="{Binding TranslationKeepEnabledAcrossVideos}" Margin="6,3" />
+                        </Grid>
+                        <CheckBox Content="Use Vulkan GPU" IsChecked="{Binding TranslationUseVulkan}" Margin="6,8,0,3" />
+                        <WrapPanel>
+                            <Button Content="Download Model" Command="{Binding DownloadModelCommand}" Margin="2" />
+                            <Button Content="Download OCR" Command="{Binding DownloadOcrModelCommand}" Margin="2" />
+                            <Button Content="Cancel" Command="{Binding CancelDownloadCommand}" Margin="2" />
+                        </WrapPanel>
+                        <ProgressBar Value="{Binding DownloadProgress, Mode=OneWay}" Height="8" Margin="0,6" />
+                        <TextBlock Text="{Binding DownloadStatusText}" Foreground="{StaticResource TextMutedBrush}" />
+                        <TextBlock Text="{Binding VadStatusText}" Foreground="{StaticResource TextMutedBrush}" Margin="0,4,0,0" />
+                        <TextBlock Text="{Binding OcrStatusText}" Foreground="{StaticResource TextMutedBrush}" />
+                        <Button Content="Reset Tab to Defaults" Command="{Binding ResetTabDefaultsCommand}" CommandParameter="Input" Margin="0,12,0,0" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="Translation &amp; LLM">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12">
+                        <TextBlock Text="Translation &amp; LLM" FontSize="16" Foreground="{StaticResource TextPrimaryBrush}" />
+                        <Grid Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="180" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="Stage-2 Translator" />
+                            <ComboBox Grid.Column="1" ItemsSource="{Binding SecondaryBackends}" SelectedItem="{Binding TranslationSecondaryBackend}" Margin="6,3" />
+                            <TextBlock Grid.Row="1" Text="Target Pivot Strategy" />
+                            <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding PivotModes}" SelectedItem="{Binding TranslationPivotMode}" Margin="6,3" />
+                            <TextBlock Grid.Row="2" Text="LLM Endpoint" />
+                            <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding TranslationLlmEndpoint, UpdateSourceTrigger=PropertyChanged}" Margin="6,3" />
+                            <TextBlock Grid.Row="3" Text="LLM Model" />
+                            <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding TranslationLlmModel, UpdateSourceTrigger=PropertyChanged}" Margin="6,3" />
+                            <TextBlock Grid.Row="4" Text="LLM API Keys" VerticalAlignment="Top" Margin="0,8,0,0" />
+                            <TextBox Grid.Row="4" Grid.Column="1" Text="{Binding TranslationLlmKey, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="38" MaxHeight="88" VerticalScrollBarVisibility="Auto" Margin="6,3" />
+                            <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding LlmKeyPoolSummary}" Foreground="{StaticResource TextMutedBrush}" Margin="6,0" />
+                            <TextBlock Grid.Row="6" Text="Name / Glossary Hints" VerticalAlignment="Top" Margin="0,8,0,0" />
+                            <TextBox Grid.Row="6" Grid.Column="1" Text="{Binding TranslationGlossaryPrompt, UpdateSourceTrigger=PropertyChanged}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="50" MaxHeight="100" Margin="6,3" />
+                        </Grid>
+                        <WrapPanel Margin="0,6">
+                            <Button Content="Test LLM" Command="{Binding TestLlmCommand}" Style="{StaticResource AccentButtonStyle}" Margin="2" />
+                            <TextBlock Text="{Binding LlmTestStatusText}" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="8,0" />
+                        </WrapPanel>
+                        <CheckBox Content="Cinema Rewrite" IsChecked="{Binding DubbingPreprocessCinemaRewrite}" Margin="6,3" />
+                        <CheckBox Content="Auto-Extract Glossary" IsChecked="{Binding DubbingAutoExtractGlossary}" Margin="6,3" />
+                        <Button Content="Reset Tab to Defaults" Command="{Binding ResetTabDefaultsCommand}" CommandParameter="Translation" Margin="0,12,0,0" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="Dubbing &amp; Voices">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12">
+                        <TextBlock Text="Dubbing &amp; Voices" FontSize="16" Foreground="{StaticResource TextPrimaryBrush}" />
+                        <Grid Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="220" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="Enable Live Dubbing" />
+                            <CheckBox Grid.Column="1" IsChecked="{Binding DubbingEnabled}" Margin="6,3" />
+                            <TextBlock Grid.Row="1" Text="Output Mode" />
+                            <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding DubbingOutputModes}" SelectedItem="{Binding DubbingOutputMode}" Margin="6,3" />
+                            <TextBlock Grid.Row="2" Text="Backend" />
+                            <ComboBox Grid.Row="2" Grid.Column="1" ItemsSource="{Binding DubbingBackends}" SelectedItem="{Binding DubbingBackend}" Margin="6,3" />
+                            <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding DubbingBackendHintText}" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" Margin="6,0" />
+                            <TextBlock Grid.Row="4" Text="Voice" />
+                            <ComboBox Grid.Row="4" Grid.Column="1" ItemsSource="{Binding DubbingVoices}" SelectedValuePath="VoiceId" DisplayMemberPath="DisplayName" SelectedValue="{Binding DubbingVoiceId}" Margin="6,3" />
+                            <TextBlock Grid.Row="5" Text="Original Ducking (%)" />
+                            <Grid Grid.Row="5" Grid.Column="1"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="55"/></Grid.ColumnDefinitions><Slider Maximum="100" Value="{Binding DubbingDuckLevelPercent}" Margin="6,3"/><TextBlock Grid.Column="1" Text="{Binding DubbingDuckLevelPercent, StringFormat={}{0}%}" VerticalAlignment="Center"/></Grid>
+                            <TextBlock Grid.Row="6" Text="Dub Volume (%)" />
+                            <Grid Grid.Row="6" Grid.Column="1"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="55"/></Grid.ColumnDefinitions><Slider Maximum="200" Value="{Binding DubbingVolumePercent}" Margin="6,3"/><TextBlock Grid.Column="1" Text="{Binding DubbingVolumePercent, StringFormat={}{0}%}" VerticalAlignment="Center"/></Grid>
+                            <TextBlock Grid.Row="7" Text="Voice Mastering" />
+                            <ComboBox Grid.Row="7" Grid.Column="1" ItemsSource="{Binding DubbingAudioProfiles}" SelectedItem="{Binding DubbingAudioProfile}" Margin="6,3" />
+                            <TextBlock Grid.Row="8" Text="Max Catch-up Speed" />
+                            <Grid Grid.Row="8" Grid.Column="1"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="55"/></Grid.ColumnDefinitions><Slider Minimum="1" Maximum="2" Value="{Binding DubbingMaxSpeed}" Margin="6,3"/><TextBlock Grid.Column="1" Text="{Binding DubbingMaxSpeed, StringFormat={}{0:F2}x}" VerticalAlignment="Center"/></Grid>
+                            <TextBlock Grid.Row="9" Text="Reference Audio Path" />
+                            <TextBox Grid.Row="9" Grid.Column="1" Text="{Binding DubbingRefAudioPath, UpdateSourceTrigger=LostFocus}" Margin="6,3" />
+                            <TextBlock Grid.Row="10" Text="Cinema Style Prompt" />
+                            <TextBox Grid.Row="10" Grid.Column="1" Text="{Binding DubbingStylePrompt, UpdateSourceTrigger=PropertyChanged}" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="45" MaxHeight="90" Margin="6,3" />
+                            <TextBlock Grid.Row="11" Text="Vocal Separator Path" />
+                            <TextBox Grid.Row="11" Grid.Column="1" Text="{Binding DubbingVocalSeparatorPath, UpdateSourceTrigger=LostFocus}" Margin="6,3" />
+                            <TextBlock Grid.Row="12" Text="OpenAI-Compat / Voicebox Endpoint" />
+                            <TextBox Grid.Row="12" Grid.Column="1" Text="{Binding DubbingOpenAiCompatEndpoint, UpdateSourceTrigger=LostFocus}" Margin="6,3" />
+                            <TextBlock Grid.Row="13" Text="OpenAI-Compat Model" />
+                            <TextBox Grid.Row="13" Grid.Column="1" Text="{Binding DubbingOpenAiCompatModel, UpdateSourceTrigger=LostFocus}" Margin="6,3" />
+                            <TextBlock Grid.Row="14" Text="OpenAI-Compat API Key" />
+                            <TextBox Grid.Row="14" Grid.Column="1" Text="{Binding DubbingOpenAiCompatApiKey, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="6,3" />
+                        </Grid>
+                        <WrapPanel Margin="0,6">
+                            <Button Content="Test Voice" Command="{Binding TestVoiceCommand}" Style="{StaticResource AccentButtonStyle}" Margin="2" />
+                            <TextBlock Text="{Binding TestVoiceStatusText}" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="8,0" />
+                            <Button Content="Refresh Voices" Command="{Binding RefreshOpenAiCompatVoicesCommand}" Margin="2" />
+                            <TextBlock Text="{Binding OpenAiCompatVoicesStatusText}" Foreground="{StaticResource TextMutedBrush}" VerticalAlignment="Center" Margin="8,0" />
+                        </WrapPanel>
+                        <CheckBox Content="Separate Vocals / Clean BGM" IsChecked="{Binding DubbingEnableVocalSeparation}" Margin="6,3" />
+                        <CheckBox Content="Use Separated BGM in Player" IsChecked="{Binding DubbingUseSeparatedBgmInPlayer}" Margin="6,3" />
+                        <CheckBox Content="Multi-Speaker Casting" IsChecked="{Binding DubbingEnableSpeakerDiarization}" Margin="6,3" />
+                        <CheckBox Content="Per-Speaker Voice Cloning" IsChecked="{Binding DubbingEnablePerSpeakerCloning}" Margin="6,3" />
+                        <Button Content="Reset Tab to Defaults" Command="{Binding ResetTabDefaultsCommand}" CommandParameter="Dubbing" Margin="0,12,0,0" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="Subtitle Look &amp; Timing">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12">
+                        <TextBlock Text="Subtitle Look &amp; Timing" FontSize="16" Foreground="{StaticResource TextPrimaryBrush}" />
+                        <Grid Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="220" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                                <RowDefinition />
+                            </Grid.RowDefinitions>
+                            <TextBlock Text="Font Size (px)" />
+                            <TextBox Grid.Column="1" Text="{Binding SubFontSize, UpdateSourceTrigger=PropertyChanged}" Margin="6,3" />
+                            <TextBlock Grid.Row="1" Text="Font Family" />
+                            <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding SubtitleFontSuggestions}" IsEditable="True" Text="{Binding SubFontName, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="6,3" />
+                            <TextBlock Grid.Row="2" Text="Color (#AARRGGBB)" />
+                            <ComboBox Grid.Row="2" Grid.Column="1" ItemsSource="{Binding SubtitleColorPresets}" IsEditable="True" Text="{Binding SubColor, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="6,3" />
+                            <TextBlock Grid.Row="3" Text="Vertical Margin (px)" />
+                            <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding SubMarginVertical, UpdateSourceTrigger=PropertyChanged}" Margin="6,3" />
+                            <TextBlock Grid.Row="4" Text="Subtitle Position (%)" />
+                            <Slider Grid.Row="4" Grid.Column="1" Minimum="1" Maximum="100" Value="{Binding SubVerticalPositionPercent}" Margin="6,3" />
+                            <TextBlock Grid.Row="5" Text="Timing Offset (ms)" />
+                            <TextBox Grid.Row="5" Grid.Column="1" Text="{Binding TranslationTimingOffsetMs, UpdateSourceTrigger=PropertyChanged}" Margin="6,3" />
+                            <TextBlock Grid.Row="6" Text="Top placement" />
+                            <CheckBox Grid.Row="6" Grid.Column="1" IsChecked="{Binding SubPositionTop}" Margin="6,3" />
+                            <TextBlock Grid.Row="7" Text="High-contrast backing" />
+                            <CheckBox Grid.Row="7" Grid.Column="1" IsChecked="{Binding SubBackgroundBox}" Margin="6,3" />
+                        </Grid>
+                        <TextBlock Text="{Binding SubVerticalPositionLabel}" Foreground="{StaticResource TextMutedBrush}" />
+                        <CheckBox Content="Show bilingual source line" IsChecked="{Binding TranslationShowBilingualOverlay}" Margin="6,6,0,3" />
+                        <Button Content="Auto" Command="{Binding ResetSubVerticalPositionCommand}" Margin="6,3" HorizontalAlignment="Left" />
+                        <Button Content="Reset Tab to Defaults" Command="{Binding ResetTabDefaultsCommand}" CommandParameter="Subtitle" Margin="0,12,0,0" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem Header="Diagnostics &amp; Log">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <WrapPanel>
+                        <Button Content="Run Probes" Command="{Binding RunProbesCommand}" Style="{StaticResource AccentButtonStyle}" Margin="2" />
+                        <Button Content="Copy Diagnostics" Command="{Binding CopyDiagnosticsCommand}" Margin="2" />
+                        <Button Content="Clear Log" Command="{Binding ClearLogCommand}" Margin="2" />
+                    </WrapPanel>
+                    <TextBlock Grid.Row="1" Text="{Binding DiagnosticsSummaryText}" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,8" />
+                    <ListView Grid.Row="2" ItemsSource="{Binding ProbeItems}" Margin="0,4">
+                        <ListView.View>
+                            <GridView>
+                                <GridViewColumn Header="Category" DisplayMemberBinding="{Binding Category}" />
+                                <GridViewColumn Header="Check" DisplayMemberBinding="{Binding Name}" />
+                                <GridViewColumn Header="Status" DisplayMemberBinding="{Binding Status}" />
+                                <GridViewColumn Header="Value" DisplayMemberBinding="{Binding Value}" />
+                                <GridViewColumn Header="Detail" DisplayMemberBinding="{Binding Detail}" />
+                            </GridView>
+                        </ListView.View>
+                    </ListView>
+                    <ListView Grid.Row="3" ItemsSource="{Binding LogEntries}" Margin="0,8">
+                        <ListView.View>
+                            <GridView>
+                                <GridViewColumn Header="Time" DisplayMemberBinding="{Binding TimestampUtc, StringFormat=HH:mm:ss}" />
+                                <GridViewColumn Header="Stage" DisplayMemberBinding="{Binding Stage}" />
+                                <GridViewColumn Header="Severity" DisplayMemberBinding="{Binding Severity}" />
+                                <GridViewColumn Header="Message" DisplayMemberBinding="{Binding Message}" />
+                            </GridView>
+                        </ListView.View>
+                    </ListView>
+                </Grid>
+            </TabItem>
+        </TabControl>
+    </Grid>
+</Window>
