@@ -19,7 +19,8 @@ public sealed record VideoDubPreprocessOptions(
     double BaseRate = 1.0,
     bool ResumeExisting = true,
     bool EnableCinemaRewrite = true,
-    bool AutoExtractGlossary = true);
+    bool AutoExtractGlossary = true,
+    bool EnableVocalSeparation = false);
 
 public sealed record VideoDubPreprocessProgress(
     int StageIndex,
@@ -125,7 +126,8 @@ public sealed class VideoDubPreprocessor
         IDubbingTtsProvider ttsProvider,
         DubPackStore packStore,
         IProgress<VideoDubPreprocessProgress>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IVocalSeparator? vocalSeparator = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.MediaPath);
@@ -217,8 +219,41 @@ public sealed class VideoDubPreprocessor
             return new DubPackCueEntry(cue.Start.TotalSeconds, cue.End.TotalSeconds, cue.EnglishText, cue.SourceText,
                 keepClip ? prior!.ClipRelativePath : null, keepClip ? prior!.ClipDurationSeconds : 0);
         }).ToArray();
+        string? vocalsRelativePath = existing?.VocalsRelativePath;
+        string? instrumentalRelativePath = existing?.InstrumentalRelativePath;
+        if (options.EnableVocalSeparation && vocalSeparator is { IsAvailable: true })
+        {
+            var resolved = packStore.ResolveStemPaths(packDir, existing ?? BuildManifest(options, fingerprint, entries, false, glossarySummary));
+            if (resolved.VocalsPath is null || resolved.InstrumentalPath is null)
+            {
+                string? ffmpeg = FfmpegAudioExtractor.FindFfmpegExecutable();
+                string sourceWav = Path.Combine(packDir, "source.wav");
+                string stemsDir = Path.Combine(packDir, "stems");
+                try
+                {
+                    if (ffmpeg is null) throw new InvalidOperationException("ffmpeg.exe is required for vocal separation.");
+                    Directory.CreateDirectory(stemsDir);
+                    using var extract = new Process { StartInfo = new ProcessStartInfo { FileName = ffmpeg, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true } };
+                    foreach (string arg in new[] { "-y", "-v", "error", "-i", options.MediaPath, "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", sourceWav }) extract.StartInfo.ArgumentList.Add(arg);
+                    if (!extract.Start()) throw new InvalidOperationException("Failed to start ffmpeg.exe.");
+                    Task<string> extractOut = extract.StandardOutput.ReadToEndAsync(ct); Task<string> extractErr = extract.StandardError.ReadToEndAsync(ct);
+                    await extract.WaitForExitAsync(ct).ConfigureAwait(false); string eo = await extractOut.ConfigureAwait(false); string ee = await extractErr.ConfigureAwait(false);
+                    if (extract.ExitCode != 0) throw new InvalidOperationException(string.IsNullOrWhiteSpace(ee) ? eo : ee);
+                    VocalSeparationResult separation = await vocalSeparator.SeparateAsync(sourceWav, stemsDir, new Progress<string>(s => Report(progress, 1, "Audio Preflight", 0, 0, cues.Count, s)), ct).ConfigureAwait(false);
+                    if (!ExternalVocalSeparator.ValidateStems(sourceWav, separation.VocalsPath, separation.InstrumentalPath, out string? validationError)) throw new InvalidOperationException(validationError);
+                    string vocalsTarget = Path.Combine(stemsDir, "vocals.wav"), instrumentalTarget = Path.Combine(stemsDir, "instrumental.wav");
+                    if (!string.Equals(Path.GetFullPath(separation.VocalsPath), Path.GetFullPath(vocalsTarget), StringComparison.OrdinalIgnoreCase)) File.Move(separation.VocalsPath, vocalsTarget, true);
+                    if (!string.Equals(Path.GetFullPath(separation.InstrumentalPath), Path.GetFullPath(instrumentalTarget), StringComparison.OrdinalIgnoreCase)) File.Move(separation.InstrumentalPath, instrumentalTarget, true);
+                    vocalsRelativePath = Path.Combine("stems", "vocals.wav"); instrumentalRelativePath = Path.Combine("stems", "instrumental.wav");
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch { vocalsRelativePath = null; instrumentalRelativePath = null; Report(progress, 1, "Audio Preflight", 0, 0, cues.Count, "Vocal separation unavailable; falling back to dynamic ducking"); }
+                finally { try { File.Delete(sourceWav); } catch (IOException) { } }
+            }
+            else { vocalsRelativePath = existing!.VocalsRelativePath; instrumentalRelativePath = existing.InstrumentalRelativePath; }
+        }
         int synthesized = 0, reused = 0, skipped = 0, completed = 0;
-        SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary);
+        SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary, vocalsRelativePath, instrumentalRelativePath);
         int consecutiveFailures = 0;
         object manifestGate = new();
         async Task ProcessCueAsync(int index)
@@ -261,7 +296,7 @@ public sealed class VideoDubPreprocessor
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         bool abort;
-                        lock (manifestGate) { skipped++; consecutiveFailures++; entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 }; abort = consecutiveFailures >= 5; if (abort) SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary); }
+                        lock (manifestGate) { skipped++; consecutiveFailures++; entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 }; abort = consecutiveFailures >= 5; if (abort) SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary, vocalsRelativePath, instrumentalRelativePath); }
                         Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Skipped cue {index + 1}/{cues.Count} (TTS error)");
                         if (abort) throw new InvalidOperationException($"Dub preprocessing aborted after {consecutiveFailures} consecutive TTS errors: {ex.Message}", ex);
                         return;
@@ -274,7 +309,7 @@ public sealed class VideoDubPreprocessor
                 lock (manifestGate)
                 {
                     completed++;
-                    if (completed % 5 == 0) SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary);
+                    if (completed % 5 == 0) SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary, vocalsRelativePath, instrumentalRelativePath);
                 }
                 Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Processed {index + 1}/{cues.Count}");
             }
@@ -298,25 +333,31 @@ public sealed class VideoDubPreprocessor
         }
         catch (OperationCanceledException)
         {
-            lock (manifestGate) SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary);
+            lock (manifestGate) SaveManifest(packStore, options, packDir, fingerprint, entries, false, glossarySummary, vocalsRelativePath, instrumentalRelativePath);
             throw;
         }
-        DubPackManifest manifest = BuildManifest(options, fingerprint, entries, true, glossarySummary);
+        DubPackManifest manifest = BuildManifest(options, fingerprint, entries, true, glossarySummary, vocalsRelativePath, instrumentalRelativePath);
         packStore.SaveManifestAtomic(packDir, manifest);
         return new VideoDubPreprocessResult(packDir, manifest, synthesized, reused, skipped);
     }
 
-    public static IReadOnlyList<string> BuildDualTrackRemuxArguments(string sourceVideoPath, string dubbedAudioPath, string outputVideoPath, string targetLanguage = "vi", double duckThreshold = 0.015, double duckRatio = 12.0)
+    public static IReadOnlyList<string> BuildDualTrackRemuxArguments(string sourceVideoPath, string dubbedAudioPath, string outputVideoPath, string targetLanguage = "vi", double duckThreshold = 0.015, double duckRatio = 12.0, string? instrumentalAudioPath = null, double backgroundGain = 0.85)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceVideoPath); ArgumentException.ThrowIfNullOrWhiteSpace(dubbedAudioPath); ArgumentException.ThrowIfNullOrWhiteSpace(outputVideoPath);
         if (string.Equals(Path.GetFullPath(outputVideoPath), Path.GetFullPath(sourceVideoPath), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("The output video must not overwrite the source video.");
         string iso3 = targetLanguage.ToLowerInvariant() switch { "vi" or "vie" => "vie", "en" or "eng" => "eng", "zh" or "zho" or "cmn" => "zho", "ja" or "jpn" => "jpn", "ko" or "kor" => "kor", _ => targetLanguage[..Math.Min(3, targetLanguage.Length)] };
         string lang = targetLanguage.ToUpperInvariant();
-        string filter = $"[0:a]aresample=48000,aformat=channel_layouts=stereo[orig];[1:a]aresample=48000,aformat=channel_layouts=stereo,highpass=f=85:poles=2,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=5.0,alimiter=level=false:limit=0.92:attack=2:release=40,asplit=2[dub][dubsc];[orig][dubsc]sidechaincompress=threshold={duckThreshold.ToString("0.###", CultureInfo.InvariantCulture)}:ratio={duckRatio.ToString("0.###", CultureInfo.InvariantCulture)}:attack=10:release=350[ducked];[ducked][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]";
-        return ["-y", "-v", "error", "-i", sourceVideoPath, "-i", dubbedAudioPath, "-filter_complex", filter, "-map", "0:v:0", "-map", "[mixed]", "-map", "0:a:0", "-c:v", "copy", "-c:a:0", "aac", "-b:a:0", "192k", "-ar", "48000", "-ac", "2", "-c:a:1", "copy", "-disposition:a:0", "default", "-disposition:a:1", "0", "-metadata:s:a:0", $"language={iso3}", "-metadata:s:a:0", $"title=Dub ({lang})", "-metadata:s:a:1", "title=Original", outputVideoPath];
+        string chain = "[1:a]aresample=48000,aformat=channel_layouts=stereo,highpass=f=85:poles=2,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=5.0,alimiter=level=false:limit=0.92:attack=2:release=40,asplit=2[dub][dubsc]";
+        string filter = string.IsNullOrWhiteSpace(instrumentalAudioPath)
+            ? $"[0:a]aresample=48000,aformat=channel_layouts=stereo[orig];{chain};[orig][dubsc]sidechaincompress=threshold={duckThreshold.ToString("0.###", CultureInfo.InvariantCulture)}:ratio={duckRatio.ToString("0.###", CultureInfo.InvariantCulture)}:attack=10:release=350[ducked];[ducked][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]"
+            : $"[2:a]aresample=48000,aformat=channel_layouts=stereo,volume={backgroundGain.ToString("0.###", CultureInfo.InvariantCulture)}[bgm];{chain};[bgm][dubsc]sidechaincompress=threshold=0.03:ratio=2.2:attack=15:release=300[ducked];[ducked][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]";
+        var args = new List<string> { "-y", "-v", "error", "-i", sourceVideoPath, "-i", dubbedAudioPath };
+        if (!string.IsNullOrWhiteSpace(instrumentalAudioPath)) { args.Add("-i"); args.Add(instrumentalAudioPath); }
+        args.AddRange(["-filter_complex", filter, "-map", "0:v:0", "-map", "[mixed]", "-map", "0:a:0", "-c:v", "copy", "-c:a:0", "aac", "-b:a:0", "192k", "-ar", "48000", "-ac", "2", "-c:a:1", "copy", "-disposition:a:0", "default", "-disposition:a:1", "0", "-metadata:s:a:0", $"language={iso3}", "-metadata:s:a:0", $"title=Dub ({lang})", "-metadata:s:a:1", "title=Original", outputVideoPath]);
+        return args;
     }
 
-    public async Task<string> MuxDubbedVideoAsync(string sourceVideoPath, IReadOnlyList<TranslatedCue> cues, IDubbingTtsProvider provider, DubbingClipCache cache, DubbedAudioExportOptions options, string outputVideoPath, IProgress<(int Done, int Total, string Status)>? progress = null, CancellationToken ct = default)
+    public async Task<string> MuxDubbedVideoAsync(string sourceVideoPath, IReadOnlyList<TranslatedCue> cues, IDubbingTtsProvider provider, DubbingClipCache cache, DubbedAudioExportOptions options, string outputVideoPath, IProgress<(int Done, int Total, string Status)>? progress = null, CancellationToken ct = default, string? instrumentalAudioPath = null, double backgroundGain = 0.85)
     {
         if (string.Equals(Path.GetFullPath(sourceVideoPath), Path.GetFullPath(outputVideoPath), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("The output video must not overwrite the source video.");
         string tempWav = Path.Combine(Path.GetTempPath(), $"lumen2-dub-{Guid.NewGuid():N}.wav");
@@ -325,7 +366,7 @@ public sealed class VideoDubPreprocessor
             await new DubbedAudioExporter().ExportAsync(cues, provider, cache, options with { TotalDuration = options.TotalDuration }, tempWav, progress, ct).ConfigureAwait(false);
             string ffmpeg = FfmpegAudioExtractor.FindFfmpegExecutable() ?? throw new InvalidOperationException("ffmpeg.exe is required for video remuxing.");
             using var process = new Process { StartInfo = new ProcessStartInfo { FileName = ffmpeg, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true } };
-            foreach (string arg in BuildDualTrackRemuxArguments(sourceVideoPath, tempWav, outputVideoPath, options.TargetLanguage)) process.StartInfo.ArgumentList.Add(arg);
+            foreach (string arg in BuildDualTrackRemuxArguments(sourceVideoPath, tempWav, outputVideoPath, options.TargetLanguage, instrumentalAudioPath: instrumentalAudioPath, backgroundGain: backgroundGain)) process.StartInfo.ArgumentList.Add(arg);
             if (!process.Start()) throw new InvalidOperationException("Failed to start ffmpeg.exe.");
             Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
             await process.WaitForExitAsync(ct).ConfigureAwait(false);
@@ -336,11 +377,11 @@ public sealed class VideoDubPreprocessor
         finally { try { File.Delete(tempWav); } catch (IOException) { } }
     }
 
-    private static void SaveManifest(DubPackStore store, VideoDubPreprocessOptions options, string dir, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed, string? glossarySummary = null) => store.SaveManifestAtomic(dir, BuildManifest(options, fingerprint, entries, completed, glossarySummary));
-    private static DubPackManifest BuildManifest(VideoDubPreprocessOptions options, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed, string? glossarySummary = null)
+    private static void SaveManifest(DubPackStore store, VideoDubPreprocessOptions options, string dir, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed, string? glossarySummary = null, string? vocalsRelativePath = null, string? instrumentalRelativePath = null) => store.SaveManifestAtomic(dir, BuildManifest(options, fingerprint, entries, completed, glossarySummary, vocalsRelativePath, instrumentalRelativePath));
+    private static DubPackManifest BuildManifest(VideoDubPreprocessOptions options, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed, string? glossarySummary = null, string? vocalsRelativePath = null, string? instrumentalRelativePath = null)
     {
         long length = 0; try { length = new FileInfo(options.MediaPath).Length; } catch { }
-        return new DubPackManifest(DubPackStore.CurrentSchemaVersion, fingerprint, Path.GetFileName(options.MediaPath), length, options.Duration.TotalSeconds, options.SourceLanguage, options.TargetLanguage, options.BackendName, options.VoiceId ?? string.Empty, options.ReferenceAudioPath ?? string.Empty, completed, DateTimeOffset.UtcNow, entries, glossarySummary);
+        return new DubPackManifest(DubPackStore.CurrentSchemaVersion, fingerprint, Path.GetFileName(options.MediaPath), length, options.Duration.TotalSeconds, options.SourceLanguage, options.TargetLanguage, options.BackendName, options.VoiceId ?? string.Empty, options.ReferenceAudioPath ?? string.Empty, completed, DateTimeOffset.UtcNow, entries, glossarySummary, vocalsRelativePath, instrumentalRelativePath);
     }
     private static string BuildEvenTranscriptSample(IReadOnlyList<TranslatedCue> cues, int maxChars)
     {

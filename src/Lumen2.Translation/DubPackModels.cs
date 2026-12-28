@@ -24,4 +24,6 @@ public sealed record DubPackManifest(
     bool Completed,
     DateTimeOffset UpdatedUtc,
     IReadOnlyList<DubPackCueEntry> Cues,
-    string? AutoGlossarySummary = null);
+    string? AutoGlossarySummary = null,
+    string? VocalsRelativePath = null,
+    string? InstrumentalRelativePath = null);

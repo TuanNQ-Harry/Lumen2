@@ -90,6 +90,9 @@ public sealed class AppConfig
     public string DubbingStylePrompt { get; set; } = string.Empty;
     public bool DubbingPreprocessCinemaRewrite { get; set; } = true;
     public bool DubbingAutoExtractGlossary { get; set; } = true;
+    public bool DubbingEnableVocalSeparation { get; set; } = true;
+    public string DubbingVocalSeparatorPath { get; set; } = string.Empty;
+    public bool DubbingUseSeparatedBgmInPlayer { get; set; } = true;
 
     /// <summary>
     /// Returns a deep copy of this configuration with normalized favorite slots.

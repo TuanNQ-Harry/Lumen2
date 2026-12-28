@@ -54,6 +54,9 @@ public sealed class AppConfigTests
         config.TranslationLlmEndpoint.Should().BeEmpty();
         config.TranslationLlmModel.Should().BeEmpty();
         config.TranslationLlmKey.Should().BeEmpty();
+        config.DubbingEnableVocalSeparation.Should().BeTrue();
+        config.DubbingVocalSeparatorPath.Should().BeEmpty();
+        config.DubbingUseSeparatedBgmInPlayer.Should().BeTrue();
     }
 
     [Fact]
@@ -126,7 +129,10 @@ public sealed class AppConfigTests
             nameof(AppConfig.DubbingRefAudioPath),
             nameof(AppConfig.DubbingStylePrompt),
             nameof(AppConfig.DubbingPreprocessCinemaRewrite),
-            nameof(AppConfig.DubbingAutoExtractGlossary)
+            nameof(AppConfig.DubbingAutoExtractGlossary),
+            nameof(AppConfig.DubbingEnableVocalSeparation),
+            nameof(AppConfig.DubbingVocalSeparatorPath),
+            nameof(AppConfig.DubbingUseSeparatedBgmInPlayer)
         });
     }
 
@@ -153,7 +159,10 @@ public sealed class AppConfigTests
             PlaylistRepeatMode = 2,
             PlaylistGroupByFolder = true,
             DialogueNormalize = true,
-            FavoriteFolders = new string?[] { @"D:\Fav1", @"D:\Fav2" }
+            FavoriteFolders = new string?[] { @"D:\Fav1", @"D:\Fav2" },
+            DubbingEnableVocalSeparation = false,
+            DubbingVocalSeparatorPath = @" C:\tools\UVR_CLI.exe ",
+            DubbingUseSeparatedBgmInPlayer = false
         };
 
         var clone = original.Clone();
@@ -180,5 +189,8 @@ public sealed class AppConfigTests
         clone.PlaylistRepeatMode.Should().Be(2);
         clone.PlaylistGroupByFolder.Should().BeTrue();
         clone.DialogueNormalize.Should().BeTrue();
+        clone.DubbingEnableVocalSeparation.Should().BeFalse();
+        clone.DubbingVocalSeparatorPath.Should().Be(@" C:\tools\UVR_CLI.exe ");
+        clone.DubbingUseSeparatedBgmInPlayer.Should().BeFalse();
     }
 }

@@ -7,7 +7,7 @@ namespace Lumen2.Translation;
 
 public sealed class DubPackStore
 {
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -60,11 +60,29 @@ public sealed class DubPackStore
             string path = Path.Combine(packDir, "manifest.json");
             if (!File.Exists(path)) return false;
             manifest = JsonSerializer.Deserialize<DubPackManifest>(File.ReadAllText(path));
-            return manifest is { SchemaVersion: CurrentSchemaVersion, Cues: not null };
+            return manifest is { SchemaVersion: 2 or CurrentSchemaVersion, Cues: not null };
         }
         catch (JsonException) { return false; }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
+    }
+
+    public (string? VocalsPath, string? InstrumentalPath) ResolveStemPaths(string packDir, DubPackManifest manifest)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(packDir);
+        ArgumentNullException.ThrowIfNull(manifest);
+        static string? Resolve(string dir, string? relative)
+        {
+            if (string.IsNullOrWhiteSpace(relative)) return null;
+            try
+            {
+                string path = Path.GetFullPath(Path.Combine(dir, relative));
+                return File.Exists(path) && new FileInfo(path).Length > 0 ? path : null;
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+        return (Resolve(packDir, manifest.VocalsRelativePath), Resolve(packDir, manifest.InstrumentalRelativePath));
     }
 
     public (IReadOnlyList<TranslatedCue> Cues, IReadOnlyDictionary<string, (string AudioPath, TimeSpan Duration)> ReadyClips)

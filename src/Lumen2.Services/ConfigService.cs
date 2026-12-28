@@ -182,6 +182,7 @@ public sealed class ConfigService
         clone.DubbingMaxSpeed = double.IsFinite(clone.DubbingMaxSpeed) ? Math.Clamp(clone.DubbingMaxSpeed, 1.0, 2.0) : 1.35;
         clone.DubbingRefAudioPath = clone.DubbingRefAudioPath?.Trim() ?? string.Empty;
         clone.DubbingStylePrompt = clone.DubbingStylePrompt?.Trim() ?? string.Empty;
+        clone.DubbingVocalSeparatorPath = clone.DubbingVocalSeparatorPath?.Trim() ?? string.Empty;
 
         return clone;
     }
