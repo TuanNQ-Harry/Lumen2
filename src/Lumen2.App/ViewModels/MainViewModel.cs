@@ -55,6 +55,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private CancellationTokenSource? _previewCts;
     private CancellationTokenSource? _playItemCts;
     private CancellationTokenSource? _translationStartCts;
+    private CancellationTokenSource? _dubbingPreflightCts;
     private readonly SemaphoreSlim _translationLifecycleGate = new(1, 1);
     private ILiveTranslationSession? _translationSession;
     private Task? _activePlayTask;
@@ -89,6 +90,10 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private IDubAudioPlayer? _dubAudioPlayer;
     private DubbingClipCache? _dubClipCache;
     private string _activeDubbingBackend = string.Empty;
+    private string _dubbingBadgeText = "Off";
+    private string _dubbingBadgeTooltip = "Live dubbing is off.";
+    private readonly Dictionary<string, AudioPreflightProfile> _audioPreflightCache = new(StringComparer.OrdinalIgnoreCase);
+    private AudioPreflightProfile? _activeAudioPreflight;
     private string _liveTranslationStatusText = "Off";
     private string? _liveTranslationErrorTooltip;
     private string? _liveTranslationStatsTooltip;
@@ -214,6 +219,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ToggleLiveTranslationCommand = new RelayCommand(() => _ = ToggleLiveTranslationAsync());
         ToggleLiveDubbingCommand = new RelayCommand(ToggleLiveDubbing);
         DubToViCommand = new RelayCommand(() => _ = StartDubToViAsync());
+        PreDubNextFiveMinutesCommand = new RelayCommand(() => _ = PreDubAsync(300.0));
+        PreDubAllBufferedCommand = new RelayCommand(() => _ = PreDubAsync(null));
         ToggleTranscriptDrawerCommand = new RelayCommand(() => IsTranscriptDrawerOpen = !IsTranscriptDrawerOpen);
         CopyTranscriptCommand = new RelayCommand(CopyTranscriptToClipboard);
         ExportTranscriptCommand = new RelayCommand(ExportTranscript);
@@ -337,6 +344,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Enables Vietnamese live dubbing and starts live translation when needed.</summary>
     public ICommand DubToViCommand { get; }
 
+    /// <summary>Pre-synthesizes the next five minutes of buffered dubbing cues.</summary>
+    public ICommand PreDubNextFiveMinutesCommand { get; }
+
+    /// <summary>Pre-synthesizes every currently buffered dubbing cue.</summary>
+    public ICommand PreDubAllBufferedCommand { get; }
+
     /// <summary>Toggles the interactive Live Transcript drawer.</summary>
     public ICommand ToggleTranscriptDrawerCommand { get; }
 
@@ -383,8 +396,15 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         get => _currentMediaItem;
         private set
         {
+            string? previousPath = _currentMediaItem?.FilePath;
             if (SetField(ref _currentMediaItem, value))
             {
+                if (!string.Equals(value?.FilePath, previousPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    _dubbingPreflightCts?.Cancel();
+                    _activeAudioPreflight = value is not null && _audioPreflightCache.TryGetValue(value.FilePath, out AudioPreflightProfile? cached)
+                        ? cached : null;
+                }
                 OnPropertyChanged(nameof(WindowTitle));
                 OnPropertyChanged(nameof(IsIdleMode));
                 OnPropertyChanged(nameof(IsVideoSurfaceVisible));
@@ -667,6 +687,53 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         private set => SetField(ref _isLiveDubbingEnabled, value);
     }
 
+    /// <summary>Compact live dubbing diagnostics badge text.</summary>
+    public string DubbingBadgeText
+    {
+        get => _dubbingBadgeText;
+        private set => SetField(ref _dubbingBadgeText, value);
+    }
+
+    /// <summary>Detailed live dubbing diagnostics tooltip.</summary>
+    public string DubbingBadgeTooltip
+    {
+        get => _dubbingBadgeTooltip;
+        private set => SetField(ref _dubbingBadgeTooltip, value);
+    }
+
+    /// <summary>Formats the compact diagnostics badge.</summary>
+    public static string FormatDubbingBadgeText(DubbingDiagnosticsSnapshot snapshot)
+    {
+        if (snapshot.IsCircuitOpen) return "Dub: Cooldown";
+        if (snapshot.ErrorCount > 0 && string.Equals(snapshot.State, "Error", StringComparison.OrdinalIgnoreCase)) return "Dub: Error";
+        if (string.Equals(snapshot.State, "Playing", StringComparison.OrdinalIgnoreCase)) return "Dub: Playing";
+        if (snapshot.PendingSynthesisCount > 0 || string.Equals(snapshot.State, "Synthesizing", StringComparison.OrdinalIgnoreCase))
+            return $"Dub: Synth {snapshot.PendingSynthesisCount}";
+        if (string.Equals(snapshot.State, "CacheHit", StringComparison.OrdinalIgnoreCase)) return "Dub: Cache";
+        if (snapshot.ReadyCueCount > 0) return "Dub: Ready";
+        return "Off";
+    }
+
+    /// <summary>Formats the detailed diagnostics tooltip, including cache and preflight information.</summary>
+    internal static string FormatDubbingBadgeTooltip(DubbingDiagnosticsSnapshot snapshot, DubbingClipCache? cache, AudioPreflightProfile? preflight)
+    {
+        string circuit = snapshot.IsCircuitOpen ? "Open" : "Closed";
+        string loudness = preflight is null
+            ? "Preflight: pending"
+            : $"Preflight: Mean {preflight.MeanVolumeDb.ToString("F1", CultureInfo.InvariantCulture)} dB / Peak {preflight.MaxVolumeDb.ToString("F1", CultureInfo.InvariantCulture)} dBFS (headroom -3 dB)";
+        string cacheText = cache is null
+            ? "Cache: unavailable"
+            : $"Cache: {snapshot.CacheHits} hits / {snapshot.CacheMisses} misses / {(cache.TotalBytes / (1024d * 1024d)).ToString("F1", CultureInfo.InvariantCulture)} MB / {cache.EvictionCount} evictions";
+        return string.Join(Environment.NewLine,
+            $"Backend: {snapshot.BackendName}",
+            $"State: {snapshot.State}",
+            $"Pending: {snapshot.PendingSynthesisCount}  Ready: {snapshot.ReadyCueCount}  Played: {snapshot.PlayedCueCount}",
+            cacheText,
+            $"Errors: {snapshot.ErrorCount}  Circuit: {circuit}",
+            $"Last error: {snapshot.LastError ?? "none"}",
+            loudness);
+    }
+
     public void ToggleLiveDubbing()
     {
         bool next = !IsLiveDubbingEnabled;
@@ -718,6 +785,40 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         ShowOsd($"Dub to VI: On ({_activeDubbingBackend})");
+    }
+
+    /// <summary>Pre-synthesizes currently buffered dubbing cues and displays a summary.</summary>
+    public async Task PreDubAsync(double? durationSeconds, CancellationToken ct = default)
+    {
+        if (_dubbingCoordinator is null || !IsDubbingAudioActive)
+        {
+            ShowOsd("Enable live dubbing first");
+            return;
+        }
+
+        var cues = _translationSession?.GetBufferedCuesSnapshot() ?? [];
+        if (cues.Count == 0)
+        {
+            ShowOsd("No buffered cues to pre-dub");
+            return;
+        }
+
+        double start = durationSeconds is null ? 0.0 : Math.Max(0.0, Playback.Position);
+        var progress = new Progress<(int Done, int Total, string Status)>(p => StatusText = p.Total > 0 ? $"{p.Status} {p.Done}/{p.Total}" : p.Status);
+        try
+        {
+            var result = await _dubbingCoordinator.PreDubWindowAsync(start, durationSeconds, progress, ct).ConfigureAwait(true);
+            ShowOsd($"Pre-dub complete: {result.Synthesized} new, {result.Reused} cached, {result.Skipped} skipped");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            ShowOsd("Pre-dub cancelled");
+        }
+        catch (Exception ex)
+        {
+            StatusText = $"Pre-dub failed: {ex.Message}";
+            ShowOsd("Pre-dub failed");
+        }
     }
 
     public void SetDubbingOutputMode(string mode) => _configService.Update(c => c.DubbingOutputMode = mode);
@@ -2651,6 +2752,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         EnsureDubbingCoordinator(cfg);
         UpdateDubbingSettings(cfg);
+        StartAudioPreflightIfNeeded();
         if (enabled && string.Equals(cfg.DubbingOutputMode, "DubbingOnly", StringComparison.OrdinalIgnoreCase))
             _overlayTarget.ClearAssOverlay(TranslationOverlayId);
         if (_translationSession is not null)
@@ -2674,7 +2776,53 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         var duckTarget = _overlayTarget as IDuckingVolumeTarget ?? new PassiveDuckTarget();
         _dubbingCoordinator = new LiveDubbingCoordinator(_dubbingProvider, _dubClipCache, _dubAudioPlayer, duckTarget);
         _dubbingCoordinator.DiagnosticMessage += message => StatusText = message;
+        _dubbingCoordinator.DiagnosticsChanged += OnDubbingDiagnosticsChanged;
+        StartAudioPreflightIfNeeded();
     }
+
+    private void OnDubbingDiagnosticsChanged(DubbingDiagnosticsSnapshot snapshot)
+    {
+        UiDispatcher.Post(_uiDispatch, () =>
+        {
+            DubbingBadgeText = FormatDubbingBadgeText(snapshot);
+            DubbingBadgeTooltip = FormatDubbingBadgeTooltip(snapshot, _dubClipCache, _activeAudioPreflight);
+        });
+    }
+
+    private void StartAudioPreflightIfNeeded()
+    {
+        if (!IsDubbingAudioActive || CurrentMediaItem is not { IsImage: false, IsDocument: false } item || !IsLocalMediaPath(item.FilePath)) return;
+        if (_audioPreflightCache.TryGetValue(item.FilePath, out AudioPreflightProfile? cached))
+        {
+            _activeAudioPreflight = cached;
+            UpdateDubbingSettings(_configService.GetSnapshot());
+            DubbingBadgeTooltip = FormatDubbingBadgeTooltip(_dubbingCoordinator?.GetDiagnosticsSnapshot() ?? default, _dubClipCache, cached);
+            return;
+        }
+
+        _dubbingPreflightCts?.Cancel();
+        _dubbingPreflightCts?.Dispose();
+        _dubbingPreflightCts = new CancellationTokenSource();
+        CancellationToken preflightToken = _dubbingPreflightCts.Token;
+        string path = item.FilePath;
+        double duration = Playback.Duration > 0 ? Playback.Duration : item.Duration ?? 0;
+        _ = Task.Run(async () =>
+        {
+            AudioPreflightProfile? profile = await new AudioPreflightAnalyzer().AnalyzeAsync(path, TimeSpan.FromSeconds(duration), preflightToken).ConfigureAwait(false);
+            if (profile is null || _disposed != 0) return;
+            UiDispatcher.Post(_uiDispatch, () =>
+            {
+                if (CurrentMediaItem is null || !string.Equals(CurrentMediaItem.FilePath, path, StringComparison.OrdinalIgnoreCase)) return;
+                _audioPreflightCache[path] = profile;
+                _activeAudioPreflight = profile;
+                UpdateDubbingSettings(_configService.GetSnapshot());
+                DubbingBadgeTooltip = FormatDubbingBadgeTooltip(_dubbingCoordinator?.GetDiagnosticsSnapshot() ?? default, _dubClipCache, profile);
+            });
+        }, preflightToken);
+    }
+
+    private static bool IsLocalMediaPath(string path) =>
+        !Uri.TryCreate(path, UriKind.Absolute, out Uri? uri) || uri.IsFile;
 
     private IDubbingTtsProvider CreateDubbingProvider(AppConfig cfg, out string? fallbackNote)
     {
@@ -2709,7 +2857,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             DubVolumePercent: Math.Clamp(cfg.DubbingVolumePercent, 0, 150),
             MaxDubSpeed: Math.Clamp(cfg.DubbingMaxSpeed, 1.0, 2.0),
             PlaybackSpeed: Playback.Speed,
-            ReferenceAudioPath: string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath));
+            ReferenceAudioPath: string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath,
+            MediaCacheNamespace: CurrentMediaItem is { IsImage: false, IsDocument: false } item && IsLocalMediaPath(item.FilePath)
+                ? DubbingClipCache.ComputeVideoNamespace(item.FilePath) : null,
+            SourceAttenuationDb: _activeAudioPreflight?.IsNearClipping == true ? -3.0 : 0.0));
+        DubbingBadgeTooltip = FormatDubbingBadgeTooltip(_dubbingCoordinator.GetDiagnosticsSnapshot(), _dubClipCache, _activeAudioPreflight);
     }
 
     private sealed class PassiveDuckTarget : IDuckingVolumeTarget
@@ -2940,7 +3092,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     private void DisposeDubbingResources()
     {
+        _dubbingPreflightCts?.Cancel();
+        _dubbingPreflightCts?.Dispose();
+        _dubbingPreflightCts = null;
+        _activeAudioPreflight = null;
         try { _dubbingCoordinator?.Stop(); } catch { }
+        if (_dubbingCoordinator is not null) _dubbingCoordinator.DiagnosticsChanged -= OnDubbingDiagnosticsChanged;
         try { _dubbingCoordinator?.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
         try { _dubAudioPlayer?.Dispose(); } catch { }
         try { _dubbingProvider?.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
@@ -2949,6 +3106,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _dubbingProvider = null;
         _dubClipCache = null;
         _activeDubbingBackend = string.Empty;
+        DubbingBadgeText = "Off";
+        DubbingBadgeTooltip = "Live dubbing is off.";
     }
 
     private void ClearOverlaySafely()

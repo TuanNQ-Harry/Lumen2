@@ -1,8 +1,15 @@
+using System.Text.RegularExpressions;
+
 namespace Lumen2.Translation;
 
 /// <summary>Curated neural voices supported by the Edge speech service.</summary>
 public static class VoiceCatalog
 {
+    private static readonly HashSet<string> VietnameseFemaleSpeakerTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "f", "nu", "nữ", "female", "woman", "girl", "speaker_b", "spk2"
+    };
+
     private static readonly IReadOnlyList<VoiceInfo> Voices =
     [
         new("en-US-EmmaMultilingualNeural", "Emma", "en", "Female"), new("en-US-GuyNeural", "Guy", "en", "Male"),
@@ -30,6 +37,19 @@ public static class VoiceCatalog
     /// <summary>Resolves a preferred voice or the language default.</summary>
     public static string ResolveVoiceId(string? targetLanguage, string? preferredVoiceId = null)
         => !string.IsNullOrWhiteSpace(preferredVoiceId) ? preferredVoiceId.Trim() : GetVoicesForLanguage(targetLanguage).FirstOrDefault()?.VoiceId ?? "en-US-EmmaMultilingualNeural";
+
+    /// <summary>Selects a deterministic Vietnamese voice from an explicit voice or speaker hint.</summary>
+    public static string SelectVietnameseVoice(string? preferredVoiceId = null, string? speakerHint = null)
+    {
+        if (!string.IsNullOrWhiteSpace(preferredVoiceId) && preferredVoiceId.Trim().StartsWith("vi-VN-", StringComparison.OrdinalIgnoreCase))
+            return preferredVoiceId.Trim();
+
+        string hint = speakerHint ?? string.Empty;
+        if (Regex.Split(hint, @"[^_\p{L}\p{Nd}]+").Any(VietnameseFemaleSpeakerTokens.Contains))
+            return "vi-VN-HoaiMyNeural";
+
+        return "vi-VN-NamMinhNeural";
+    }
 
     /// <summary>Extracts the locale portion of an Edge voice identifier.</summary>
     public static string ResolveXmlLang(string voiceId)

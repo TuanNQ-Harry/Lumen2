@@ -352,6 +352,8 @@ public sealed class ContextMenuHandler
             voiceMenu.Items.Add(CreateCheckableItem(voice.DisplayName, null, string.Equals(cfg.DubbingVoiceId, voice.VoiceId, StringComparison.OrdinalIgnoreCase), () => _vm.SetDubbingVoiceId(voice.VoiceId)));
         dubbingMenu.Items.Add(voiceMenu);
         dubbingMenu.Items.Add(new Separator());
+        dubbingMenu.Items.Add(new MenuItem { Header = "Pre-dub Next 5 Minutes", Command = _vm.PreDubNextFiveMinutesCommand });
+        dubbingMenu.Items.Add(new MenuItem { Header = "Pre-dub All Buffered Cues", Command = _vm.PreDubAllBufferedCommand });
         dubbingMenu.Items.Add(new MenuItem { Header = "Export Dubbed Audio...", Command = _vm.ExportDubbedAudioCommand });
         liveMenu.Items.Add(dubbingMenu);
         liveMenu.Items.Add(new Separator());

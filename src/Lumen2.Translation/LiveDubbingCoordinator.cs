@@ -149,6 +149,106 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         QueueLookahead(_positionSeconds);
     }
 
+    /// <summary>Pre-synthesizes buffered cues in a bounded media window, reusing cached clips when available.</summary>
+    public async Task<(int Synthesized, int Reused, int Skipped)> PreDubWindowAsync(
+        double startSeconds,
+        double? durationSeconds = null,
+        IProgress<(int Done, int Total, string Status)>? progress = null,
+        CancellationToken ct = default)
+    {
+        if (!double.IsFinite(startSeconds)) throw new ArgumentOutOfRangeException(nameof(startSeconds));
+        if (durationSeconds is < 0) throw new ArgumentOutOfRangeException(nameof(durationSeconds));
+
+        CueState[] states;
+        LiveDubbingSettings settings;
+        lock (_gate)
+        {
+            settings = _settings;
+            double end = durationSeconds is null ? double.PositiveInfinity : startSeconds + durationSeconds.Value;
+            states = _cues.Where(s => !s.Failed && !ShouldSkipUntranslatedCue(s.Cue, settings.TargetLanguage) &&
+                s.Cue.Start.TotalSeconds >= startSeconds - 0.1 && s.Cue.Start.TotalSeconds <= end).ToArray();
+        }
+
+        int synthesized = 0, reused = 0, skipped = 0, done = 0;
+        PublishDiagnostics("Buffering");
+        progress?.Report((0, states.Length, "Buffering"));
+        foreach (CueState state in states)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                if (_cache.TryGet(state.CacheKey, out string cachedPath))
+                {
+                    lock (_gate)
+                    {
+                        state.Clip ??= new DubbedClip(cachedPath, state.Cue.Duration, settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
+                    }
+                    reused++;
+                    done++;
+                    progress?.Report((done, states.Length, "Cache"));
+                    PublishDiagnostics("CacheHit");
+                    continue;
+                }
+
+                Task? existingTask;
+                lock (_gate) existingTask = state.SynthesisTask;
+                if (existingTask is not null)
+                {
+                    await existingTask.WaitAsync(ct).ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        if (state.Clip is not null)
+                        {
+                            reused++;
+                            done++;
+                            progress?.Report((done, states.Length, "Cache"));
+                            continue;
+                        }
+                    }
+                }
+
+                PublishDiagnostics("Synthesizing");
+                await _synthesisSlots.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    Interlocked.Increment(ref _pendingSynthesis);
+                    string path = _cache.GetCachePath(state.CacheKey);
+                    string speechText = settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
+                        ? VietnameseSpeechNormalizer.NormalizeForSpeech(state.Cue.EnglishText)
+                        : state.Cue.EnglishText;
+                    DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, settings.VoiceId, settings.BaseRate, settings.ReferenceAudioPath), path, ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    _cache.Register(state.CacheKey, path);
+                    lock (_gate) state.Clip = clip with { AudioPath = path, FromCache = false };
+                    synthesized++;
+                }
+                finally
+                {
+                    DecrementPendingSynthesis();
+                    _synthesisSlots.Release();
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lock (_gate) { state.Failed = true; _lastError = ex.Message; _errorCount++; }
+                skipped++;
+                DiagnosticMessage?.Invoke($"Dubbing synthesis failed: {ex.Message}");
+                PublishDiagnostics("Error");
+            }
+
+            done++;
+            progress?.Report((done, states.Length, "Synthesizing"));
+        }
+
+        PublishDiagnostics("Idle");
+        progress?.Report((done, states.Length, "Idle"));
+        return (synthesized, reused, skipped);
+    }
+
     /// <summary>Advances lookahead scheduling and starts any ready cue at the supplied position.</summary>
     public void OnPositionChanged(double positionSeconds)
     {

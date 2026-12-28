@@ -798,6 +798,21 @@
                                 BorderBrush="{StaticResource BorderSubtleBrush}"
                                 BorderThickness="1"
                                 CornerRadius="4"
+                                Padding="7,4"
+                                Margin="0,0,6,0"
+                                Visibility="{Binding IsLiveDubbingEnabled, Converter={StaticResource BoolToVisibilityConverter}}"
+                                ToolTip="{Binding DubbingBadgeTooltip}"
+                                VerticalAlignment="Center">
+                            <TextBlock Text="{Binding DubbingBadgeText}"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       VerticalAlignment="Center" />
+                        </Border>
+
+                        <Border Background="{StaticResource BgTertiaryBrush}"
+                                BorderBrush="{StaticResource BorderSubtleBrush}"
+                                BorderThickness="1"
+                                CornerRadius="4"
                                 Padding="8,4"
                                 Margin="0,0,6,0"
                                 ToolTip="{Binding LiveTranslationBadgeTooltip}"
