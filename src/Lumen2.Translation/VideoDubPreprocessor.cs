@@ -172,6 +172,7 @@ public sealed class VideoDubPreprocessor
         }).ToArray();
         int synthesized = 0, reused = 0, skipped = 0;
         SaveManifest(packStore, options, packDir, fingerprint, entries, false);
+        int consecutiveFailures = 0;
         try
         {
             for (int index = 0; index < cues.Count; index++)
@@ -183,9 +184,38 @@ public sealed class VideoDubPreprocessor
                 string clipPath = Path.Combine(packDir, relative);
                 DubbedClip clip;
                 if (options.ResumeExisting && File.Exists(clipPath) && new FileInfo(clipPath).Length > 0)
-                { clip = new DubbedClip(clipPath, cue.Duration, options.VoiceId ?? string.Empty, options.BackendName, [], true); reused++; }
+                { clip = new DubbedClip(clipPath, cue.Duration, options.VoiceId ?? string.Empty, options.BackendName, [], true); reused++; consecutiveFailures = 0; }
                 else
-                { string text = options.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase) ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText; clip = await ttsProvider.SynthesizeAsync(new DubbingOptions(text, options.TargetLanguage, options.VoiceId, options.BaseRate, options.ReferenceAudioPath), clipPath, ct).ConfigureAwait(false); synthesized++; }
+                {
+                    string text = options.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase) ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText;
+                    if (string.IsNullOrWhiteSpace(text) || text.All(ch => !char.IsLetterOrDigit(ch)))
+                    {
+                        skipped++;
+                        entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 };
+                        Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Skipped cue {index + 1}/{cues.Count} (empty text)");
+                        continue;
+                    }
+
+                    try
+                    {
+                        clip = await ttsProvider.SynthesizeAsync(new DubbingOptions(text, options.TargetLanguage, options.VoiceId, options.BaseRate, options.ReferenceAudioPath), clipPath, ct).ConfigureAwait(false);
+                        synthesized++;
+                        consecutiveFailures = 0;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        skipped++;
+                        consecutiveFailures++;
+                        entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 };
+                        Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Skipped cue {index + 1}/{cues.Count} (TTS error)");
+                        if (consecutiveFailures >= 5)
+                        {
+                            SaveManifest(packStore, options, packDir, fingerprint, entries, false);
+                            throw new InvalidOperationException($"Dub preprocessing aborted after {consecutiveFailures} consecutive TTS errors: {ex.Message}", ex);
+                        }
+                        continue;
+                    }
+                }
                 entries[index] = new DubPackCueEntry(cue.Start.TotalSeconds, cue.End.TotalSeconds, cue.EnglishText, cue.SourceText, relative, clip.EstimatedDuration.TotalSeconds);
                 if ((index + 1) % 5 == 0) SaveManifest(packStore, options, packDir, fingerprint, entries, false);
                 Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Synthesized {index + 1}/{cues.Count}");
@@ -201,14 +231,14 @@ public sealed class VideoDubPreprocessor
         return new VideoDubPreprocessResult(packDir, manifest, synthesized, reused, skipped);
     }
 
-    public static IReadOnlyList<string> BuildDualTrackRemuxArguments(string sourceVideoPath, string dubbedAudioPath, string outputVideoPath, string targetLanguage = "vi", double duckThreshold = 0.04, double duckRatio = 8.0)
+    public static IReadOnlyList<string> BuildDualTrackRemuxArguments(string sourceVideoPath, string dubbedAudioPath, string outputVideoPath, string targetLanguage = "vi", double duckThreshold = 0.015, double duckRatio = 12.0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceVideoPath); ArgumentException.ThrowIfNullOrWhiteSpace(dubbedAudioPath); ArgumentException.ThrowIfNullOrWhiteSpace(outputVideoPath);
         if (string.Equals(Path.GetFullPath(outputVideoPath), Path.GetFullPath(sourceVideoPath), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("The output video must not overwrite the source video.");
         string iso3 = targetLanguage.ToLowerInvariant() switch { "vi" or "vie" => "vie", "en" or "eng" => "eng", "zh" or "zho" or "cmn" => "zho", "ja" or "jpn" => "jpn", "ko" or "kor" => "kor", _ => targetLanguage[..Math.Min(3, targetLanguage.Length)] };
         string lang = targetLanguage.ToUpperInvariant();
-        string filter = $"[1:a]highpass=f=85:poles=2,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40,asplit=2[dub][dubsc];[0:a][dubsc]sidechaincompress=threshold={duckThreshold.ToString("0.###", CultureInfo.InvariantCulture)}:ratio={duckRatio.ToString("0.###", CultureInfo.InvariantCulture)}:attack=15:release=300[ducked];[ducked][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]";
-        return ["-y", "-v", "error", "-i", sourceVideoPath, "-i", dubbedAudioPath, "-filter_complex", filter, "-map", "0:v:0", "-map", "[mixed]", "-map", "0:a:0", "-c:v", "copy", "-c:a:0", "aac", "-b:a:0", "192k", "-c:a:1", "copy", "-metadata:s:a:0", $"language={iso3}", "-metadata:s:a:0", $"title=Dub ({lang})", "-metadata:s:a:1", "title=Original", outputVideoPath];
+        string filter = $"[0:a]aresample=48000,aformat=channel_layouts=stereo[orig];[1:a]aresample=48000,aformat=channel_layouts=stereo,highpass=f=85:poles=2,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=5.0,alimiter=level=false:limit=0.92:attack=2:release=40,asplit=2[dub][dubsc];[orig][dubsc]sidechaincompress=threshold={duckThreshold.ToString("0.###", CultureInfo.InvariantCulture)}:ratio={duckRatio.ToString("0.###", CultureInfo.InvariantCulture)}:attack=10:release=350[ducked];[ducked][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]";
+        return ["-y", "-v", "error", "-i", sourceVideoPath, "-i", dubbedAudioPath, "-filter_complex", filter, "-map", "0:v:0", "-map", "[mixed]", "-map", "0:a:0", "-c:v", "copy", "-c:a:0", "aac", "-b:a:0", "192k", "-ar", "48000", "-ac", "2", "-c:a:1", "copy", "-disposition:a:0", "default", "-disposition:a:1", "0", "-metadata:s:a:0", $"language={iso3}", "-metadata:s:a:0", $"title=Dub ({lang})", "-metadata:s:a:1", "title=Original", outputVideoPath];
     }
 
     public async Task<string> MuxDubbedVideoAsync(string sourceVideoPath, IReadOnlyList<TranslatedCue> cues, IDubbingTtsProvider provider, DubbingClipCache cache, DubbedAudioExportOptions options, string outputVideoPath, IProgress<(int Done, int Total, string Status)>? progress = null, CancellationToken ct = default)
@@ -235,7 +265,7 @@ public sealed class VideoDubPreprocessor
     private static DubPackManifest BuildManifest(VideoDubPreprocessOptions options, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed)
     {
         long length = 0; try { length = new FileInfo(options.MediaPath).Length; } catch { }
-        return new DubPackManifest(1, fingerprint, Path.GetFileName(options.MediaPath), length, options.Duration.TotalSeconds, options.SourceLanguage, options.TargetLanguage, options.BackendName, options.VoiceId ?? string.Empty, options.ReferenceAudioPath ?? string.Empty, completed, DateTimeOffset.UtcNow, entries);
+        return new DubPackManifest(DubPackStore.CurrentSchemaVersion, fingerprint, Path.GetFileName(options.MediaPath), length, options.Duration.TotalSeconds, options.SourceLanguage, options.TargetLanguage, options.BackendName, options.VoiceId ?? string.Empty, options.ReferenceAudioPath ?? string.Empty, completed, DateTimeOffset.UtcNow, entries);
     }
     private static void Report(IProgress<VideoDubPreprocessProgress>? progress, int stage, string name, double percent, int done, int total, string text) => progress?.Report(new VideoDubPreprocessProgress(stage, 4, name, Math.Clamp(percent, 0, 100), done, total, text));
     private static bool SemanticEqual(string? left, string? right) => !string.IsNullOrWhiteSpace(left) && !string.IsNullOrWhiteSpace(right) && string.Equals(string.Join(' ', left.Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), string.Join(' ', right.Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), StringComparison.OrdinalIgnoreCase);

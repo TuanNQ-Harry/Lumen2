@@ -22,6 +22,22 @@ namespace Lumen2.Tests.Translation;
 public sealed class HardsubOcrTests
 {
     [Fact]
+    public void SubtitleTextCleaner_DropsLatinSourceCjkBlipsButKeepsChineseSourceText()
+    {
+        var cues = new[]
+        {
+            new TranslatedCue(TimeSpan.Zero, TimeSpan.FromSeconds(1), "大"),
+            new TranslatedCue(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), "中"),
+            new TranslatedCue(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3), "Hello world")
+        };
+
+        SubtitleTextCleaner.FilterAndNormalizeCues(cues, "en", "vi").Select(c => c.EnglishText)
+            .Should().Equal("Hello world");
+        SubtitleTextCleaner.FilterAndNormalizeCues(cues[..1], "zh", "en")
+            .Should().ContainSingle().Which.EnglishText.Should().Be("大");
+    }
+
+    [Fact]
     public void SortAndJoinFrameBlocks_ClustersRowsBeforeLeftToRightSort()
     {
         string text = HardsubOcrTranslator.AssembleSubtitleWithConfidence(

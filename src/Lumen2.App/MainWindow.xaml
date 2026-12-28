@@ -162,7 +162,7 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition x:Name="SidebarColumn" Width="210" />
                 <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" MinWidth="320" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition x:Name="PlaylistColumn" Width="300" />
                 <ColumnDefinition Width="Auto" />

@@ -526,6 +526,10 @@ public static partial class SubtitleTextCleaner
 
         foreach (TranslatedCue cue in cues)
         {
+            if (IsStrayLatinSourceCjkNoise(cue.EnglishText, sourceLanguage))
+            {
+                continue;
+            }
             string? cleaned = CleanSegmentText(
                 cue.EnglishText,
                 previousKept,
@@ -547,6 +551,18 @@ public static partial class SubtitleTextCleaner
         }
 
         return OptimizeTiming(filtered);
+    }
+
+    private static bool IsStrayLatinSourceCjkNoise(string? text, string? sourceLanguage)
+    {
+        if (string.IsNullOrWhiteSpace(text) || sourceLanguage is null ||
+            !new[] { "en", "fr", "de", "es", "pl", "vi", "pt", "it", "nl" }.Contains(sourceLanguage.Trim().Split('-', '_')[0], StringComparer.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string compact = new(text.Where(ch => !char.IsWhiteSpace(ch)).ToArray());
+        return compact.Length is >= 1 and <= 2 && compact.All(ch => ch is >= '\u4E00' and <= '\u9FFF');
     }
 
     private static string CapitalizeIfSentenceStart(string text, string? previousKept)

@@ -1006,13 +1006,67 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     public async Task MuxDubbedVideoToFileAsync(string outputPath, CancellationToken ct = default)
     {
-        if (CurrentMediaItem is not { IsImage: false, IsDocument: false } item || _dubbingProvider is null || _dubClipCache is null) { ShowOsd("Enable dubbing and open a video first"); return; }
-        IReadOnlyList<TranslatedCue> cues = _translationSession?.GetBufferedCuesSnapshot() ?? LiveTranscriptCues.Select(c => new TranslatedCue(c.Start, c.End, c.Text, c.SourceText)).ToArray();
-        if (cues.Count == 0) { ShowOsd("No translated cues available"); return; }
         var cfg = _configService.GetSnapshot();
-        var options = new DubbedAudioExportOptions(TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage), string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId, cfg.DubbingMaxSpeed, 1.0, string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath, TotalDuration: TimeSpan.FromSeconds(Playback.Duration));
-        try { await new VideoDubPreprocessor().MuxDubbedVideoAsync(item.FilePath, cues, _dubbingProvider, _dubClipCache, options, outputPath, new Progress<(int Done, int Total, string Status)>(p => StatusText = p.Status), ct).ConfigureAwait(true); ShowOsd("Dubbed video saved"); }
+        if (CurrentMediaItem is not { IsImage: false, IsDocument: false } item) { ShowOsd("Open a video first"); return; }
+
+        IDubbingTtsProvider? temporaryProvider = null;
+        try
+        {
+            IDubbingTtsProvider provider;
+            if (_dubbingProvider is not null)
+                provider = _dubbingProvider;
+            else
+            {
+                provider = temporaryProvider = CreateDubbingProvider(cfg, out var fallbackNote);
+                if (!string.IsNullOrWhiteSpace(fallbackNote)) StatusText = fallbackNote;
+            }
+
+            var cache = _dubClipCache ?? new DubbingClipCache();
+            string targetLanguage = TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage);
+            string backend = _activeDubbingBackend.Length == 0 ? cfg.DubbingBackend : _activeDubbingBackend;
+            string? voiceId = string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId;
+            string? referenceAudioPath = string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath;
+            IReadOnlyList<TranslatedCue>? cues = null;
+            string packDir = _dubPackStore.GetPackDirectory(item.FilePath, targetLanguage, backend, voiceId);
+            if (_dubPackStore.TryLoadManifest(packDir, out DubPackManifest? manifest) && manifest is { Cues.Count: > 0 })
+            {
+                var loaded = _dubPackStore.LoadReadyClips(packDir, manifest);
+                cues = loaded.Cues;
+                string resolvedVoice = VoiceCatalog.ResolveVoiceId(targetLanguage, voiceId);
+                foreach (TranslatedCue cue in loaded.Cues)
+                {
+                    if (!loaded.ReadyClips.TryGetValue(LiveDubbingCoordinator.ComputeCueKey(cue, targetLanguage), out var ready)) continue;
+                    string speechText = targetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
+                        ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText;
+                    string key = DubbingClipCache.ComputeKey(provider.BackendName, resolvedVoice, targetLanguage, speechText, 1.0, referenceAudioPath);
+                    cache.Register(key, ready.AudioPath);
+                }
+            }
+
+            IReadOnlyList<TranslatedCue> buffered = _translationSession?.GetBufferedCuesSnapshot() ?? [];
+            IReadOnlyList<TranslatedCue> live = LiveTranscriptCues.Select(c => new TranslatedCue(c.Start, c.End, c.Text, c.SourceText)).ToArray();
+            cues ??= buffered.Count >= live.Count ? buffered : live;
+            if (cues.Count == 0) { ShowOsd("No translated cues available"); return; }
+
+            double durationSeconds = Playback.Duration;
+            string? partialNote = null;
+            if (durationSeconds > 30 && cues.Max(c => c.End.TotalSeconds) < durationSeconds * 0.8)
+            {
+                string end = TimeSpan.FromSeconds(Math.Max(0, cues.Max(c => c.End.TotalSeconds))).ToString(@"mm\:ss", CultureInfo.InvariantCulture);
+                partialNote = $"Saving partial dub (00:00–{end} of full video); run Pre-process first for full-video dub";
+                StatusText = partialNote;
+            }
+
+            var options = new DubbedAudioExportOptions(targetLanguage, voiceId, cfg.DubbingMaxSpeed, 1.0, referenceAudioPath, TotalDuration: durationSeconds > 0 ? TimeSpan.FromSeconds(durationSeconds) : null);
+            await new VideoDubPreprocessor().MuxDubbedVideoAsync(item.FilePath, cues, provider, cache, options, outputPath, new Progress<(int Done, int Total, string Status)>(p => StatusText = p.Status), ct).ConfigureAwait(true);
+            if (partialNote is not null) StatusText = partialNote;
+            ShowOsd("Dubbed video saved");
+        }
         catch (Exception ex) when (ex is not OperationCanceledException) { ShowOsd($"Video remux failed: {ex.Message}"); }
+        finally
+        {
+            if (temporaryProvider is not null) await temporaryProvider.DisposeAsync().ConfigureAwait(true);
+        }
     }
 
     public void SetDubbingOutputMode(string mode) => _configService.Update(c => c.DubbingOutputMode = mode);

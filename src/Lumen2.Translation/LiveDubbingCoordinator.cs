@@ -498,7 +498,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         return Math.Clamp(startFactor + ((targetFactor - startFactor) * progress), 0.0, 1.0);
     }
 
-    internal static string ComputeCueKey(TranslatedCue cue, string? targetLanguage)
+    public static string ComputeCueKey(TranslatedCue cue, string? targetLanguage)
     {
         ArgumentNullException.ThrowIfNull(cue);
         return $"{Math.Round(cue.Start.TotalMilliseconds / 50.0):0}:{NormalizeCueIdentityText(cue.EnglishText, targetLanguage ?? string.Empty)}";

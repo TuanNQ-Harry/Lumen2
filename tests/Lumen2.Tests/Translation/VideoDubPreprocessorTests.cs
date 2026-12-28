@@ -16,7 +16,7 @@ public sealed class VideoDubPreprocessorTests
         string dir = store.GetPackDirectory(media, "fr", "fake", "voice");
         Directory.CreateDirectory(Path.Combine(dir, "clips"));
         File.WriteAllBytes(Path.Combine(dir, "clips", "good.wav"), [1]);
-        var manifest = new DubPackManifest(1, DubPackStore.ComputeMediaFingerprint(media), "source.bin", 1, 4, "zh", "fr", "fake", "voice", "", false, DateTimeOffset.UtcNow,
+        var manifest = new DubPackManifest(DubPackStore.CurrentSchemaVersion, DubPackStore.ComputeMediaFingerprint(media), "source.bin", 1, 4, "zh", "fr", "fake", "voice", "", false, DateTimeOffset.UtcNow,
             [new(0, 1, "bonjour", "你好", "clips/good.wav", 1), new(1, 2, "vide", "空", "clips/missing.wav", 1), new(2, 3, "empty", "空", "clips/empty.wav", 1)]);
         File.WriteAllBytes(Path.Combine(dir, "clips", "empty.wav"), []);
         store.SaveManifestAtomic(dir, manifest);
@@ -27,6 +27,28 @@ public sealed class VideoDubPreprocessorTests
         result.Cues.Should().HaveCount(3);
         result.ReadyClips.Should().ContainSingle();
         result.ReadyClips.Keys.Single().Should().Be(LiveDubbingCoordinator.ComputeCueKey(result.Cues[0], "fr"));
+
+        store.SaveManifestAtomic(dir, manifest with { SchemaVersion = 1 });
+        store.TryLoadManifest(dir, out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task VideoDubPreprocessor_SkipsTransientSingleCueTtsFailureAndCompletesPack()
+    {
+        string root = TempDir(); string media = Path.Combine(root, "source.bin"); File.WriteAllBytes(media, [1]);
+        var store = new DubPackStore(Path.Combine(root, "packs"));
+        var cues = Enumerable.Range(0, 5).Select(i => new TranslatedCue(TimeSpan.FromSeconds(i), TimeSpan.FromSeconds(i + .5), $"raw{i}", $"raw{i}")).ToArray();
+        var provider = new TransientFailureProvider(3);
+        var options = new VideoDubPreprocessOptions(media, TimeSpan.FromSeconds(5), "zh", "fr", "fake", ChunkDurationSeconds: 10);
+
+        VideoDubPreprocessResult result = await new VideoDubPreprocessor().PreprocessAsync(
+            options,
+            (_, _, _) => Task.FromResult<IReadOnlyList<TranslatedCue>>(cues),
+            new FakeTranslator(), provider, store);
+
+        result.Manifest.Completed.Should().BeTrue();
+        result.SkippedCount.Should().Be(1);
+        result.SynthesizedCount.Should().Be(4);
     }
 
     [Fact]
@@ -66,12 +88,17 @@ public sealed class VideoDubPreprocessorTests
     {
         var args = VideoDubPreprocessor.BuildDualTrackRemuxArguments("source.mkv", "dub.wav", "out.mkv", "fr");
         args.Should().ContainInOrder("-y", "-v", "error"); args.Should().Contain("-c:v").And.Contain("copy"); args.Count(x => x == "-map").Should().Be(3);
+        args.Should().ContainInOrder("-disposition:a:0", "default", "-disposition:a:1", "0");
+        args.Should().Contain("-ar").And.Contain("48000");
+        args.Should().Contain(x => x.Contains("aresample=48000", StringComparison.Ordinal));
+        args.Should().Contain(x => x.Contains("sidechaincompress", StringComparison.Ordinal));
         FluentActions.Invoking(() => VideoDubPreprocessor.BuildDualTrackRemuxArguments("source.mkv", "dub.wav", "source.mkv")).Should().Throw<InvalidOperationException>();
     }
 
     private static string TempDir() { string p = Path.Combine(Path.GetTempPath(), "Lumen2Tests", Guid.NewGuid().ToString("N")); Directory.CreateDirectory(p); return p; }
     private sealed class FakeTranslator(Action? called = null) : ITextTranslator { public string BackendName => "fake"; public int Calls { get; private set; } public Task<IReadOnlyList<string>> TranslateBatchAsync(IReadOnlyList<string> lines, string sourceLanguage, string targetLanguage, IReadOnlyList<string>? contextLines = null, string? glossaryPrompt = null, CancellationToken ct = default) { called?.Invoke(); Calls++; return Task.FromResult<IReadOnlyList<string>>(lines.Select(x => "translated").ToArray()); } public ValueTask DisposeAsync() => ValueTask.CompletedTask; }
     private sealed class FakeProvider(CancellationTokenSource? cancel = null) : IDubbingTtsProvider { public string BackendName => "fake"; public bool IsAvailable => true; public int Calls { get; private set; } public Task<DubbedClip> SynthesizeAsync(DubbingOptions options, string outputPath, CancellationToken ct = default) { Calls++; if (Calls == 3) { cancel?.Cancel(); ct.ThrowIfCancellationRequested(); } Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!); File.WriteAllBytes(outputPath, [1]); return Task.FromResult(new DubbedClip(outputPath, TimeSpan.FromSeconds(.5), "voice", BackendName, [], false)); } public ValueTask DisposeAsync() => ValueTask.CompletedTask; }
+    private sealed class TransientFailureProvider(int failureCall) : IDubbingTtsProvider { public string BackendName => "fake"; public bool IsAvailable => true; public int Calls { get; private set; } public Task<DubbedClip> SynthesizeAsync(DubbingOptions options, string outputPath, CancellationToken ct = default) { Calls++; if (Calls == failureCall) throw new InvalidOperationException("transient TTS failure"); Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!); File.WriteAllBytes(outputPath, [1]); return Task.FromResult(new DubbedClip(outputPath, TimeSpan.FromSeconds(.5), "voice", BackendName, [], false)); } public ValueTask DisposeAsync() => ValueTask.CompletedTask; }
     private sealed class FakePlayer : IDubAudioPlayer { public bool IsPlaying => false; public event Action? ClipFinished { add { } remove { } } public void Dispose() { } public void PlayClip(string audioPath, double volumePercent, double speed) { } public void SetPaused(bool paused) { } public void Stop() { } public void SetVolume(double volumePercent) { } public void SetSpeed(double speed) { } }
     private sealed class FakeDuck : IDuckingVolumeTarget { public double DuckFactor => 1; public void SetDuckFactor(double factor) { } public void ResetDuck() { } }
 }
