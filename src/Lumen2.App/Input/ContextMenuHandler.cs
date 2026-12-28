@@ -80,6 +80,9 @@ public sealed class ContextMenuHandler
                 }
             }));
             menu.Items.Add(CreateItem("Media Info...", "I", () => _vm.ShowMediaInfoForPath(singlePath)));
+            PlaylistItem? item = _vm.Playlist.Model.Items.FirstOrDefault(i => string.Equals(i.FilePath, singlePath, StringComparison.OrdinalIgnoreCase));
+            if (item is { IsImage: false, IsDocument: false })
+                menu.Items.Add(CreateItem("Pre-process for Dubbing", null, () => _ = _vm.PreprocessVideoAsync(item.FilePath)));
             menu.Items.Add(CreateItem("Show in Explorer", null, () => RevealInExplorer(singlePath)));
             menu.Items.Add(new Separator());
         }
@@ -354,6 +357,8 @@ public sealed class ContextMenuHandler
         dubbingMenu.Items.Add(new Separator());
         dubbingMenu.Items.Add(new MenuItem { Header = "Pre-dub Next 5 Minutes", Command = _vm.PreDubNextFiveMinutesCommand });
         dubbingMenu.Items.Add(new MenuItem { Header = "Pre-dub All Buffered Cues", Command = _vm.PreDubAllBufferedCommand });
+        dubbingMenu.Items.Add(new MenuItem { Header = "Pre-process Full Video for Dubbing", Command = _vm.PreprocessFullVideoCommand });
+        dubbingMenu.Items.Add(new MenuItem { Header = "Save Dubbed Video (.mkv/.mp4)...", Command = _vm.MuxDubbedVideoCommand });
         dubbingMenu.Items.Add(new MenuItem { Header = "Export Dubbed Audio...", Command = _vm.ExportDubbedAudioCommand });
         liveMenu.Items.Add(dubbingMenu);
         liveMenu.Items.Add(new Separator());

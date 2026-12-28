@@ -221,6 +221,7 @@ public partial class MainWindow : Window
         _vm.SavePlaylistRequested += OpenSavePlaylistDialog;
         _vm.MediaInfoRequested += OpenMediaInfoDialog;
         _vm.OpenUrlRequested += OpenUrlDialog;
+        _vm.RequestMuxDubbedVideo += OnRequestMuxDubbedVideo;
 
         _fullscreenHideTimer = new System.Windows.Threading.DispatcherTimer(
             TimeSpan.FromSeconds(2.5),
@@ -642,6 +643,17 @@ public partial class MainWindow : Window
         ToolTip = toolTip,
         Margin = new Thickness(0, 0, 2, 0)
     };
+
+    private void OnRequestMuxDubbedVideo(string suggestedFileName)
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "Save Dubbed Video",
+            Filter = "Matroska Video (*.mkv)|*.mkv|MP4 Video (*.mp4)|*.mp4",
+            FileName = suggestedFileName
+        };
+        if (dialog.ShowDialog() == true) _ = _vm.MuxDubbedVideoToFileAsync(dialog.FileName);
+    }
 
     private void OpenSettingsDialog()
     {

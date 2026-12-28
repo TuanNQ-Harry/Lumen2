@@ -79,6 +79,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private CancellationTokenSource? _playItemCts;
     private CancellationTokenSource? _translationStartCts;
     private CancellationTokenSource? _dubbingPreflightCts;
+    private CancellationTokenSource? _dubPreprocessCts;
+    private readonly DubPackStore _dubPackStore = new();
+    private bool _isPreprocessingDub;
+    private double _dubPreprocessProgressPercent;
+    private string _dubPreprocessStatusText = string.Empty;
     private readonly SemaphoreSlim _translationLifecycleGate = new(1, 1);
     private ILiveTranslationSession? _translationSession;
     private Task? _activePlayTask;
@@ -253,6 +258,13 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         CopyTranscriptCommand = new RelayCommand(CopyTranscriptToClipboard);
         ExportTranscriptCommand = new RelayCommand(ExportTranscript);
         ExportDubbedAudioCommand = new RelayCommand(() => _ = ExportDubbedAudioAsync());
+        PreprocessFullVideoCommand = new RelayCommand(() => _ = PreprocessVideoAsync(CurrentMediaItem?.FilePath));
+        CancelPreprocessCommand = new RelayCommand(() => _dubPreprocessCts?.Cancel());
+        MuxDubbedVideoCommand = new RelayCommand(() =>
+        {
+            string name = CurrentMediaItem is null ? "dubbed" : Path.GetFileNameWithoutExtension(CurrentMediaItem.FileName);
+            RequestMuxDubbedVideo?.Invoke($"{name}.dub-{_configService.GetSnapshot().TranslationTargetLanguage}.mkv");
+        });
         LoadPlaylistCommand = new RelayCommand(() => LoadPlaylistRequested?.Invoke());
         SavePlaylistCommand = new RelayCommand(() => SavePlaylistRequested?.Invoke());
         ShowShortcutsCommand = new RelayCommand(() => ShortcutsRequested?.Invoke());
@@ -299,6 +311,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Raised when the user triggers Open URL prompt.</summary>
     public event Action? OpenUrlRequested;
+
+    public event Action<string>? RequestMuxDubbedVideo;
 
     /// <summary>Raised when fullscreen mode toggles.</summary>
     public event Action<bool>? FullscreenChanged;
@@ -391,6 +405,28 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Exports buffered translated cues as dubbed M4A or WAV audio.</summary>
     public ICommand ExportDubbedAudioCommand { get; }
+
+    public ICommand PreprocessFullVideoCommand { get; }
+    public ICommand CancelPreprocessCommand { get; }
+    public ICommand MuxDubbedVideoCommand { get; }
+
+    public bool IsPreprocessingDub
+    {
+        get => _isPreprocessingDub;
+        private set => SetField(ref _isPreprocessingDub, value);
+    }
+
+    public double DubPreprocessProgressPercent
+    {
+        get => _dubPreprocessProgressPercent;
+        private set => SetField(ref _dubPreprocessProgressPercent, Math.Clamp(value, 0, 100));
+    }
+
+    public string DubPreprocessStatusText
+    {
+        get => _dubPreprocessStatusText;
+        private set => SetField(ref _dubPreprocessStatusText, value);
+    }
 
     /// <summary>Prompts to load a saved M3U/M3U8 playlist file.</summary>
     public ICommand LoadPlaylistCommand { get; }
@@ -876,6 +912,107 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             StatusText = $"Pre-dub failed: {ex.Message}";
             ShowOsd("Pre-dub failed");
         }
+    }
+
+    public async Task PreprocessVideoAsync(string? mediaPath, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(mediaPath) || !File.Exists(mediaPath)) { ShowOsd("Open a local video first"); return; }
+        _dubPreprocessCts?.Cancel();
+        _dubPreprocessCts?.Dispose();
+        _dubPreprocessCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        CancellationToken token = _dubPreprocessCts.Token;
+        IsPreprocessingDub = true;
+        DubPreprocessProgressPercent = 0;
+        IDubbingTtsProvider? provider = null;
+        IOcrChunkExtractor? ocr = null;
+        ITextTranslator? translator = null;
+        bool ownsProvider = _dubbingProvider is null;
+        try
+        {
+            var cfg = _configService.GetSnapshot();
+            provider = _dubbingProvider ?? CreateDubbingProvider(cfg, out _);
+            TimeSpan duration = TimeSpan.Zero;
+                if (CurrentMediaItem is not null && string.Equals(CurrentMediaItem.FilePath, mediaPath, StringComparison.OrdinalIgnoreCase) && Playback.Duration > 0)
+                    duration = TimeSpan.FromSeconds(Playback.Duration);
+                if (duration <= TimeSpan.Zero)
+                {
+                    PlaylistItem? match = Playlist.Model.Items.FirstOrDefault(x => string.Equals(x.FilePath, mediaPath, StringComparison.OrdinalIgnoreCase) && x.Duration > 0);
+                    if (match is not null) duration = TimeSpan.FromSeconds(match.Duration!.Value);
+                }
+                if (duration <= TimeSpan.Zero) duration = await VideoDubPreprocessor.ProbeDurationAsync(mediaPath, token).ConfigureAwait(false);
+                if (duration <= TimeSpan.Zero) { UiDispatcher.Post(_uiDispatch, () => ShowOsd("Unable to determine video duration")); return; }
+            (ocr, translator) = await PreprocessVideoCoreAsync(mediaPath, duration, cfg, provider, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { UiDispatcher.Post(_uiDispatch, () => ShowOsd("Dub preprocessing cancelled")); }
+        catch (Exception ex) { UiDispatcher.Post(_uiDispatch, () => { DubPreprocessStatusText = $"Preprocessing failed: {ex.Message}"; ShowOsd("Dub preprocessing failed"); }); }
+        finally
+        {
+            if (translator is not null) await translator.DisposeAsync().ConfigureAwait(false);
+            if (ocr is not null) await ocr.DisposeAsync().ConfigureAwait(false);
+            if (ownsProvider && provider is not null) await provider.DisposeAsync().ConfigureAwait(false);
+            UiDispatcher.Post(_uiDispatch, () => IsPreprocessingDub = false);
+        }
+    }
+
+    private async Task<(IOcrChunkExtractor? Ocr, ITextTranslator? Translator)> PreprocessVideoCoreAsync(string mediaPath, TimeSpan duration, AppConfig cfg, IDubbingTtsProvider provider, CancellationToken token)
+    {
+            IOcrChunkExtractor? ocr = null;
+            ITextTranslator? translator = null;
+            string sourceLanguage = TranslationLanguages.NormalizeSourceLanguage(cfg.TranslationSourceLanguage);
+            string targetLanguage = TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage);
+            IReadOnlyList<TranslatedCue> buffered = _translationSession?.GetBufferedCuesSnapshot() ?? [];
+            bool useOcr = cfg.TranslationInputMode == TranslationInputMode.BurnedSubtitleOcr;
+            if (useOcr)
+            {
+                try { ocr = HardsubOcrTranslator.FromModelManager(new OcrModelManager(), sourceLanguage); }
+                catch (Exception ex) when (ex is FileNotFoundException or InvalidOperationException)
+                { ocr = null; }
+            }
+            bool sameMedia = CurrentMediaItem is not null && string.Equals(CurrentMediaItem.FilePath, mediaPath, StringComparison.OrdinalIgnoreCase);
+            if (ocr is null && (!sameMedia || buffered.Count == 0))
+            { UiDispatcher.Post(_uiDispatch, () => ShowOsd("Install OCR models in Settings (or buffer cues first) to pre-process this video")); return (null, null); }
+            if (ocr is not null && !string.Equals(sourceLanguage, targetLanguage, StringComparison.OrdinalIgnoreCase))
+                translator = WhisperLiveTranslationSessionFactory.CreateSecondaryTranslator(cfg);
+            var progress = new Progress<VideoDubPreprocessProgress>(p =>
+            {
+                UiDispatcher.Post(_uiDispatch, () => { DubPreprocessProgressPercent = (p.StageIndex - 1) * 25.0 + p.PercentComplete * 0.25; DubPreprocessStatusText = p.StatusText; StatusText = p.StatusText; });
+            });
+            var options = new VideoDubPreprocessOptions(mediaPath, duration, sourceLanguage, targetLanguage, cfg.DubbingBackend, string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId, string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath, cfg.TranslationGlossaryPrompt);
+            var result = await new VideoDubPreprocessor().PreprocessAsync(options, async (start, length, innerCt) =>
+            {
+                if (ocr is not null) return (await ocr.ExtractCuesFromChunkAsync(mediaPath, start, length, start + length >= duration, innerCt).ConfigureAwait(false)).Cues;
+                return buffered.Where(c => c.Start < start + length && c.End > start).ToArray();
+            }, translator, provider, _dubPackStore, progress, token).ConfigureAwait(false);
+            UiDispatcher.Post(_uiDispatch, () => { if (sameMedia) TryHydrateDubPackForActiveMedia(); ShowOsd($"Pre-processed dub pack ready ({result.Manifest.Cues.Count} cues)"); });
+            return (ocr, translator);
+    }
+
+    public void TryHydrateDubPackForActiveMedia()
+    {
+        if (_dubbingCoordinator is null || CurrentMediaItem is not { IsImage: false, IsDocument: false } item || !File.Exists(item.FilePath)) return;
+        var cfg = _configService.GetSnapshot();
+        string backend = _activeDubbingBackend.Length == 0 ? cfg.DubbingBackend : _activeDubbingBackend;
+        string targetLang = TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage);
+        string dir = _dubPackStore.GetPackDirectory(item.FilePath, targetLang, backend, cfg.DubbingVoiceId);
+        if (!_dubPackStore.TryLoadManifest(dir, out DubPackManifest? manifest) || manifest is null) return;
+        var loaded = _dubPackStore.LoadReadyClips(dir, manifest);
+        if (loaded.ReadyClips.Count == 0) return;
+        LiveTranscriptCues.ReplaceAll(loaded.Cues.Select(c => new LiveTranscriptEntry(c.Start, c.End, DisplayFormatHelper.FormatDuration(c.Start.TotalSeconds), c.EnglishText, c.SourceText)).ToArray());
+        TranslationBufferedStartSeconds = 0; TranslationBufferedEndSeconds = manifest.DurationSeconds;
+        OnPropertyChanged(nameof(TranslationBufferedStartSeconds)); OnPropertyChanged(nameof(TranslationBufferedEndSeconds));
+        int ready = _dubbingCoordinator.HydrateFromPack(loaded.Cues, loaded.ReadyClips);
+        ShowOsd($"Loaded pre-processed dub pack ({ready} cues ready)");
+    }
+
+    public async Task MuxDubbedVideoToFileAsync(string outputPath, CancellationToken ct = default)
+    {
+        if (CurrentMediaItem is not { IsImage: false, IsDocument: false } item || _dubbingProvider is null || _dubClipCache is null) { ShowOsd("Enable dubbing and open a video first"); return; }
+        IReadOnlyList<TranslatedCue> cues = _translationSession?.GetBufferedCuesSnapshot() ?? LiveTranscriptCues.Select(c => new TranslatedCue(c.Start, c.End, c.Text, c.SourceText)).ToArray();
+        if (cues.Count == 0) { ShowOsd("No translated cues available"); return; }
+        var cfg = _configService.GetSnapshot();
+        var options = new DubbedAudioExportOptions(TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage), string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId, cfg.DubbingMaxSpeed, 1.0, string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath, TotalDuration: TimeSpan.FromSeconds(Playback.Duration));
+        try { await new VideoDubPreprocessor().MuxDubbedVideoAsync(item.FilePath, cues, _dubbingProvider, _dubClipCache, options, outputPath, new Progress<(int Done, int Total, string Status)>(p => StatusText = p.Status), ct).ConfigureAwait(true); ShowOsd("Dubbed video saved"); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { ShowOsd($"Video remux failed: {ex.Message}"); }
     }
 
     public void SetDubbingOutputMode(string mode) => _configService.Update(c => c.DubbingOutputMode = mode);
@@ -1388,6 +1525,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                           SupportedExtensions.IsLoopingAnimation(playableTarget);
         Playback.LoadMedia(playableTarget, forceLoop: shouldLoop);
         StatusText = item.FileName;
+        if (IsDubbingAudioActive) TryHydrateDubPackForActiveMedia();
 
         // Auto-start is deferred until MediaLoaded, after the resume seek and audio stream discovery.
     }
@@ -2828,6 +2966,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             _overlayTarget.ClearAssOverlay(TranslationOverlayId);
         if (_translationSession is not null)
             _dubbingCoordinator?.UpdateCues(_translationSession.GetBufferedCuesSnapshot());
+        TryHydrateDubPackForActiveMedia();
     }
 
     private bool IsDubbingAudioActive => IsLiveDubbingEnabled &&

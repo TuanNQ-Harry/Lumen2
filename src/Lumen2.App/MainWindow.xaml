@@ -627,9 +627,15 @@
                             Visibility="{Binding IsLiveDubbingEnabled, Converter={StaticResource BoolToVisibilityConverter}}">
                         <StackPanel>
                              <DockPanel Margin="0,0,0,5">
-                                 <Button DockPanel.Dock="Right" Content="Pre-dub +5m" FontSize="10.5" Padding="6,2" Command="{Binding PreDubNextFiveMinutesCommand}" />
+                                  <Button DockPanel.Dock="Right" Content="Pre-dub +5m" FontSize="10.5" Padding="6,2" Command="{Binding PreDubNextFiveMinutesCommand}" />
+                                  <Button DockPanel.Dock="Right" Content="Pre-process" FontSize="10.5" Padding="6,2" Margin="0,0,4,0" Command="{Binding PreprocessFullVideoCommand}" />
                                  <TextBlock Text="{Binding DubReadinessSummaryText}" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,6,0" />
                              </DockPanel>
+                            <DockPanel Margin="0,0,0,5" Visibility="{Binding IsPreprocessingDub, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <Button DockPanel.Dock="Right" Content="Cancel" FontSize="10" Padding="5,1" Command="{Binding CancelPreprocessCommand}" />
+                                <TextBlock DockPanel.Dock="Right" Text="{Binding DubPreprocessStatusText}" FontSize="9.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="5,0,0,0" TextTrimming="CharacterEllipsis" />
+                                <ProgressBar Height="6" Minimum="0" Maximum="100" Value="{Binding DubPreprocessProgressPercent, Mode=OneWay}" VerticalAlignment="Center" />
+                            </DockPanel>
                             <DockPanel LastChildFill="True">
                                 <TextBlock DockPanel.Dock="Left" Text="Dub Vol" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
                                 <TextBlock DockPanel.Dock="Right" Text="{Binding DubbingVolumePercent, StringFormat={}{0}%}" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="6,0,0,0" />

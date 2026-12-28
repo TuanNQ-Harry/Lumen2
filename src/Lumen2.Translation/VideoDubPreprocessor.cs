@@ -1,0 +1,242 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using Lumen2.Core.Models;
+
+namespace Lumen2.Translation;
+
+public sealed record VideoDubPreprocessOptions(
+    string MediaPath,
+    TimeSpan Duration,
+    string SourceLanguage,
+    string TargetLanguage,
+    string BackendName,
+    string? VoiceId = null,
+    string? ReferenceAudioPath = null,
+    string? GlossaryPrompt = null,
+    double ChunkDurationSeconds = 20.0,
+    double MaxDubSpeed = 1.35,
+    double BaseRate = 1.0,
+    bool ResumeExisting = true);
+
+public sealed record VideoDubPreprocessProgress(
+    int StageIndex,
+    int StageCount,
+    string StageName,
+    double PercentComplete,
+    int CuesDone,
+    int CuesTotal,
+    string StatusText);
+
+public sealed record VideoDubPreprocessResult(
+    string PackDirectory,
+    DubPackManifest Manifest,
+    int SynthesizedCount,
+    int ReusedCount,
+    int SkippedCount);
+
+public sealed class VideoDubPreprocessor
+{
+    public static async Task<TimeSpan> ProbeDurationAsync(string mediaPath, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(mediaPath)) return TimeSpan.Zero;
+        try
+        {
+            string? ffmpeg = FfmpegAudioExtractor.FindFfmpegExecutable();
+            string? ffprobe = ffmpeg is not null
+                ? Path.Combine(Path.GetDirectoryName(ffmpeg) ?? string.Empty, "ffprobe.exe")
+                : null;
+            if (string.IsNullOrWhiteSpace(ffprobe) || !File.Exists(ffprobe)) return TimeSpan.Zero;
+            using var process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = ffprobe, UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true
+                }
+            };
+            foreach (string arg in new[] { "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", mediaPath })
+                process.StartInfo.ArgumentList.Add(arg);
+            if (!process.Start()) return TimeSpan.Zero;
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
+            string stdout = await stdoutTask.ConfigureAwait(false);
+            _ = await stderrTask.ConfigureAwait(false);
+            return process.ExitCode == 0 && double.TryParse(stdout.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) && seconds > 0
+                ? TimeSpan.FromSeconds(seconds) : TimeSpan.Zero;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception) { return TimeSpan.Zero; }
+    }
+
+    public static IReadOnlyList<TranslatedCue> StitchCrossChunkCues(
+        IEnumerable<TranslatedCue> rawCues, string? sourceLanguage, string? targetLanguage)
+    {
+        ArgumentNullException.ThrowIfNull(rawCues);
+        IReadOnlyList<TranslatedCue> cleaned = SubtitleTextCleaner.FilterAndNormalizeCues(
+            rawCues.OrderBy(c => c.Start).ToArray(), sourceLanguage, targetLanguage, allowNativeSourceScript: true);
+        var merged = new List<TranslatedCue>();
+        foreach (TranslatedCue cue in cleaned)
+        {
+            if (merged.Count == 0) { merged.Add(cue); continue; }
+            TranslatedCue previous = merged[^1];
+            bool near = cue.Start <= previous.End + TimeSpan.FromMilliseconds(250);
+            bool duplicate = SemanticEqual(previous.EnglishText, cue.EnglishText) ||
+                             (!string.IsNullOrWhiteSpace(previous.SourceText) && SemanticEqual(previous.SourceText!, cue.SourceText));
+            if (near && duplicate)
+            {
+                merged[^1] = previous with { End = cue.End > previous.End ? cue.End : previous.End };
+            }
+            else merged.Add(cue);
+        }
+        return merged;
+    }
+
+    public async Task<VideoDubPreprocessResult> PreprocessAsync(
+        VideoDubPreprocessOptions options,
+        Func<TimeSpan, TimeSpan, CancellationToken, Task<IReadOnlyList<TranslatedCue>>> extractChunkCuesAsync,
+        ITextTranslator? translator,
+        IDubbingTtsProvider ttsProvider,
+        DubPackStore packStore,
+        IProgress<VideoDubPreprocessProgress>? progress = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.MediaPath);
+        ArgumentNullException.ThrowIfNull(extractChunkCuesAsync);
+        ArgumentNullException.ThrowIfNull(ttsProvider);
+        ArgumentNullException.ThrowIfNull(packStore);
+        if (options.Duration <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options.Duration));
+        string packDir = packStore.GetPackDirectory(options.MediaPath, options.TargetLanguage, options.BackendName, options.VoiceId);
+        string fingerprint = DubPackStore.ComputeMediaFingerprint(options.MediaPath);
+        DubPackManifest? existing = null;
+        if (options.ResumeExisting && packStore.TryLoadManifest(packDir, out DubPackManifest? loaded) &&
+            loaded is { Cues.Count: > 0 } && string.Equals(loaded.VideoFingerprint, fingerprint, StringComparison.Ordinal)) existing = loaded;
+
+        Report(progress, 1, "Audio Preflight", 0, 0, existing?.Cues.Count ?? 0, "Checking audio preflight…");
+        _ = await new AudioPreflightAnalyzer().AnalyzeAsync(options.MediaPath, options.Duration, ct).ConfigureAwait(false);
+
+        IReadOnlyList<TranslatedCue> cues;
+        if (existing is not null)
+        {
+            cues = existing.Cues.Select(c => new TranslatedCue(TimeSpan.FromSeconds(c.StartSeconds), TimeSpan.FromSeconds(c.EndSeconds), c.TranslatedText, c.SourceText)).ToArray();
+            Report(progress, 2, "Extracting Subtitles", 100, cues.Count, cues.Count, "Reused extracted cues");
+        }
+        else
+        {
+            var raw = new List<TranslatedCue>();
+            double chunk = Math.Max(0.1, options.ChunkDurationSeconds);
+            int total = Math.Max(1, (int)Math.Ceiling(options.Duration.TotalSeconds / chunk));
+            for (int index = 0; index < total; index++)
+            {
+                ct.ThrowIfCancellationRequested();
+                TimeSpan start = TimeSpan.FromSeconds(index * chunk);
+                TimeSpan length = TimeSpan.FromSeconds(Math.Min(chunk, options.Duration.TotalSeconds - start.TotalSeconds));
+                if (length <= TimeSpan.Zero) break;
+                raw.AddRange(await extractChunkCuesAsync(start, length, ct).ConfigureAwait(false));
+                Report(progress, 2, "Extracting Subtitles", (index + 1) * 100.0 / total, raw.Count, raw.Count, $"Extracted chunk {index + 1}/{total}");
+            }
+            cues = StitchCrossChunkCues(raw, options.SourceLanguage, options.TargetLanguage);
+        }
+
+        bool alreadyTranslated = existing is not null && existing.Cues.All(c => string.IsNullOrWhiteSpace(c.SourceText) || !string.Equals(c.SourceText, c.TranslatedText, StringComparison.Ordinal));
+        if (translator is not null && !string.Equals(options.SourceLanguage, options.TargetLanguage, StringComparison.OrdinalIgnoreCase) && !alreadyTranslated)
+        {
+            var translated = new List<TranslatedCue>(cues.Count);
+            for (int offset = 0; offset < cues.Count; offset += 12)
+            {
+                ct.ThrowIfCancellationRequested();
+                TranslatedCue[] batch = cues.Skip(offset).Take(12).ToArray();
+                string[] lines = batch.Select(c => c.SourceText ?? c.EnglishText).ToArray();
+                string[] context = translated.TakeLast(3).Select(c => c.EnglishText).ToArray();
+                IReadOnlyList<string> output = await translator.TranslateBatchAsync(lines, options.SourceLanguage, options.TargetLanguage, context, options.GlossaryPrompt, ct).ConfigureAwait(false);
+                for (int i = 0; i < batch.Length; i++) translated.Add(batch[i] with { EnglishText = i < output.Count ? output[i] : batch[i].EnglishText, RawChineseText = lines[i] });
+                Report(progress, 3, "Context Translation", Math.Min(100, (offset + batch.Length) * 100.0 / Math.Max(1, cues.Count)), offset + batch.Length, cues.Count, $"Translated {offset + batch.Length}/{cues.Count}");
+            }
+            cues = translated;
+        }
+        else Report(progress, 3, "Context Translation", 100, cues.Count, cues.Count, alreadyTranslated ? "Reused translated cues" : "Translation not required");
+
+        string extension = options.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" ? ".wav" : ".mp3";
+        string clipsDir = Path.Combine(packDir, "clips");
+        Directory.CreateDirectory(clipsDir);
+        var entries = cues.Select((cue, index) =>
+        {
+            DubPackCueEntry? prior = existing is not null && index < existing.Cues.Count ? existing.Cues[index] : null;
+            bool keepClip = prior is not null && !string.IsNullOrWhiteSpace(prior.ClipRelativePath) &&
+                            File.Exists(Path.Combine(packDir, prior.ClipRelativePath)) &&
+                            new FileInfo(Path.Combine(packDir, prior.ClipRelativePath)).Length > 0;
+            return new DubPackCueEntry(cue.Start.TotalSeconds, cue.End.TotalSeconds, cue.EnglishText, cue.SourceText,
+                keepClip ? prior!.ClipRelativePath : null, keepClip ? prior!.ClipDurationSeconds : 0);
+        }).ToArray();
+        int synthesized = 0, reused = 0, skipped = 0;
+        SaveManifest(packStore, options, packDir, fingerprint, entries, false);
+        try
+        {
+            for (int index = 0; index < cues.Count; index++)
+            {
+                ct.ThrowIfCancellationRequested();
+                TranslatedCue cue = cues[index];
+                if (LiveDubbingCoordinator.ShouldSkipUntranslatedCue(cue, options.TargetLanguage)) { skipped++; entries[index] = entries[index] with { ClipRelativePath = null, ClipDurationSeconds = 0 }; continue; }
+                string relative = Path.Combine("clips", $"cue_{index:D4}{extension}");
+                string clipPath = Path.Combine(packDir, relative);
+                DubbedClip clip;
+                if (options.ResumeExisting && File.Exists(clipPath) && new FileInfo(clipPath).Length > 0)
+                { clip = new DubbedClip(clipPath, cue.Duration, options.VoiceId ?? string.Empty, options.BackendName, [], true); reused++; }
+                else
+                { string text = options.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase) ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText; clip = await ttsProvider.SynthesizeAsync(new DubbingOptions(text, options.TargetLanguage, options.VoiceId, options.BaseRate, options.ReferenceAudioPath), clipPath, ct).ConfigureAwait(false); synthesized++; }
+                entries[index] = new DubPackCueEntry(cue.Start.TotalSeconds, cue.End.TotalSeconds, cue.EnglishText, cue.SourceText, relative, clip.EstimatedDuration.TotalSeconds);
+                if ((index + 1) % 5 == 0) SaveManifest(packStore, options, packDir, fingerprint, entries, false);
+                Report(progress, 4, "Synthesizing Dub", (index + 1) * 100.0 / Math.Max(1, cues.Count), index + 1, cues.Count, $"Synthesized {index + 1}/{cues.Count}");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            SaveManifest(packStore, options, packDir, fingerprint, entries, false);
+            throw;
+        }
+        DubPackManifest manifest = BuildManifest(options, fingerprint, entries, true);
+        packStore.SaveManifestAtomic(packDir, manifest);
+        return new VideoDubPreprocessResult(packDir, manifest, synthesized, reused, skipped);
+    }
+
+    public static IReadOnlyList<string> BuildDualTrackRemuxArguments(string sourceVideoPath, string dubbedAudioPath, string outputVideoPath, string targetLanguage = "vi", double duckThreshold = 0.04, double duckRatio = 8.0)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceVideoPath); ArgumentException.ThrowIfNullOrWhiteSpace(dubbedAudioPath); ArgumentException.ThrowIfNullOrWhiteSpace(outputVideoPath);
+        if (string.Equals(Path.GetFullPath(outputVideoPath), Path.GetFullPath(sourceVideoPath), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("The output video must not overwrite the source video.");
+        string iso3 = targetLanguage.ToLowerInvariant() switch { "vi" or "vie" => "vie", "en" or "eng" => "eng", "zh" or "zho" or "cmn" => "zho", "ja" or "jpn" => "jpn", "ko" or "kor" => "kor", _ => targetLanguage[..Math.Min(3, targetLanguage.Length)] };
+        string lang = targetLanguage.ToUpperInvariant();
+        string filter = $"[1:a]highpass=f=85:poles=2,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40,asplit=2[dub][dubsc];[0:a][dubsc]sidechaincompress=threshold={duckThreshold.ToString("0.###", CultureInfo.InvariantCulture)}:ratio={duckRatio.ToString("0.###", CultureInfo.InvariantCulture)}:attack=15:release=300[ducked];[ducked][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]";
+        return ["-y", "-v", "error", "-i", sourceVideoPath, "-i", dubbedAudioPath, "-filter_complex", filter, "-map", "0:v:0", "-map", "[mixed]", "-map", "0:a:0", "-c:v", "copy", "-c:a:0", "aac", "-b:a:0", "192k", "-c:a:1", "copy", "-metadata:s:a:0", $"language={iso3}", "-metadata:s:a:0", $"title=Dub ({lang})", "-metadata:s:a:1", "title=Original", outputVideoPath];
+    }
+
+    public async Task<string> MuxDubbedVideoAsync(string sourceVideoPath, IReadOnlyList<TranslatedCue> cues, IDubbingTtsProvider provider, DubbingClipCache cache, DubbedAudioExportOptions options, string outputVideoPath, IProgress<(int Done, int Total, string Status)>? progress = null, CancellationToken ct = default)
+    {
+        if (string.Equals(Path.GetFullPath(sourceVideoPath), Path.GetFullPath(outputVideoPath), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("The output video must not overwrite the source video.");
+        string tempWav = Path.Combine(Path.GetTempPath(), $"lumen2-dub-{Guid.NewGuid():N}.wav");
+        try
+        {
+            await new DubbedAudioExporter().ExportAsync(cues, provider, cache, options with { TotalDuration = options.TotalDuration }, tempWav, progress, ct).ConfigureAwait(false);
+            string ffmpeg = FfmpegAudioExtractor.FindFfmpegExecutable() ?? throw new InvalidOperationException("ffmpeg.exe is required for video remuxing.");
+            using var process = new Process { StartInfo = new ProcessStartInfo { FileName = ffmpeg, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true } };
+            foreach (string arg in BuildDualTrackRemuxArguments(sourceVideoPath, tempWav, outputVideoPath, options.TargetLanguage)) process.StartInfo.ArgumentList.Add(arg);
+            if (!process.Start()) throw new InvalidOperationException("Failed to start ffmpeg.exe.");
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
+            string stderr = await stderrTask.ConfigureAwait(false);
+            if (process.ExitCode != 0) throw new InvalidOperationException(stderr);
+            return outputVideoPath;
+        }
+        finally { try { File.Delete(tempWav); } catch (IOException) { } }
+    }
+
+    private static void SaveManifest(DubPackStore store, VideoDubPreprocessOptions options, string dir, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed) => store.SaveManifestAtomic(dir, BuildManifest(options, fingerprint, entries, completed));
+    private static DubPackManifest BuildManifest(VideoDubPreprocessOptions options, string fingerprint, IReadOnlyList<DubPackCueEntry> entries, bool completed)
+    {
+        long length = 0; try { length = new FileInfo(options.MediaPath).Length; } catch { }
+        return new DubPackManifest(1, fingerprint, Path.GetFileName(options.MediaPath), length, options.Duration.TotalSeconds, options.SourceLanguage, options.TargetLanguage, options.BackendName, options.VoiceId ?? string.Empty, options.ReferenceAudioPath ?? string.Empty, completed, DateTimeOffset.UtcNow, entries);
+    }
+    private static void Report(IProgress<VideoDubPreprocessProgress>? progress, int stage, string name, double percent, int done, int total, string text) => progress?.Report(new VideoDubPreprocessProgress(stage, 4, name, Math.Clamp(percent, 0, 100), done, total, text));
+    private static bool SemanticEqual(string? left, string? right) => !string.IsNullOrWhiteSpace(left) && !string.IsNullOrWhiteSpace(right) && string.Equals(string.Join(' ', left.Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), string.Join(' ', right.Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), StringComparison.OrdinalIgnoreCase);
+}

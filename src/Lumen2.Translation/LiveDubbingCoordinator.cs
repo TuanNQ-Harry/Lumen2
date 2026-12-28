@@ -193,6 +193,36 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         QueueLookahead(_positionSeconds);
     }
 
+    /// <summary>Replaces the live cue set with a persistent pack and marks available clips ready immediately.</summary>
+    public int HydrateFromPack(
+        IReadOnlyList<TranslatedCue> cues,
+        IReadOnlyDictionary<string, (string AudioPath, TimeSpan Duration)> readyClips)
+    {
+        ArgumentNullException.ThrowIfNull(cues);
+        ArgumentNullException.ThrowIfNull(readyClips);
+        int hydrated = 0;
+        lock (_gate)
+        {
+            _cues.Clear();
+            _playedCueKeys.Clear();
+            foreach (TranslatedCue cue in cues.OrderBy(c => c.Start))
+            {
+                if (ShouldSkipUntranslatedCue(cue, _settings.TargetLanguage)) continue;
+                CueState state = CreateState(cue);
+                if (readyClips.TryGetValue(state.Key, out var clip) && File.Exists(clip.AudioPath))
+                {
+                    state.Clip = new DubbedClip(clip.AudioPath, clip.Duration, _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
+                    _cache.Register(state.CacheKey, clip.AudioPath);
+                    hydrated++;
+                }
+                _cues.Add(state);
+            }
+            _stopped = false;
+        }
+        PublishDiagnostics("Ready");
+        return hydrated;
+    }
+
     /// <summary>Pre-synthesizes buffered cues in a bounded media window, reusing cached clips when available.</summary>
     public async Task<(int Synthesized, int Reused, int Skipped)> PreDubWindowAsync(
         double startSeconds,
@@ -467,10 +497,16 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         return Math.Clamp(startFactor + ((targetFactor - startFactor) * progress), 0.0, 1.0);
     }
 
+    internal static string ComputeCueKey(TranslatedCue cue, string? targetLanguage)
+    {
+        ArgumentNullException.ThrowIfNull(cue);
+        return $"{Math.Round(cue.Start.TotalMilliseconds / 50.0):0}:{NormalizeCueIdentityText(cue.EnglishText, targetLanguage ?? string.Empty)}";
+    }
+
     private CueState CreateState(TranslatedCue cue) => new()
     {
         Cue = cue,
-        Key = $"{Math.Round(cue.Start.TotalMilliseconds / 50.0):0}:{NormalizeCueIdentityText(cue.EnglishText, _settings.TargetLanguage)}",
+        Key = ComputeCueKey(cue, _settings.TargetLanguage),
         CacheKey = DubbingClipCache.ComputeKey(_provider.BackendName, _settings.VoiceId ?? string.Empty, _settings.TargetLanguage,
             _settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                 ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText,
