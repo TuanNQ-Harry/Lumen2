@@ -15,7 +15,7 @@ public sealed class CinemaTranslationPipelineTests
     {
         const string first = "[0 | 2.4] [spk0|F] Hello";
         const string second = "[1 | 7.14s] World";
-        const string third = "[2 | 3.0 | spk0] Goodbye";
+        const string third = "[2 | 3.0 | spk0(F)] Goodbye";
         string raw = aligned ? $"{third}\n{first}\n{second}" : $"{first}\n{second}\n{third}\nPlain";
         LlmDialogueTextTranslator.TryParseNumberedLines(raw, aligned ? 3 : 4, out var parsed).Should().BeTrue();
         parsed.Take(3).Should().Equal("[spk0|F] Hello", "World", "Goodbye");
@@ -30,14 +30,16 @@ public sealed class CinemaTranslationPipelineTests
         (await translator.TrimCueForDurationAsync("Hello", 1, "en")).Should().Be("Hi");
     }
 
-    [Fact]
-    public async Task CinemaPayloadContainsPriorAndLookaheadContext()
+    [Theory]
+    [InlineData(null, "spk0")]
+    [InlineData("F", "spk0(F)")]
+    public async Task CinemaPayloadContainsPriorAndLookaheadContext(string? gender, string label)
     {
         string? payload = null;
         using var client = new HttpClient(new Handler(async request => { payload = await request.Content!.ReadAsStringAsync(); return Json("[0] natural line"); }));
         await using var translator = new LlmDialogueTextTranslator("http://test/v1/chat/completions", "test", httpClient: client);
-        await translator.TranslateCinemaBatchAsync([new CinemaCueInput("source", 2.4, "spk0")], ["previous"], ["next"], "zh", "en", enableReflectPass: false);
-        payload.Should().Contain("DO NOT echo any duration hint").And.Contain("[0 | 2.4s | spk0] source");
+        await translator.TranslateCinemaBatchAsync([new CinemaCueInput("source", 2.4, "spk0", gender)], ["previous"], ["next"], "zh", "en", enableReflectPass: false);
+        payload.Should().Contain("DO NOT echo any duration hint").And.Contain($"[0 | 2.4s | {label}] source");
         payload.Should().Contain("<previous_content>").And.Contain("previous").And.Contain("<subsequent_content>").And.Contain("next");
     }
 

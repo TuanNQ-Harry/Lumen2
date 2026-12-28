@@ -5,7 +5,7 @@ namespace Lumen2.Translation;
 public abstract class ExternalSeparatorBase : IVocalSeparator
 {
     protected ExternalSeparatorBase(string backendName) => BackendName = backendName;
-    public string BackendName { get; }
+    public virtual string BackendName { get; }
     public abstract bool IsAvailable { get; }
     protected abstract string ExecutablePath { get; }
     protected abstract IReadOnlyList<string> BuildProcessArguments(string sourceAudioPath, string outputDirectory, bool cpu);
@@ -60,20 +60,21 @@ public sealed class AudioCppVulkanSeparator : ExternalSeparatorBase
 {
     private readonly string? _executable;
     private readonly string? _model;
-    private string Family => _model is not null && _model.Contains("bs-roformer", StringComparison.OrdinalIgnoreCase) ? "bs_roformer" : "mel_band_roformer";
+    private string Family => Path.GetFileName(_model)?.StartsWith("bs-roformer", StringComparison.OrdinalIgnoreCase) == true ? "bs_roformer" : "mel_band_roformer";
+    public override string BackendName => $"{base.BackendName} ({Family})";
     public AudioCppVulkanSeparator(string? configuredPath = null, string? modelDirectory = null)
         : base("AudioCpp Vulkan")
     {
-        _executable = FindExecutable("audiocpp_cli.exe", configuredPath);
-        string? exeDir = _executable is null ? null : Path.GetDirectoryName(_executable);
-        string[] names = ["mel-band-roformer-q8_0.gguf", "bs-roformer-ep368-q8_0.gguf"];
-        _model = (new[] { modelDirectory, @"H:\Models", exeDir }.Where(s => !string.IsNullOrWhiteSpace(s))
-            .SelectMany(d => names.Select(n => Path.Combine(d!, n))).FirstOrDefault(File.Exists));
+        _executable = AudioCppLocator.FindExecutable(configuredPath);
+        _model = AudioCppLocator.FindSeparationModel(configuredPath, modelDirectory is null ? null : [modelDirectory]);
     }
     public override bool IsAvailable => _executable is not null && _model is not null;
     protected override string ExecutablePath => _executable!;
     protected override IReadOnlyList<string> BuildProcessArguments(string sourceAudioPath, string outputDirectory, bool cpu) => BuildArguments(Family, _model!, cpu ? "cpu" : "vulkan", sourceAudioPath, outputDirectory);
-    public static IReadOnlyList<string> BuildArguments(string family, string modelPath, string backend, string sourceAudioPath, string outputDirectory) => ["--task", "sep", "--family", family, "--model", modelPath, "--backend", backend, "--audio", sourceAudioPath, "--out-dir", outputDirectory];
+    public static IReadOnlyList<string> BuildArguments(string family, string modelPath, string backend, string sourceAudioPath, string outputDirectory) =>
+        ["--task", "sep", "--family", family, "--model", modelPath, "--backend", backend,
+         ..(backend.Equals("vulkan", StringComparison.OrdinalIgnoreCase) ? new[] { "--device", "0" } : []),
+         "--audio", sourceAudioPath, "--out-dir", outputDirectory];
     public static IReadOnlyDictionary<string, string> BuildEnvironmentVariables(string backend) => string.Equals(backend, "vulkan", StringComparison.OrdinalIgnoreCase)
         ? new Dictionary<string, string>(StringComparer.Ordinal) { ["GGML_VK_DISABLE_ASYNC"] = "1", ["GGML_VK_DISABLE_COOPMAT"] = "1" } : new Dictionary<string, string>(StringComparer.Ordinal);
     public override async Task<VocalSeparationResult> SeparateAsync(string sourceAudioPath, string outputDirectory, IProgress<string>? progress = null, CancellationToken ct = default)
@@ -89,13 +90,8 @@ public sealed class AudioCppVulkanSeparator : ExternalSeparatorBase
         try
         {
             Directory.CreateDirectory(outputDirectory); progress?.Report($"Running AudioCpp ({backend})");
-            using var process = new Process { StartInfo = new ProcessStartInfo { FileName = _executable!, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true } };
-            foreach (string arg in BuildArguments(Family, _model!, backend, sourceAudioPath, outputDirectory)) process.StartInfo.ArgumentList.Add(arg);
-            foreach (var pair in BuildEnvironmentVariables(backend)) process.StartInfo.Environment[pair.Key] = pair.Value;
-            if (!process.Start()) throw new InvalidOperationException("Failed to start audiocpp_cli.exe.");
-            Task<string> stdout = process.StandardOutput.ReadToEndAsync(ct); Task<string> stderr = process.StandardError.ReadToEndAsync(ct);
-            await process.WaitForExitAsync(ct).ConfigureAwait(false); string o = await stdout; string e = await stderr;
-            if (process.ExitCode != 0) throw new AudioCppProcessExitException(process.ExitCode, string.IsNullOrWhiteSpace(e) ? o : e);
+            var result = await AudioCppProcess.RunAsync(_executable!, BuildArguments(Family, _model!, backend, sourceAudioPath, outputDirectory), backend, ct).ConfigureAwait(false);
+            if (result.ExitCode != 0) throw new AudioCppProcessExitException(result.ExitCode, string.IsNullOrWhiteSpace(result.Error) ? result.Output : result.Error);
             var stems = FindStems(outputDirectory, sourceAudioPath);
             if (stems is null) throw new InvalidOperationException("Vocal separator did not produce both stems.");
             return new VocalSeparationResult(stems.Value.Vocals, stems.Value.Instrumental, BackendName, started.Elapsed);

@@ -65,7 +65,8 @@ public sealed class VideoDubPreprocessorTests
                 calls.Add("separate");
                 string music = Path.Combine(dir, "instrumental.wav");
                 File.Copy(source, music);
-                DubbedAudioExporter.WritePcm16MonoWav(vocals, Enumerable.Repeat(0.25f, 6 * 16000).ToArray(), 16000);
+                DubbedAudioExporter.WritePcm16MonoWav(vocals, Enumerable.Range(0, 6 * 16000)
+                    .Select(i => (float)(0.25 * Math.Sin(Math.Tau * 220 * i / 16000))).ToArray(), 16000);
                 return Task.FromResult(new VocalSeparationResult(vocals, music, "fake", TimeSpan.Zero));
             });
         var acoustic = new Mock<ISpeakerDiarizer>();
@@ -73,13 +74,13 @@ public sealed class VideoDubPreprocessorTests
         acoustic.Setup(a => a.DiarizeAsync(vocals, It.IsAny<CancellationToken>()))
             .Returns(() => { calls.Add("diarize"); return Task.FromResult<IReadOnlyList<SpeakerTurn>>([new(0, 6, "spk0")]); });
         var translator = new Mock<IAdvancedLlmTextTranslator>();
-        translator.Setup(t => t.TranslateCinemaBatchAsync(It.Is<IReadOnlyList<CinemaCueInput>>(b => b[0].SpeakerId == "spk0"),
+        translator.Setup(t => t.TranslateCinemaBatchAsync(It.Is<IReadOnlyList<CinemaCueInput>>(b => b[0].SpeakerId == "spk0" && b[0].GenderHint == "F"),
             It.IsAny<IReadOnlyList<string>>(), It.IsAny<IReadOnlyList<string>>(), "zh", "vi", null, true, It.IsAny<CancellationToken>()))
             .Returns(() =>
             {
                 File.Exists(reference).Should().BeFalse();
                 calls.Add("translate");
-                return Task.FromResult<IReadOnlyList<string>>(["Xin chào"]);
+                return Task.FromResult<IReadOnlyList<string>>(["[spk0|M] Xin chào"]);
             });
         var pipeline = new VideoDubPreprocessor();
         await Assert.ThrowsAsync<OperationCanceledException>(() => pipeline.PreprocessAsync(options,
@@ -95,9 +96,12 @@ public sealed class VideoDubPreprocessorTests
                 return Task.FromResult<IReadOnlyList<TranslatedCue>>([new(start, length, "Hello there", "Hello there")]);
             });
         result.Manifest.Cues.Single().SpeakerId.Should().Be("spk0");
+        result.Manifest.Cues.Single().TranslatedText.Should().Be("Xin chào");
+        result.Manifest.SpeakerVoiceMap!["spk0"].Should().Be("vi-VN-HoaiMyNeural");
         File.Exists(reference).Should().BeTrue();
         // The mixed input was silent. Only the fake vocal stem contains nonzero samples.
-        BitConverter.ToInt16(File.ReadAllBytes(reference), 32000).Should().BeGreaterThan(1000);
+        var bytes = File.ReadAllBytes(reference);
+        Enumerable.Range(0, 100).Max(i => BitConverter.ToInt16(bytes, 32000 + 2 * i)).Should().BeGreaterThan(1000);
         calls.Should().Equal("separate", "extract", "diarize", "translate");
     }
 

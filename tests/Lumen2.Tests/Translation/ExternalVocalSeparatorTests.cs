@@ -11,7 +11,8 @@ public sealed class ExternalVocalSeparatorTests
     public void AudioCppArgumentsAndVulkanEnvironmentAreStable()
     {
         AudioCppVulkanSeparator.BuildArguments("family", "model.gguf", "vulkan", "in.wav", "out")
-            .Should().Equal("--task", "sep", "--family", "family", "--model", "model.gguf", "--backend", "vulkan", "--audio", "in.wav", "--out-dir", "out");
+            .Should().Equal("--task", "sep", "--family", "family", "--model", "model.gguf", "--backend", "vulkan", "--device", "0", "--audio", "in.wav", "--out-dir", "out");
+        AudioCppVulkanSeparator.BuildArguments("family", "model.gguf", "cpu", "in.wav", "out").Should().NotContain("--device");
         AudioCppVulkanSeparator.BuildEnvironmentVariables("vulkan").Should().BeEquivalentTo(new Dictionary<string, string>
         { ["GGML_VK_DISABLE_ASYNC"] = "1", ["GGML_VK_DISABLE_COOPMAT"] = "1" });
         AudioCppVulkanSeparator.BuildEnvironmentVariables("cpu").Should().BeEmpty();

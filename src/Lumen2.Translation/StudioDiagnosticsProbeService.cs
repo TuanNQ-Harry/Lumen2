@@ -94,8 +94,9 @@ public sealed class StudioDiagnosticsProbeService
         IVocalSeparator? separator = ExternalVocalSeparator.CreateDefault(config.DubbingVocalSeparatorPath);
         bool explicitSeparator = !string.IsNullOrWhiteSpace(config.DubbingVocalSeparatorPath);
         items.Add(new("Studio Add-ons", "Vocal Separator", separator is not null ? DiagnosticProbeStatus.Ok : explicitSeparator ? DiagnosticProbeStatus.Error : DiagnosticProbeStatus.Warning, separator?.BackendName ?? "None installed (ducking fallback)", separator is not null ? "Available" : explicitSeparator ? "Configured separator was not found" : "None installed (ducking fallback)"));
-        bool acoustic = new SpeakerDiarizationService().IsAcousticAvailable;
-        items.Add(new("Studio Add-ons", "Acoustic Diarizer", acoustic ? DiagnosticProbeStatus.Ok : DiagnosticProbeStatus.Warning, acoustic ? "Available" : "Missing", acoustic ? "Ready" : "Inline LLM tag fallback"));
+        var diarizer = new SpeakerDiarizationService();
+        bool acoustic = diarizer.IsAcousticAvailable;
+        items.Add(new("Studio Add-ons", "Acoustic Diarizer", acoustic ? DiagnosticProbeStatus.Ok : DiagnosticProbeStatus.Warning, acoustic ? diarizer.BackendName : "Missing", acoustic ? "Ready" : "Inline LLM tag fallback"));
         return new StudioDiagnosticsReport(DateTimeOffset.UtcNow, items, freeGb, totalGb);
     }
 

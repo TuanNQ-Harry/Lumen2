@@ -94,6 +94,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private CancellationTokenSource? _dubbingPreflightCts;
     private CancellationTokenSource? _dubPreprocessCts;
     private readonly DubPackStore _dubPackStore = new();
+    private long? _externalBgmTrackId;
+    private long? _originalAidBeforeBgmSwap;
+    private int? _originalStreamBeforeBgmSwap;
+    private string? _externalBgmMediaPath;
+    private string? _externalBgmStemPath;
+    private bool _mediaLoadedForBgm;
     private bool _isPreprocessingDub;
     private double _dubPreprocessProgressPercent;
     private string _dubPreprocessStatusText = string.Empty;
@@ -907,6 +913,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
         else if (!next)
         {
+            RestoreOriginalAudioTrackIfSwapped();
             _dubbingCoordinator?.Stop();
         }
         ShowOsd(next ? "Live Dubbing: On" : "Live Dubbing: Off");
@@ -1085,6 +1092,40 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
     }
 
+    private void RestoreOriginalAudioTrackIfSwapped()
+    {
+        if (_externalBgmTrackId is not { } track) return;
+        long original = _originalAidBeforeBgmSwap ?? 0;
+        _externalBgmTrackId = _originalAidBeforeBgmSwap = null;
+        _originalStreamBeforeBgmSwap = null;
+        _externalBgmMediaPath = _externalBgmStemPath = null;
+        if (Playback.Engine is MpvPlaybackEngine engine)
+            engine.InnerPlayer.RemoveExternalAudioAndRestore(track, original);
+        UpdateDubbingSettings(_configService.GetSnapshot());
+    }
+
+    private void SyncInstrumentalTrack(AppConfig cfg, string mediaPath, string? stem)
+    {
+        if (!_mediaLoadedForBgm || !cfg.DubbingUseSeparatedBgmInPlayer || !IsDubbingAudioActive ||
+            stem is null || Playback.Engine is not MpvPlaybackEngine engine)
+        {
+            RestoreOriginalAudioTrackIfSwapped();
+            return;
+        }
+        var player = engine.InnerPlayer;
+        if (_externalBgmTrackId.HasValue && _externalBgmMediaPath == mediaPath && _externalBgmStemPath == stem) return;
+        RestoreOriginalAudioTrackIfSwapped();
+        long original = player.GetCurrentAudioTrackId();
+        int? stream = Playback.GetActiveAudioStreamIndex();
+        if (!player.TryAddAndSelectExternalAudioTrack(stem, out long track)) return;
+        _originalAidBeforeBgmSwap = original;
+        _originalStreamBeforeBgmSwap = stream;
+        _externalBgmTrackId = track;
+        _externalBgmMediaPath = mediaPath;
+        _externalBgmStemPath = stem;
+        UpdateDubbingSettings(cfg);
+    }
+
     public void TryHydrateDubPackForActiveMedia()
     {
         if (_dubbingCoordinator is null || CurrentMediaItem is not { IsImage: false, IsDocument: false } item || !File.Exists(item.FilePath)) return;
@@ -1092,13 +1133,22 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         string backend = _activeDubbingBackend.Length == 0 ? cfg.DubbingBackend : _activeDubbingBackend;
         string targetLang = TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage);
         string dir = _dubPackStore.GetPackDirectory(item.FilePath, targetLang, backend, cfg.DubbingVoiceId);
-        if (!_dubPackStore.TryLoadManifest(dir, out DubPackManifest? manifest) || manifest is null) return;
+        if (!_dubPackStore.TryLoadManifest(dir, out DubPackManifest? manifest) || manifest is null)
+        {
+            RestoreOriginalAudioTrackIfSwapped();
+            return;
+        }
         var loaded = _dubPackStore.LoadReadyClips(dir, manifest);
-        if (loaded.ReadyClips.Count == 0) return;
+        if (loaded.ReadyClips.Count == 0)
+        {
+            RestoreOriginalAudioTrackIfSwapped();
+            return;
+        }
         LiveTranscriptCues.ReplaceAll(loaded.Cues.Select(c => new LiveTranscriptEntry(c.Start, c.End, DisplayFormatHelper.FormatDuration(c.Start.TotalSeconds), c.EnglishText, c.SourceText)).ToArray());
         TranslationBufferedStartSeconds = 0; TranslationBufferedEndSeconds = manifest.DurationSeconds;
         OnPropertyChanged(nameof(TranslationBufferedStartSeconds)); OnPropertyChanged(nameof(TranslationBufferedEndSeconds));
         int ready = _dubbingCoordinator.HydrateFromPack(loaded.Cues, loaded.ReadyClips);
+        SyncInstrumentalTrack(cfg, item.FilePath, ready > 0 ? _dubPackStore.ResolveStemPaths(dir, manifest).InstrumentalPath : null);
         ShowOsd($"Loaded pre-processed dub pack ({ready} cues ready)");
     }
 
@@ -1542,6 +1592,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return;
         }
 
+        _mediaLoadedForBgm = false;
+        RestoreOriginalAudioTrackIfSwapped();
         _pendingResumePositionSeconds = null;
         IsThumbnailGridVisible = false;
 
@@ -1682,7 +1734,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                           SupportedExtensions.IsLoopingAnimation(playableTarget);
         Playback.LoadMedia(playableTarget, forceLoop: shouldLoop);
         StatusText = item.FileName;
-        if (IsDubbingAudioActive) TryHydrateDubPackForActiveMedia();
 
         // Auto-start is deferred until MediaLoaded, after the resume seek and audio stream discovery.
     }
@@ -1719,6 +1770,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         await SaveActivePlaybackPositionAsync().ConfigureAwait(true);
         await StopTranslationSessionAsync().ConfigureAwait(true);
 
+        _mediaLoadedForBgm = false;
+        RestoreOriginalAudioTrackIfSwapped();
         Playback.Stop();
         ClearOverlaySafely();
 
@@ -1784,7 +1837,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         var cfg = _configService.GetSnapshot();
         var targetItem = CurrentMediaItem;
-        var audioStreamIndex = Playback.GetActiveAudioStreamIndex();
+        var audioStreamIndex = _externalBgmTrackId.HasValue ? _originalStreamBeforeBgmSwap : Playback.GetActiveAudioStreamIndex();
         var playbackSpeed = Playback.Speed;
 
         IsLiveTranslationEnabled = true;
@@ -2150,6 +2203,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         Playback.PropertyChanged += (_, e) =>
         {
+            if (e.PropertyName == nameof(PlaybackViewModel.HasActiveMedia) && !Playback.HasActiveMedia)
+            {
+                _mediaLoadedForBgm = false;
+                RestoreOriginalAudioTrackIfSwapped();
+            }
             if (e.PropertyName == nameof(PlaybackViewModel.Duration))
             {
                 SyncActiveDurationMetadata();
@@ -2171,7 +2229,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         Playback.AudioTrackChanged += aid =>
         {
-            _ = aid;
+            if (_externalBgmTrackId == aid && _externalBgmTrackId.HasValue) return;
             if (IsLiveTranslationEnabled &&
                 CurrentMediaItem is { IsImage: false, IsDocument: false } &&
                 _translationSession is not null &&
@@ -2228,6 +2286,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         Playback.MediaLoaded += () =>
         {
+            _mediaLoadedForBgm = true;
             if (IsLiveDubbingEnabled && CurrentMediaItem is { IsImage: false, IsDocument: false })
             {
                 EnsureDubbingCoordinator(_configService.GetSnapshot());
@@ -2265,6 +2324,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                 var startPosition = resumedPosition ?? TimeSpan.FromSeconds(Math.Max(0, Playback.Position));
                 _ = StartLiveTranslationForCurrentMediaAsync(startPosition);
             }
+            if (IsDubbingAudioActive) TryHydrateDubPackForActiveMedia();
         };
 
         Playback.EndOfFileReached += () => PlayNext(fromEndOfFile: true);
@@ -3126,6 +3186,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         bool enabled = cfg.DubbingEnabled;
         IsLiveDubbingEnabled = enabled;
+        if (!IsDubbingAudioActive || !cfg.DubbingUseSeparatedBgmInPlayer)
+            RestoreOriginalAudioTrackIfSwapped();
         if (!enabled || CurrentMediaItem is not { IsImage: false, IsDocument: false } || string.Equals(cfg.DubbingOutputMode, "SubtitlesOnly", StringComparison.OrdinalIgnoreCase))
         {
             _dubbingCoordinator?.Stop();
@@ -3313,7 +3375,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _dubbingCoordinator.UpdateSettings(new LiveDubbingSettings(
             TargetLanguage: TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage),
             VoiceId: string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId,
-            DuckLevel: Math.Clamp(cfg.DubbingDuckLevelPercent, 0, 100) / 100.0,
+            DuckLevel: _externalBgmTrackId.HasValue ? 0.75 : Math.Clamp(cfg.DubbingDuckLevelPercent, 0, 100) / 100.0,
             DubVolumePercent: Math.Clamp(cfg.DubbingVolumePercent, 0, 200),
             MaxDubSpeed: Math.Clamp(cfg.DubbingMaxSpeed, 1.0, 2.0),
             PlaybackSpeed: Playback.Speed,
@@ -3562,6 +3624,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     private void DisposeDubbingResources()
     {
+        RestoreOriginalAudioTrackIfSwapped();
         _dubbingPreflightCts?.Cancel();
         _dubbingPreflightCts?.Dispose();
         _dubbingPreflightCts = null;

@@ -748,6 +748,35 @@ public sealed class MpvPlayerTests
     }
 
     [Fact]
+    public void LiveLibMpv_InstrumentalTrackIsSelectedThenRemovedAndOriginalRestored()
+    {
+        var root = Directory.CreateTempSubdirectory("lumen-bgm-");
+        try
+        {
+            string source = Path.Combine(root.FullName, "original.wav");
+            string stem = Path.Combine(root.FullName, "clean instrumental.wav");
+            WriteSilentWavFile(source, 16000, 8);
+            WriteSilentWavFile(stem, 16000, 8);
+            using var loaded = new ManualResetEventSlim();
+            using var player = new MpvPlayer();
+            player.TryAddAndSelectExternalAudioTrack(stem, out _).Should().BeFalse();
+            player.FileLoaded += loaded.Set;
+            player.Initialize(headless: true);
+            player.LoadFile(source);
+            loaded.Wait(TimeSpan.FromSeconds(5)).Should().BeTrue();
+            long original = player.GetCurrentAudioTrackId();
+            original.Should().BePositive();
+            player.TryAddAndSelectExternalAudioTrack(stem, out long added).Should().BeTrue();
+            added.Should().BePositive().And.NotBe(original);
+            player.GetCurrentAudioTrackId().Should().Be(added);
+            player.RemoveExternalAudioAndRestore(added, original);
+            player.GetCurrentAudioTrackId().Should().Be(original);
+            player.GetMediaTracks().Should().NotContain(t => t.Type == "audio" && t.Id == added);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
     public void VideoTransformTrackEnumerationAndAudioFilter_WorkInHeadlessMpv()
     {
         string path = Path.Combine(Path.GetTempPath(), $"lumen2_tracks_{Guid.NewGuid():N}.wav");

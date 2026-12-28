@@ -489,6 +489,58 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
     public void SelectAudioTrack(long trackId) =>
         SetPropertyWithLease("aid", trackId <= 0 ? "no" : trackId.ToString(CultureInfo.InvariantCulture));
 
+    public long GetCurrentAudioTrackId() => GetPropertyLong("aid") ?? 0;
+
+    public bool TryAddAndSelectExternalAudioTrack(string audioPath, out long addedTrackId)
+    {
+        addedTrackId = 0;
+        if (!IsInitialized || string.IsNullOrWhiteSpace(audioPath) || !File.Exists(audioPath)) return false;
+        const string title = "Dub BGM (Instrumental)";
+        long original = 0;
+        long? added = null;
+        bool attached = false;
+        try
+        {
+            original = GetCurrentAudioTrackId();
+            var before = GetMediaTracks().Where(t => t.Type == "audio").Select(t => t.Id).ToHashSet();
+            if (!TryCommandArray(out _, "audio-add", audioPath, "select", title)) return false;
+            attached = true;
+            long selected = GetCurrentAudioTrackId();
+            added = selected > 0 && selected != original && !before.Contains(selected)
+                ? selected
+                : GetMediaTracks().FirstOrDefault(t => t.Type == "audio" && t.Title == title && !before.Contains(t.Id))?.Id;
+            if (added is not > 0) return false;
+            if (selected != added)
+            {
+                SelectAudioTrack(added.Value);
+                if (GetCurrentAudioTrackId() != added) return false;
+            }
+            addedTrackId = added.Value;
+            return true;
+        }
+        catch (Exception) { return false; }
+        finally
+        {
+            if (attached && addedTrackId == 0) RemoveExternalAudioAndRestore(added, original);
+        }
+    }
+
+    public void RemoveExternalAudioAndRestore(long? addedTrackId, long restoreAid)
+    {
+        if (!IsInitialized) return;
+        try
+        {
+            if (restoreAid > 0) SelectAudioTrack(restoreAid);
+            else SetPropertyWithLease("aid", "auto");
+        }
+        catch (Exception) { /* The handle can close during shutdown. */ }
+        if (addedTrackId is > 0)
+        {
+            try { TryCommandArray(out _, "audio-remove", addedTrackId.Value.ToString(CultureInfo.InvariantCulture)); }
+            catch (Exception) { /* Best effort during shutdown. */ }
+        }
+    }
+
     /// <summary>Selects a specific subtitle track by 1-based libmpv <c>sid</c>, or disables subtitles when <paramref name="trackId"/> &lt;= 0.</summary>
     public void SelectSubtitleTrack(long trackId) =>
         SetPropertyWithLease("sid", trackId <= 0 ? "no" : trackId.ToString(CultureInfo.InvariantCulture));

@@ -33,6 +33,29 @@ public sealed class StudioDiagnosticsProbeServiceTests
     }
 
     [Fact]
+    public async Task AudioAddonsReportInstalledNativeFamilies()
+    {
+        var service = new StudioDiagnosticsProbeService(ramProbe: () => (8, 16), tcpProbe: (_, _) => false);
+        var report = await service.RunAllProbesAsync(new AppConfig());
+        var separator = report.Items.Single(i => i.Name == "Vocal Separator");
+        var diarizer = report.Items.Single(i => i.Name == "Acoustic Diarizer");
+        separator.Status.Should().BeOneOf(DiagnosticProbeStatus.Ok, DiagnosticProbeStatus.Warning);
+        diarizer.Status.Should().BeOneOf(DiagnosticProbeStatus.Ok, DiagnosticProbeStatus.Warning);
+        if (AudioCppLocator.FindExecutable() is null) return;
+        if (AudioCppLocator.FindSeparationModel() is { } model)
+        {
+            separator.Status.Should().Be(DiagnosticProbeStatus.Ok);
+            separator.Value.Should().Be(Path.GetFileName(model).StartsWith("bs-", StringComparison.Ordinal)
+                ? "AudioCpp Vulkan (bs_roformer)" : "AudioCpp Vulkan (mel_band_roformer)");
+        }
+        if (AudioCppLocator.FindDiarizationModel() is not null && new FfmpegAudioExtractor().ResolvedFfmpegPath is not null)
+        {
+            diarizer.Status.Should().Be(DiagnosticProbeStatus.Ok);
+            diarizer.Value.Should().Be("AudioCpp Vulkan (nemotron_3_diar)");
+        }
+    }
+
+    [Fact]
     public async Task RunAllProbesAsync_IsBestEffortForMissingTools()
     {
         var config = new AppConfig

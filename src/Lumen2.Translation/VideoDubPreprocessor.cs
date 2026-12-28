@@ -235,11 +235,26 @@ public sealed class VideoDubPreprocessor
         }
 
         IReadOnlyList<SpeakerTurn> diarizationTurns = [];
+        IReadOnlyDictionary<string, string> acousticHints = new Dictionary<string, string>();
         if (options.EnableSpeakerDiarization && diarizer is { IsAcousticAvailable: true })
         {
-            diarizationTurns = await diarizer.DiarizeAsync(vocalsPath ?? options.MediaPath, ct).ConfigureAwait(false);
+            try
+            {
+                diarizationTurns = await diarizer.DiarizeAsync(vocalsPath ?? options.MediaPath, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
+            {
+                ct.ThrowIfCancellationRequested();
+                Report(progress, 2, "Speaker Diarization", 100, cues.Count, cues.Count,
+                    "Acoustic diarization unavailable. Using inline speaker tags.");
+            }
             if (diarizationTurns.Count > 0)
-                cues = SpeakerAssignmentEngine.ApplyAssignments(cues, SpeakerAssignmentEngine.AssignSpeakers(cues, diarizationTurns));
+            {
+                var assignments = SpeakerAssignmentEngine.AssignSpeakers(cues, diarizationTurns);
+                cues = SpeakerAssignmentEngine.ApplyAssignments(cues, assignments);
+                acousticHints = await new SpeakerGenderEstimator().EstimateGendersAsync(
+                    vocalsPath ?? options.MediaPath, cues, assignments, ct).ConfigureAwait(false);
+            }
         }
 
         if (existing is null && options.EnableCinemaRewrite) cues = MergeShortAdjacentCues(cues, maxGapSeconds: 0.35);
@@ -263,7 +278,12 @@ public sealed class VideoDubPreprocessor
                 string[] context = translated.TakeLast(3).Select(c => c.EnglishText).ToArray();
                 IReadOnlyList<string> lookahead = cues.Skip(offset + batch.Length).Take(3).Select(c => c.SourceText ?? c.EnglishText).ToArray();
                 IReadOnlyList<string> output = translator is IAdvancedLlmTextTranslator adv
-                    ? await adv.TranslateCinemaBatchAsync(batch.Select(c => new CinemaCueInput(c.SourceText ?? c.EnglishText, c.Duration.TotalSeconds, c.SpeakerId)).ToArray(), context, lookahead, options.SourceLanguage, options.TargetLanguage, string.IsNullOrWhiteSpace(glossarySummary) ? options.GlossaryPrompt : glossarySummary, options.EnableCinemaRewrite, ct).ConfigureAwait(false)
+                    ? await adv.TranslateCinemaBatchAsync(batch.Select(c => new CinemaCueInput(
+                        c.SourceText ?? c.EnglishText, c.Duration.TotalSeconds, c.SpeakerId,
+                        c.SpeakerId is null ? null : acousticHints.GetValueOrDefault(c.SpeakerId))).ToArray(),
+                        context, lookahead, options.SourceLanguage, options.TargetLanguage,
+                        string.IsNullOrWhiteSpace(glossarySummary) ? options.GlossaryPrompt : glossarySummary,
+                        options.EnableCinemaRewrite, ct).ConfigureAwait(false)
                     : await translator.TranslateBatchAsync(lines, options.SourceLanguage, options.TargetLanguage, context, options.GlossaryPrompt, ct).ConfigureAwait(false);
                 for (int i = 0; i < batch.Length; i++)
                 {
@@ -282,12 +302,15 @@ public sealed class VideoDubPreprocessor
         }
         else Report(progress, 3, "Context Translation", 100, cues.Count, cues.Count, alreadyTranslated ? "Reused translated cues" : "Translation not required");
 
-        IReadOnlyDictionary<string, string>? speakerGenderHints = null;
-        if (diarizationTurns.Count == 0)
+        var speakerGenderHints = new Dictionary<string, string>(StringComparer.Ordinal);
+        cues = cues.Select(c =>
         {
-            speakerGenderHints = SpeakerDiarizationService.InferSpeakerHintsFromTags(cues);
-            cues = SpeakerDiarizationService.ApplyInlineSpeakerTags(cues);
-        }
+            var tag = SpeakerDiarizationService.ParseInlineSpeakerTag(c.EnglishText);
+            string? speaker = diarizationTurns.Count > 0 ? c.SpeakerId ?? tag.SpeakerId : tag.SpeakerId ?? c.SpeakerId;
+            if (speaker is not null && tag.GenderHint is not null) speakerGenderHints[speaker] = tag.GenderHint;
+            return c with { EnglishText = tag.CleanText, SpeakerId = speaker };
+        }).ToArray();
+        foreach (var hint in acousticHints) speakerGenderHints[hint.Key] = hint.Value;
         // Resumed cues already have their inline gender tags removed.
         IReadOnlyDictionary<string, string> speakerVoiceMap = existing?.SpeakerVoiceMap is { Count: > 0 } savedVoices
             && cues.All(c => c.SpeakerId is null || savedVoices.ContainsKey(c.SpeakerId))

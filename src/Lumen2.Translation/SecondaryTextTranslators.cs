@@ -26,7 +26,7 @@ public sealed record VideoGlossaryResult(string Summary, IReadOnlyList<(string S
     }
 }
 
-public sealed record CinemaCueInput(string Text, double SlotSeconds, string? SpeakerId = null);
+public sealed record CinemaCueInput(string Text, double SlotSeconds, string? SpeakerId = null, string? GenderHint = null);
 
 public interface IAdvancedLlmTextTranslator : ITextTranslator
 {
@@ -558,7 +558,11 @@ public sealed partial class LlmDialogueTextTranslator : IAdvancedLlmTextTranslat
         for (int i = 0; i < batch.Count; i++)
         {
             prompt.Append('[').Append(i).Append(" | ").Append(batch[i].SlotSeconds.ToString("0.###", CultureInfo.InvariantCulture)).Append('s');
-            if (!string.IsNullOrWhiteSpace(batch[i].SpeakerId)) prompt.Append(" | ").Append(batch[i].SpeakerId);
+            if (!string.IsNullOrWhiteSpace(batch[i].SpeakerId))
+            {
+                prompt.Append(" | ").Append(batch[i].SpeakerId);
+                if (batch[i].GenderHint is "M" or "F") prompt.Append('(').Append(batch[i].GenderHint).Append(')');
+            }
             prompt.Append("] ").AppendLine(batch[i].Text);
         }
         string firstRaw = await ExecuteWithKeyRotationAsync(system, prompt.ToString(), ct).ConfigureAwait(false);
