@@ -84,6 +84,7 @@ public sealed class AppConfig
     public string DubbingVoiceId { get; set; } = string.Empty;
     public int DubbingDuckLevelPercent { get; set; } = 15;
     public int DubbingVolumePercent { get; set; } = 100;
+    public string DubbingAudioProfile { get; set; } = "CinemaBroadcast";
     public double DubbingMaxSpeed { get; set; } = 1.35;
     public string DubbingRefAudioPath { get; set; } = string.Empty;
 

@@ -8,6 +8,25 @@ namespace Lumen2.Tests.Translation;
 
 public sealed class LiveDubbingCoordinatorTests
 {
+    [Theory]
+    [InlineData("CinemaBroadcast", "scaletempo2,lavfi=[highpass=f=85:poles=2,equalizer=f=180:width_type=o:width=1.1:g=-1.5,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]")]
+    [InlineData("CleanLoud", "scaletempo2,lavfi=[highpass=f=80:poles=2,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]")]
+    [InlineData("Raw", "scaletempo2")]
+    [InlineData("Unknown", "scaletempo2,lavfi=[highpass=f=85:poles=2,equalizer=f=180:width_type=o:width=1.1:g=-1.5,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]")]
+    public void DubAudioPlayer_BuildsExpectedAudioFilterChain(string profile, string expected) =>
+        DubAudioPlayer.BuildAudioFilterChain(profile).Should().Be(expected);
+
+    [Fact]
+    public void DubAudioPlayer_HeadlessProfileVolumeAndMuteOperations_DoNotThrow()
+    {
+        using var player = new DubAudioPlayer();
+        player.Initialize(headless: true);
+        player.SetAudioProfile("CleanLoud");
+        player.SetVolume(180);
+        player.SetMuted(true);
+        player.SetMuted(false);
+    }
+
     [Fact]
     public void IsDuplicateOrNearDuplicate_DetectsRepetitiveScreenshotCues()
     {
@@ -169,6 +188,30 @@ public sealed class LiveDubbingCoordinatorTests
     }
 
     [Fact]
+    public async Task Coordinator_ForwardsAudioProfileVolumeAndMuteState()
+    {
+        var player = new FakePlayer();
+        var coordinator = NewCoordinator(new FakeProvider(), player, new FakeDuck());
+        try
+        {
+            coordinator.UpdateSettings(new LiveDubbingSettings(DubVolumePercent: 200, AudioProfile: "CleanLoud"));
+            coordinator.UpdateCues([Cue(0, 1)]);
+            coordinator.OnPositionChanged(0);
+            await WaitUntil(() => coordinator.PendingSynthesisCount == 0 && player.PlayCalls.Count == 0 && player.Profiles.Count > 0);
+            coordinator.OnPositionChanged(0);
+            coordinator.OnMuteChanged(true);
+            coordinator.OnMuteChanged(false);
+            player.Profiles.Should().Contain("CleanLoud");
+            player.PlayCalls.Should().ContainSingle().Which.Volume.Should().Be(200);
+            player.Mutes.Should().Equal(true, false);
+        }
+        finally
+        {
+            await coordinator.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public void MpvPlayer_DuckFactor_DoesNotClobberBaseVolume_AndResetRestores()
     {
         using var player = new MpvPlayer();
@@ -219,13 +262,18 @@ public sealed class LiveDubbingCoordinatorTests
         public bool IsPlaying { get; private set; }
         public List<(string Path, double Volume, double Speed)> PlayCalls { get; } = [];
         public List<bool> Pauses { get; } = [];
+        public List<double> VolumeCalls { get; } = [];
+        public List<string> Profiles { get; } = [];
+        public List<bool> Mutes { get; } = [];
         public int StopCount { get; private set; }
         public event Action? ClipFinished;
         public void PlayClip(string audioPath, double volumePercent, double speed) { IsPlaying = true; PlayCalls.Add((audioPath, volumePercent, speed)); }
         public void SetPaused(bool paused) => Pauses.Add(paused);
         public void Stop() { IsPlaying = false; StopCount++; }
-        public void SetVolume(double volumePercent) { }
+        public void SetVolume(double volumePercent) => VolumeCalls.Add(volumePercent);
         public void SetSpeed(double speed) { }
+        public void SetAudioProfile(string profile) => Profiles.Add(profile);
+        public void SetMuted(bool muted) => Mutes.Add(muted);
         public void Finish() { IsPlaying = false; ClipFinished?.Invoke(); }
         public void Dispose() { }
     }

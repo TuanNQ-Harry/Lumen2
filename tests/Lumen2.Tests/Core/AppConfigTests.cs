@@ -122,6 +122,7 @@ public sealed class AppConfigTests
             nameof(AppConfig.DubbingDuckLevelPercent),
             nameof(AppConfig.DubbingVolumePercent),
             nameof(AppConfig.DubbingMaxSpeed),
+            nameof(AppConfig.DubbingAudioProfile),
             nameof(AppConfig.DubbingRefAudioPath)
         });
     }

@@ -357,7 +357,7 @@
                         <Grid.ColumnDefinitions><ColumnDefinition Width="190" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <CheckBox Grid.Row="0" Grid.Column="1" Content="Enable Live Dubbing" IsChecked="{Binding DubbingEnabled, Mode=TwoWay}" Margin="0,2,0,8" />
                         <TextBlock Grid.Row="1" Text="Output Mode:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
@@ -368,13 +368,15 @@
                         <ComboBox Grid.Row="3" Grid.Column="1" ItemsSource="{Binding DubbingVoices}" DisplayMemberPath="DisplayName" SelectedValuePath="VoiceId" SelectedValue="{Binding DubbingVoiceId, Mode=TwoWay}" Margin="0,4" />
                         <TextBlock Grid.Row="4" Text="Original Audio Ducking (%):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                         <StackPanel Grid.Row="4" Grid.Column="1" Orientation="Horizontal"><Slider Width="220" Minimum="0" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True" Value="{Binding DubbingDuckLevelPercent, Mode=TwoWay}" /><TextBlock Text="{Binding DubbingDuckLevelPercent, StringFormat={}{0}%}" Margin="10,0,0,0" VerticalAlignment="Center" /></StackPanel>
-                        <TextBlock Grid.Row="5" Text="Dub Volume (%):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                        <StackPanel Grid.Row="5" Grid.Column="1" Orientation="Horizontal"><Slider Width="220" Minimum="0" Maximum="150" TickFrequency="5" IsSnapToTickEnabled="True" Value="{Binding DubbingVolumePercent, Mode=TwoWay}" /><TextBlock Text="{Binding DubbingVolumePercent, StringFormat={}{0}%}" Margin="10,0,0,0" VerticalAlignment="Center" /></StackPanel>
-                        <TextBlock Grid.Row="6" Text="Max Catch-up Speed:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                        <StackPanel Grid.Row="6" Grid.Column="1" Orientation="Horizontal"><Slider Width="220" Minimum="1" Maximum="2" TickFrequency="0.05" IsSnapToTickEnabled="True" Value="{Binding DubbingMaxSpeed, Mode=TwoWay}" /><TextBlock Text="{Binding DubbingMaxSpeed, StringFormat={}{0:0.00}×}" Margin="10,0,0,0" VerticalAlignment="Center" /></StackPanel>
-                        <TextBlock Grid.Row="7" Text="Reference Audio Path (optional):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                        <TextBox Grid.Row="7" Grid.Column="1" Text="{Binding DubbingRefAudioPath, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="0,4" />
-                        <StackPanel Grid.Row="8" Grid.Column="1" Orientation="Horizontal" Margin="0,6,0,2"><Button Content="Test Voice" Command="{Binding TestVoiceCommand}" Padding="12,5" /><TextBlock Text="{Binding TestVoiceStatusText}" Margin="10,5,0,0" TextWrapping="Wrap" Foreground="{StaticResource TextSecondaryBrush}" /></StackPanel>
+                        <TextBlock Grid.Row="5" Text="Voice Mastering:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                        <ComboBox Grid.Row="5" Grid.Column="1" ItemsSource="{Binding DubbingAudioProfiles}" SelectedItem="{Binding DubbingAudioProfile, Mode=TwoWay}" Margin="0,4" />
+                        <TextBlock Grid.Row="6" Text="Dub Volume (%):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                        <StackPanel Grid.Row="6" Grid.Column="1" Orientation="Horizontal"><Slider Width="220" Minimum="0" Maximum="200" TickFrequency="5" IsSnapToTickEnabled="True" Value="{Binding DubbingVolumePercent, Mode=TwoWay}" /><TextBlock Text="{Binding DubbingVolumePercent, StringFormat={}{0}%}" Margin="10,0,0,0" VerticalAlignment="Center" /></StackPanel>
+                        <TextBlock Grid.Row="7" Text="Max Catch-up Speed:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                        <StackPanel Grid.Row="7" Grid.Column="1" Orientation="Horizontal"><Slider Width="220" Minimum="1" Maximum="2" TickFrequency="0.05" IsSnapToTickEnabled="True" Value="{Binding DubbingMaxSpeed, Mode=TwoWay}" /><TextBlock Text="{Binding DubbingMaxSpeed, StringFormat={}{0:0.00}×}" Margin="10,0,0,0" VerticalAlignment="Center" /></StackPanel>
+                        <TextBlock Grid.Row="8" Text="Reference Audio Path (optional):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
+                        <TextBox Grid.Row="8" Grid.Column="1" Text="{Binding DubbingRefAudioPath, Mode=TwoWay, UpdateSourceTrigger=LostFocus}" Margin="0,4" />
+                        <StackPanel Grid.Row="9" Grid.Column="1" Orientation="Horizontal" Margin="0,6,0,2"><Button Content="Test Voice" Command="{Binding TestVoiceCommand}" Padding="12,5" /><TextBlock Text="{Binding TestVoiceStatusText}" Margin="10,5,0,0" TextWrapping="Wrap" Foreground="{StaticResource TextSecondaryBrush}" /></StackPanel>
                     </Grid>
                 </Border>
 

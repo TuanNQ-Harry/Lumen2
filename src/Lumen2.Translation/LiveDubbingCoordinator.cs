@@ -19,7 +19,8 @@ public sealed record LiveDubbingSettings(
     int DuckHoldMs = 350,
     double DuckPreRollSeconds = 0.15,
     string? MediaCacheNamespace = null,
-    double SourceAttenuationDb = 0.0);
+    double SourceAttenuationDb = 0.0,
+    string AudioProfile = "CinemaBroadcast");
 
 /// <summary>Point-in-time diagnostics for a live dubbing coordinator.</summary>
 public readonly record struct DubbingDiagnosticsSnapshot(string State, string BackendName, int PendingSynthesisCount, int ReadyCueCount, int PlayedCueCount, int ErrorCount, long CacheHits, long CacheMisses, bool IsCircuitOpen, string? LastError);
@@ -52,6 +53,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     private readonly SemaphoreSlim _synthesisSlots;
     private readonly Timer _rampTimer;
     private LiveDubbingSettings _settings = new();
+    private string? _appliedAudioProfile;
     private CancellationTokenSource _synthesisCts = new();
     private double _positionSeconds;
     private string? _activeKey;
@@ -112,13 +114,29 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     public void UpdateSettings(LiveDubbingSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        lock (_gate) _settings = settings;
+        bool audioProfileChanged;
+        lock (_gate)
+        {
+            _settings = settings;
+            audioProfileChanged = !string.Equals(_appliedAudioProfile, settings.AudioProfile, StringComparison.OrdinalIgnoreCase);
+            if (audioProfileChanged)
+            {
+                _appliedAudioProfile = settings.AudioProfile;
+            }
+        }
+        if (audioProfileChanged)
+        {
+            _audioPlayer.SetAudioProfile(settings.AudioProfile);
+        }
         PublishDiagnostics("Idle");
         if (_activeKey is not null)
         {
-            _audioPlayer.SetVolume(Math.Clamp(settings.DubVolumePercent, 0.0, 150.0));
+            _audioPlayer.SetVolume(Math.Clamp(settings.DubVolumePercent, 0.0, 200.0));
         }
     }
+
+    /// <summary>Forwards the main playback mute state to dubbing audio.</summary>
+    public void OnMuteChanged(bool muted) => _audioPlayer.SetMuted(muted);
 
     /// <summary>Stores an ordered cue snapshot and schedules its lookahead window.</summary>
     public void UpdateCues(IReadOnlyList<TranslatedCue> cues)
@@ -557,7 +575,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             _recentPlayed.Add(new PlayedCue(next.Cue.Start.TotalSeconds, positionSeconds, normalized, ComputeTokens(normalized)));
             _recentPlayed.RemoveAll(p => positionSeconds - p.PlayedAtSec > 20.0);
         }
-        _audioPlayer.PlayClip(next.Clip.AudioPath, Math.Clamp(settings.DubVolumePercent, 0.0, 150.0), speed);
+        _audioPlayer.PlayClip(next.Clip.AudioPath, Math.Clamp(settings.DubVolumePercent, 0.0, 200.0), speed);
         double attenuation = AudioPreflightAnalyzer.DbToLinearGain(Math.Min(0.0, settings.SourceAttenuationDb));
         BeginRamp(_duckTarget.DuckFactor, Math.Clamp(settings.DuckLevel * attenuation, 0.0, 1.0), settings.DuckRampMs);
         PublishDiagnostics("Playing");

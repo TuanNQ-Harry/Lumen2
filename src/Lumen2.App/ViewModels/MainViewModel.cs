@@ -218,6 +218,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ToggleMiniPlayerCommand = new RelayCommand(() => IsMiniPlayer = !IsMiniPlayer);
         ToggleLiveTranslationCommand = new RelayCommand(() => _ = ToggleLiveTranslationAsync());
         ToggleLiveDubbingCommand = new RelayCommand(ToggleLiveDubbing);
+        SetDubbingDuckPresetCommand = new RelayCommand(parameter =>
+        {
+            if (int.TryParse(parameter?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int preset))
+                SetDubbingDuckLevel(preset);
+        });
         DubToViCommand = new RelayCommand(() => _ = StartDubToViAsync());
         PreDubNextFiveMinutesCommand = new RelayCommand(() => _ = PreDubAsync(300.0));
         PreDubAllBufferedCommand = new RelayCommand(() => _ = PreDubAsync(null));
@@ -340,6 +345,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Toggles live translated audio dubbing.</summary>
     public ICommand ToggleLiveDubbingCommand { get; }
+
+    /// <summary>Sets a quick original-audio ducking preset for live dubbing.</summary>
+    public ICommand SetDubbingDuckPresetCommand { get; }
 
     /// <summary>Enables Vietnamese live dubbing and starts live translation when needed.</summary>
     public ICommand DubToViCommand { get; }
@@ -687,6 +695,20 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         private set => SetField(ref _isLiveDubbingEnabled, value);
     }
 
+    /// <summary>Configured live dubbing volume in the range [0..200].</summary>
+    public int DubbingVolumePercent
+    {
+        get => _configService.GetSnapshot().DubbingVolumePercent;
+        set => SetDubbingVolumePercent(value);
+    }
+
+    /// <summary>Configured original-audio ducking level in the range [0..100].</summary>
+    public int DubbingDuckLevelPercent
+    {
+        get => _configService.GetSnapshot().DubbingDuckLevelPercent;
+        set => SetDubbingDuckLevel(value);
+    }
+
     /// <summary>Compact live dubbing diagnostics badge text.</summary>
     public string DubbingBadgeText
     {
@@ -824,7 +846,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     public void SetDubbingOutputMode(string mode) => _configService.Update(c => c.DubbingOutputMode = mode);
     public void SetDubbingDuckLevel(int percent) => _configService.Update(c => c.DubbingDuckLevelPercent = Math.Clamp(percent, 0, 100));
     public void SetDubbingVoiceId(string voiceId) => _configService.Update(c => c.DubbingVoiceId = voiceId ?? string.Empty);
-    public void SetDubbingVolumePercent(int percent) => _configService.Update(c => c.DubbingVolumePercent = Math.Clamp(percent, 0, 150));
+    public void SetDubbingVolumePercent(int percent) => _configService.Update(c => c.DubbingVolumePercent = Math.Clamp(percent, 0, 200));
 
     /// <summary>Shows a brief HUD overlay banner.</summary>
     public void ShowOsd(string message)
@@ -1804,6 +1826,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                 UpdateDubbingSettings(_configService.GetSnapshot());
             else if (e.PropertyName == nameof(PlaybackViewModel.IsPaused))
                 _dubbingCoordinator?.OnPauseChanged(Playback.IsPaused);
+            else if (e.PropertyName == nameof(PlaybackViewModel.IsMuted))
+                _dubbingCoordinator?.OnMuteChanged(Playback.IsMuted);
         };
 
         Playback.AudioTrackChanged += aid =>
@@ -2375,6 +2399,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         OnPropertyChanged(nameof(LiveTranslationShortPair));
         OnPropertyChanged(nameof(LiveTranslationButtonLabel));
+        OnPropertyChanged(nameof(DubbingVolumePercent));
+        OnPropertyChanged(nameof(DubbingDuckLevelPercent));
         ApplyDubbingConfig(cfg);
         if (_translationSession is null)
         {
@@ -2775,6 +2801,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _dubClipCache = new DubbingClipCache();
         var duckTarget = _overlayTarget as IDuckingVolumeTarget ?? new PassiveDuckTarget();
         _dubbingCoordinator = new LiveDubbingCoordinator(_dubbingProvider, _dubClipCache, _dubAudioPlayer, duckTarget);
+        _dubbingCoordinator.OnMuteChanged(Playback.IsMuted);
         _dubbingCoordinator.DiagnosticMessage += message => StatusText = message;
         _dubbingCoordinator.DiagnosticsChanged += OnDubbingDiagnosticsChanged;
         StartAudioPreflightIfNeeded();
@@ -2854,13 +2881,14 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             TargetLanguage: TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage),
             VoiceId: string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId,
             DuckLevel: Math.Clamp(cfg.DubbingDuckLevelPercent, 0, 100) / 100.0,
-            DubVolumePercent: Math.Clamp(cfg.DubbingVolumePercent, 0, 150),
+            DubVolumePercent: Math.Clamp(cfg.DubbingVolumePercent, 0, 200),
             MaxDubSpeed: Math.Clamp(cfg.DubbingMaxSpeed, 1.0, 2.0),
             PlaybackSpeed: Playback.Speed,
             ReferenceAudioPath: string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath,
             MediaCacheNamespace: CurrentMediaItem is { IsImage: false, IsDocument: false } item && IsLocalMediaPath(item.FilePath)
                 ? DubbingClipCache.ComputeVideoNamespace(item.FilePath) : null,
-            SourceAttenuationDb: _activeAudioPreflight?.IsNearClipping == true ? -3.0 : 0.0));
+            SourceAttenuationDb: _activeAudioPreflight?.IsNearClipping == true ? -3.0 : 0.0,
+            AudioProfile: cfg.DubbingAudioProfile));
         DubbingBadgeTooltip = FormatDubbingBadgeTooltip(_dubbingCoordinator.GetDiagnosticsSnapshot(), _dubClipCache, _activeAudioPreflight);
     }
 

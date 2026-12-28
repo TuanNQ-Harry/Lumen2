@@ -8,12 +8,31 @@ namespace Lumen2.Playback;
 /// <summary>Headless, audio-only libmpv player used for short translated dubbing clips.</summary>
 public sealed class DubAudioPlayer : IDubAudioPlayer
 {
+    public const double MaxVolumePercent = 200.0;
+
     private readonly object _gate = new();
     private IntPtr _handle;
     private Thread? _eventThread;
     private volatile bool _running;
     private int _disposed;
     private volatile bool _isPlaying;
+    private volatile string _audioProfile = "CinemaBroadcast";
+    private volatile bool _muted;
+
+    public static string NormalizeAudioProfile(string? profile) => profile switch
+    {
+        "Raw" => "Raw",
+        "CleanLoud" => "CleanLoud",
+        "CinemaBroadcast" => "CinemaBroadcast",
+        _ => "CinemaBroadcast",
+    };
+
+    public static string BuildAudioFilterChain(string? profile) => NormalizeAudioProfile(profile) switch
+    {
+        "Raw" => "scaletempo2",
+        "CleanLoud" => "scaletempo2,lavfi=[highpass=f=80:poles=2,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]",
+        _ => "scaletempo2,lavfi=[highpass=f=85:poles=2,equalizer=f=180:width_type=o:width=1.1:g=-1.5,equalizer=f=2400:width_type=o:width=1.1:g=2.2,equalizer=f=4200:width_type=o:width=1.2:g=2.5,acompressor=threshold=0.06:ratio=3:attack=8:release=100:makeup=4.5,alimiter=level=false:limit=0.92:attack=2:release=40]",
+    };
 
     /// <inheritdoc />
     public bool IsPlaying => _isPlaying;
@@ -48,7 +67,9 @@ public sealed class DubAudioPlayer : IDubAudioPlayer
                 SetOption(handle, "keep-open", "no");
                 SetOption(handle, "terminal", "no");
                 SetOption(handle, "audio-pitch-correction", "yes");
-                SetOption(handle, "af", "scaletempo2");
+                SetOption(handle, "volume-max", MaxVolumePercent.ToString(CultureInfo.InvariantCulture));
+                SetOption(handle, "af", BuildAudioFilterChain(_audioProfile));
+                SetOption(handle, "mute", _muted ? "yes" : "no");
                 SetOption(handle, "cache", "no");
 
                 int error = MpvNative.mpv_initialize(handle);
@@ -103,7 +124,24 @@ public sealed class DubAudioPlayer : IDubAudioPlayer
     public void SetVolume(double volumePercent)
     {
         ValidateFinite(volumePercent, nameof(volumePercent));
-        Execute("set", "volume", Math.Clamp(volumePercent, 0.0, 150.0).ToString(CultureInfo.InvariantCulture));
+        Execute("set", "volume", Math.Clamp(volumePercent, 0.0, MaxVolumePercent).ToString(CultureInfo.InvariantCulture));
+    }
+
+    /// <inheritdoc />
+    public void SetAudioProfile(string profile)
+    {
+        string normalized = NormalizeAudioProfile(profile);
+        _audioProfile = normalized;
+        if (TryGetHandle(out IntPtr handle))
+            Execute(handle, ["set", "af", BuildAudioFilterChain(normalized)]);
+    }
+
+    /// <inheritdoc />
+    public void SetMuted(bool muted)
+    {
+        _muted = muted;
+        if (TryGetHandle(out IntPtr handle))
+            Execute(handle, ["set", "mute", muted ? "yes" : "no"]);
     }
 
     /// <inheritdoc />

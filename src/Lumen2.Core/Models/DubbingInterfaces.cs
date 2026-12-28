@@ -22,7 +22,7 @@ public interface IDubAudioPlayer : IDisposable
     /// <summary>Raised when the active dub clip finishes playing naturally.</summary>
     event Action? ClipFinished;
 
-    /// <summary>Loads and plays a clip at the given volume [0..150] and pitch-preserving speed.</summary>
+    /// <summary>Loads and plays a clip at the given volume [0..200] and pitch-preserving speed.</summary>
     void PlayClip(string audioPath, double volumePercent, double speed);
 
     /// <summary>Pauses or resumes the active dub clip.</summary>
@@ -31,8 +31,14 @@ public interface IDubAudioPlayer : IDisposable
     /// <summary>Stops the active dub clip immediately.</summary>
     void Stop();
 
-    /// <summary>Updates active clip volume [0..150].</summary>
+    /// <summary>Updates active clip volume [0..200].</summary>
     void SetVolume(double volumePercent);
+
+    /// <summary>Updates the active audio mastering profile.</summary>
+    void SetAudioProfile(string profile) { }
+
+    /// <summary>Updates the active mute state.</summary>
+    void SetMuted(bool muted) { }
 
     /// <summary>Updates active clip playback speed (pitch-preserving).</summary>
     void SetSpeed(double speed);

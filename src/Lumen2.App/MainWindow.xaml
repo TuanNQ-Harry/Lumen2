@@ -583,6 +583,7 @@
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
@@ -618,7 +619,28 @@
                         </DockPanel>
                     </Border>
 
-                    <ListBox Grid.Row="1"
+                    <Border Grid.Row="1"
+                            Padding="8,6"
+                            Background="{StaticResource BgTertiaryBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="0,0,0,1"
+                            Visibility="{Binding IsLiveDubbingEnabled, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <StackPanel>
+                            <DockPanel LastChildFill="True">
+                                <TextBlock DockPanel.Dock="Left" Text="Dub Vol" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                <TextBlock DockPanel.Dock="Right" Text="{Binding DubbingVolumePercent, StringFormat={}{0}%}" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="6,0,0,0" />
+                                <Slider Minimum="0" Maximum="200" TickFrequency="5" IsSnapToTickEnabled="True" Value="{Binding DubbingVolumePercent, Mode=TwoWay}" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,5,0,0">
+                                <TextBlock Text="Orig" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                <Button Content="15%" Padding="7,2" Margin="0,0,4,0" Command="{Binding SetDubbingDuckPresetCommand}" CommandParameter="15" />
+                                <Button Content="5%" Padding="7,2" Margin="0,0,4,0" Command="{Binding SetDubbingDuckPresetCommand}" CommandParameter="5" />
+                                <Button Content="Mute" Padding="7,2" Command="{Binding SetDubbingDuckPresetCommand}" CommandParameter="0" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <ListBox Grid.Row="2"
                              Padding="4"
                              ItemsSource="{Binding LiveTranscriptCues}"
                              VirtualizingPanel.IsVirtualizing="True"

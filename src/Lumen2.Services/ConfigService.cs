@@ -176,7 +176,9 @@ public sealed class ConfigService
             ? clone.DubbingBackend : "EdgeWs";
         clone.DubbingVoiceId = clone.DubbingVoiceId?.Trim() ?? string.Empty;
         clone.DubbingDuckLevelPercent = Math.Clamp(clone.DubbingDuckLevelPercent, 0, 100);
-        clone.DubbingVolumePercent = Math.Clamp(clone.DubbingVolumePercent, 0, 150);
+        clone.DubbingVolumePercent = Math.Clamp(clone.DubbingVolumePercent, 0, 200);
+        clone.DubbingAudioProfile = clone.DubbingAudioProfile is "CinemaBroadcast" or "CleanLoud" or "Raw"
+            ? clone.DubbingAudioProfile : "CinemaBroadcast";
         clone.DubbingMaxSpeed = double.IsFinite(clone.DubbingMaxSpeed) ? Math.Clamp(clone.DubbingMaxSpeed, 1.0, 2.0) : 1.35;
         clone.DubbingRefAudioPath = clone.DubbingRefAudioPath?.Trim() ?? string.Empty;
 

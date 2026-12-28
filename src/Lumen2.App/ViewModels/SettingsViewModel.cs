@@ -148,6 +148,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private string _dubbingVoiceId = string.Empty;
     private int _dubbingDuckLevelPercent = 15;
     private int _dubbingVolumePercent = 100;
+    private string _dubbingAudioProfile = "CinemaBroadcast";
     private double _dubbingMaxSpeed = 1.35;
     private string _dubbingRefAudioPath = string.Empty;
     private string _testVoiceStatusText = string.Empty;
@@ -277,6 +278,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
 
     public IReadOnlyList<string> DubbingOutputModes { get; } = ["DubbingAndSubtitles", "DubbingOnly", "SubtitlesOnly"];
     public IReadOnlyList<string> DubbingBackends { get; } = ["EdgeWs", "VoxCpm2Local", "VieNeuLocal", "ChatterboxLocal"];
+    public IReadOnlyList<string> DubbingAudioProfiles { get; } = ["CinemaBroadcast", "CleanLoud", "Raw"];
     public ObservableCollection<VoiceInfo> DubbingVoices { get; } = [];
 
     public bool DubbingEnabled { get => _dubbingEnabled; set { if (SetField(ref _dubbingEnabled, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingEnabled = value); } }
@@ -284,7 +286,8 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     public string DubbingBackend { get => _dubbingBackend; set { if (SetField(ref _dubbingBackend, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingBackend = value); } }
     public string DubbingVoiceId { get => _dubbingVoiceId; set { if (SetField(ref _dubbingVoiceId, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVoiceId = _dubbingVoiceId); } }
     public int DubbingDuckLevelPercent { get => _dubbingDuckLevelPercent; set { var v = Math.Clamp(value, 0, 100); if (SetField(ref _dubbingDuckLevelPercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingDuckLevelPercent = v); } }
-    public int DubbingVolumePercent { get => _dubbingVolumePercent; set { var v = Math.Clamp(value, 0, 150); if (SetField(ref _dubbingVolumePercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVolumePercent = v); } }
+    public int DubbingVolumePercent { get => _dubbingVolumePercent; set { var v = Math.Clamp(value, 0, 200); if (SetField(ref _dubbingVolumePercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVolumePercent = v); } }
+    public string DubbingAudioProfile { get => _dubbingAudioProfile; set { var v = value is "CinemaBroadcast" or "CleanLoud" or "Raw" ? value : "CinemaBroadcast"; if (SetField(ref _dubbingAudioProfile, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingAudioProfile = v); } }
     public double DubbingMaxSpeed { get => _dubbingMaxSpeed; set { var v = double.IsFinite(value) ? Math.Clamp(value, 1.0, 2.0) : 1.35; if (SetField(ref _dubbingMaxSpeed, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingMaxSpeed = v); } }
     public string DubbingRefAudioPath { get => _dubbingRefAudioPath; set { if (SetField(ref _dubbingRefAudioPath, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingRefAudioPath = _dubbingRefAudioPath); } }
     public string TestVoiceStatusText { get => _testVoiceStatusText; private set => SetField(ref _testVoiceStatusText, value); }
@@ -1060,6 +1063,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
                 string.IsNullOrWhiteSpace(DubbingVoiceId) ? null : DubbingVoiceId), path).ConfigureAwait(true);
             using var player = new DubAudioPlayer();
             player.Initialize();
+            player.SetAudioProfile(DubbingAudioProfile);
             player.PlayClip(path, DubbingVolumePercent, 1.0);
             TestVoiceStatusText = "Playing voice preview.";
         }
@@ -1245,6 +1249,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             cfg.DubbingVoiceId = DubbingVoiceId;
             cfg.DubbingDuckLevelPercent = DubbingDuckLevelPercent;
             cfg.DubbingVolumePercent = DubbingVolumePercent;
+            cfg.DubbingAudioProfile = DubbingAudioProfile;
             cfg.DubbingMaxSpeed = DubbingMaxSpeed;
             cfg.DubbingRefAudioPath = DubbingRefAudioPath;
             cfg.FavoriteFolders ??= new string?[AppConfig.FavoriteSlotCount];
@@ -1302,6 +1307,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             DubbingVoiceId = snapshot.DubbingVoiceId ?? string.Empty;
             DubbingDuckLevelPercent = snapshot.DubbingDuckLevelPercent;
             DubbingVolumePercent = snapshot.DubbingVolumePercent;
+            DubbingAudioProfile = snapshot.DubbingAudioProfile;
             DubbingMaxSpeed = snapshot.DubbingMaxSpeed;
             DubbingRefAudioPath = snapshot.DubbingRefAudioPath ?? string.Empty;
             RefreshDubbingVoices();
