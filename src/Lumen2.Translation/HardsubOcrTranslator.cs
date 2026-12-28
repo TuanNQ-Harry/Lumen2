@@ -49,6 +49,9 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
     [GeneratedRegex(@"(?:(?:联系|加|进)?(?:微信号?|QQ群?|Q群|电报|Telegram|TG|VX)\s*[:：]?\s*[@A-Za-z0-9_-]{4,})", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
     private static partial Regex PromoContactRegex();
 
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:TG|Telegram|VX|WX|QQ)\s*[:：]?\s*@?[A-Za-z0-9_.-]{3,}", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
+    private static partial Regex SocialHandleRegex();
+
     private readonly IVideoSubtitleFrameExtractor _frameExtractor;
     private readonly Func<VideoSubtitleFrame, CancellationToken, IReadOnlyList<OcrDetectedBlock>> _recognizeFrameBlocks;
     private readonly WatermarkPersistenceTracker _watermarkTracker = new();
@@ -389,7 +392,8 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         if (ExplicitUrlRegex().IsMatch(trimmed) ||
             HighRiskDomainRegex().IsMatch(trimmed) ||
             PromoPhraseRegex().IsMatch(trimmed) ||
-            PromoContactRegex().IsMatch(trimmed))
+            PromoContactRegex().IsMatch(trimmed) ||
+            SocialHandleRegex().IsMatch(trimmed))
         {
             return true;
         }
@@ -404,6 +408,24 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         bool hostHasDigit = generalDomain.Groups["host"].Value.Any(char.IsDigit);
         int wordCount = trimmed.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries).Length;
         return hasEastAsian || hostHasDigit || wordCount <= 2;
+    }
+
+    /// <summary>Returns true when short identical OCR text persists at one spatial location.</summary>
+    internal static bool IsPersistentRepeatedText(
+        IReadOnlyList<(TimeSpan Timestamp, float CenterY, float CenterX, string Text)> samples)
+    {
+        if (samples is null || samples.Count < 4) return false;
+        foreach (var group in samples.Where(s => !string.IsNullOrWhiteSpace(s.Text))
+                     .GroupBy(s => StripPunctuationAndSpaces(s.Text), StringComparer.OrdinalIgnoreCase))
+        {
+            if (group.Key.Length is 0 or > 64 || group.Count() < 4) continue;
+            var items = group.ToArray();
+            bool fixedPosition = items.Max(s => s.CenterY) - items.Min(s => s.CenterY) <= 0.08f &&
+                                 items.Max(s => s.CenterX) - items.Min(s => s.CenterX) <= 0.16f;
+            bool spansTenSeconds = items.Max(s => s.Timestamp) - items.Min(s => s.Timestamp) >= TimeSpan.FromSeconds(10);
+            if (fixedPosition && (spansTenSeconds || items.Length >= 4)) return true;
+        }
+        return false;
     }
 
     internal static bool IsEdgeOrCornerPinned(
@@ -521,7 +543,7 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             TimeSpan timestamp,
             IReadOnlyList<OcrDetectedBlock> rawBlocks)
         {
-            if (_candidates.Count > 0 && timestamp - _candidates.Max(static c => c.MaxTimestamp) > TimeSpan.FromSeconds(1.8))
+            if (_candidates.Count > 0 && timestamp - _candidates.Max(static c => c.MaxTimestamp) > TimeSpan.FromSeconds(30))
             {
                 _candidates.Clear();
                 _suppressed.Clear();
@@ -567,6 +589,11 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
                 if (timestamp < entry.MinTimestamp) entry.MinTimestamp = timestamp;
                 if (timestamp > entry.MaxTimestamp) entry.MaxTimestamp = timestamp;
                 entry.EvaluatedSightings++;
+                if (StripPunctuationAndSpaces(entry.Text).Length <= 64 &&
+                    string.Equals(StripPunctuationAndSpaces(entry.Text), StripPunctuationAndSpaces(block.Text), StringComparison.OrdinalIgnoreCase))
+                {
+                    entry.ExactSightings++;
+                }
                 if (isEdgePinned)
                 {
                     entry.EdgePinnedSightings++;
@@ -676,6 +703,10 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         private static bool ShouldPromoteCandidate(CandidateEntry entry)
         {
             TimeSpan span = entry.MaxTimestamp - entry.MinTimestamp;
+            if (entry.ExactSightings >= 4 && (span >= TimeSpan.FromSeconds(10) || entry.EdgePinnedSightings > 0))
+            {
+                return true;
+            }
             if (entry.EvaluatedSightings >= 10 && span >= CenteredPersistenceDuration)
             {
                 return true;
@@ -756,6 +787,7 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             public TimeSpan MaxTimestamp { get; set; } = timestamp;
             public int EvaluatedSightings { get; set; }
             public int EdgePinnedSightings { get; set; }
+            public int ExactSightings { get; set; }
             public HashSet<string> CoOccurringOtherTexts { get; } = new(StringComparer.OrdinalIgnoreCase);
         }
 

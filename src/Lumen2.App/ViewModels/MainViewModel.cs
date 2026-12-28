@@ -213,6 +213,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ToggleMiniPlayerCommand = new RelayCommand(() => IsMiniPlayer = !IsMiniPlayer);
         ToggleLiveTranslationCommand = new RelayCommand(() => _ = ToggleLiveTranslationAsync());
         ToggleLiveDubbingCommand = new RelayCommand(ToggleLiveDubbing);
+        DubToViCommand = new RelayCommand(() => _ = StartDubToViAsync());
         ToggleTranscriptDrawerCommand = new RelayCommand(() => IsTranscriptDrawerOpen = !IsTranscriptDrawerOpen);
         CopyTranscriptCommand = new RelayCommand(CopyTranscriptToClipboard);
         ExportTranscriptCommand = new RelayCommand(ExportTranscript);
@@ -332,6 +333,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Toggles live translated audio dubbing.</summary>
     public ICommand ToggleLiveDubbingCommand { get; }
+
+    /// <summary>Enables Vietnamese live dubbing and starts live translation when needed.</summary>
+    public ICommand DubToViCommand { get; }
 
     /// <summary>Toggles the interactive Live Transcript drawer.</summary>
     public ICommand ToggleTranscriptDrawerCommand { get; }
@@ -667,7 +671,53 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     {
         bool next = !IsLiveDubbingEnabled;
         _configService.Update(c => c.DubbingEnabled = next);
+        if (next && !IsLiveTranslationEnabled && CurrentMediaItem is { IsImage: false, IsDocument: false })
+        {
+            _stickyTranslationIntent = true;
+            _ = StartLiveTranslationForCurrentMediaAsync(TimeSpan.FromSeconds(Math.Max(0, Playback.Position)));
+        }
+        else if (!next)
+        {
+            _dubbingCoordinator?.Stop();
+        }
         ShowOsd(next ? "Live Dubbing: On" : "Live Dubbing: Off");
+    }
+
+    /// <summary>Sets Vietnamese dubbing atomically and starts or restarts live translation at the current position.</summary>
+    public async Task StartDubToViAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (CurrentMediaItem is null || CurrentMediaItem.IsImage || CurrentMediaItem.IsDocument)
+        {
+            ShowOsd("Open a video to start Vietnamese dubbing");
+            return;
+        }
+
+        _configService.Update(c =>
+        {
+            c.TranslationTargetLanguage = "vi";
+            c.DubbingEnabled = true;
+            if (!string.Equals(c.DubbingOutputMode, "DubbingOnly", StringComparison.OrdinalIgnoreCase))
+                c.DubbingOutputMode = "DubbingAndSubtitles";
+            if (string.IsNullOrWhiteSpace(c.DubbingVoiceId) || !c.DubbingVoiceId.StartsWith("vi-VN-", StringComparison.OrdinalIgnoreCase))
+                c.DubbingVoiceId = "vi-VN-NamMinhNeural";
+        });
+
+        var cfg = _configService.GetSnapshot();
+        ApplyDubbingConfig(cfg);
+        _stickyTranslationIntent = true;
+        if (_translationSession is null || !_activeTranslationTargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase))
+        {
+            await StopTranslationSessionAsync().ConfigureAwait(true);
+            ct.ThrowIfCancellationRequested();
+            await StartLiveTranslationForCurrentMediaAsync(TimeSpan.FromSeconds(Math.Max(0, Playback.Position))).ConfigureAwait(true);
+        }
+        else
+        {
+            UpdateDubbingSettings(cfg);
+        }
+
+        ShowOsd($"Dub to VI: On ({_activeDubbingBackend})");
     }
 
     public void SetDubbingOutputMode(string mode) => _configService.Update(c => c.DubbingOutputMode = mode);
@@ -2616,7 +2666,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _dubbingProvider = CreateDubbingProvider(cfg, out var fallbackNote);
         if (!string.IsNullOrWhiteSpace(fallbackNote)) StatusText = fallbackNote;
 
-        _activeDubbingBackend = cfg.DubbingBackend;
+        _activeDubbingBackend = _dubbingProvider.BackendName;
         var dubAudioPlayer = new DubAudioPlayer();
         dubAudioPlayer.Initialize();
         _dubAudioPlayer = dubAudioPlayer;

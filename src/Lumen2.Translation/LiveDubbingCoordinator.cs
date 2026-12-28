@@ -22,8 +22,9 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
 {
     private sealed class CueState
     {
-        public required TranslatedCue Cue { get; init; }
+        public required TranslatedCue Cue { get; set; }
         public required string Key { get; init; }
+        public required string CacheKey { get; init; }
         public DubbedClip? Clip { get; set; }
         public Task? SynthesisTask { get; set; }
         public bool Failed { get; set; }
@@ -102,11 +103,24 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(cues);
         lock (_gate)
         {
-            _cues.Clear();
+            var old = _cues.GroupBy(s => s.Key, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+            var next = new List<CueState>(cues.Count);
             foreach (TranslatedCue cue in cues.OrderBy(c => c.Start))
             {
-                _cues.Add(CreateState(cue));
+                if (ShouldSkipUntranslatedCue(cue, _settings.TargetLanguage)) continue;
+                CueState state = CreateState(cue);
+                if (old.TryGetValue(state.Key, out CueState? existing))
+                {
+                    existing.Cue = cue;
+                    next.Add(existing);
+                }
+                else
+                {
+                    next.Add(state);
+                }
             }
+            _cues.Clear();
+            _cues.AddRange(next);
             _stopped = false;
         }
 
@@ -198,6 +212,18 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     internal static bool IsCueStale(TranslatedCue cue, double positionSeconds, double maxDriftSeconds = 1.5) =>
         positionSeconds - cue.Start.TotalSeconds > maxDriftSeconds;
 
+    internal static bool ShouldSkipUntranslatedCue(TranslatedCue cue, string targetLanguage)
+    {
+        if (string.IsNullOrWhiteSpace(cue.EnglishText)) return true;
+        if (!targetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(targetLanguage, "en", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.IsNullOrWhiteSpace(cue.RawChineseText)) return false;
+        return string.Equals(cue.EnglishText.Trim(), cue.RawChineseText.Trim(), StringComparison.Ordinal) &&
+            cue.EnglishText.Any(IsCjk);
+    }
+
+    private static bool IsCjk(char ch) => ch is (>= '\u3400' and <= '\u9FFF') or (>= '\u3040' and <= '\u30FF') or (>= '\uAC00' and <= '\uD7AF');
+
     internal static double ComputeDuckRampFactor(double startFactor, double targetFactor, double elapsedMs, double rampMs)
     {
         if (rampMs <= 0) return Math.Clamp(targetFactor, 0.0, 1.0);
@@ -208,8 +234,20 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
     private CueState CreateState(TranslatedCue cue) => new()
     {
         Cue = cue,
-        Key = DubbingClipCache.ComputeKey(_provider.BackendName, _settings.VoiceId ?? string.Empty, _settings.TargetLanguage, cue.EnglishText, _settings.BaseRate, _settings.ReferenceAudioPath),
+        Key = $"{Math.Round(cue.Start.TotalMilliseconds / 50.0):0}:{NormalizeCueIdentityText(cue.EnglishText, _settings.TargetLanguage)}",
+        CacheKey = DubbingClipCache.ComputeKey(_provider.BackendName, _settings.VoiceId ?? string.Empty, _settings.TargetLanguage,
+            _settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
+                ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText,
+            _settings.BaseRate, _settings.ReferenceAudioPath),
     };
+
+    private static string NormalizeCueIdentityText(string text, string targetLanguage)
+    {
+        string normalized = targetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
+            ? VietnameseSpeechNormalizer.NormalizeForSpeech(text)
+            : text;
+        return string.Join(' ', (normalized ?? string.Empty).Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToUpperInvariant();
+    }
 
     private void QueueLookahead(double positionSeconds, bool cacheOnly = false)
     {
@@ -225,7 +263,7 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
 
         foreach (CueState state in candidates)
         {
-            if (_cache.TryGet(state.Key, out string cachedPath))
+            if (_cache.TryGet(state.CacheKey, out string cachedPath))
             {
                 lock (_gate) state.Clip = new DubbedClip(cachedPath, state.Cue.Duration, _settings.VoiceId ?? string.Empty, _provider.BackendName, [], true);
             }
@@ -255,10 +293,13 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             await _synthesisSlots.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                string path = _cache.GetCachePath(state.Key);
-                DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(state.Cue.EnglishText, settings.TargetLanguage, settings.VoiceId, settings.BaseRate, settings.ReferenceAudioPath), path, token).ConfigureAwait(false);
+                string path = _cache.GetCachePath(state.CacheKey);
+                string speechText = settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
+                    ? VietnameseSpeechNormalizer.NormalizeForSpeech(state.Cue.EnglishText)
+                    : state.Cue.EnglishText;
+                DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, settings.VoiceId, settings.BaseRate, settings.ReferenceAudioPath), path, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
-                _cache.Register(state.Key, path);
+                _cache.Register(state.CacheKey, path);
                 lock (_gate) state.Clip = clip with { AudioPath = path, FromCache = false };
             }
             finally { _synthesisSlots.Release(); }

@@ -135,7 +135,10 @@ public sealed class DubbedAudioExporter
         {
             ct.ThrowIfCancellationRequested();
             TranslatedCue cue = selected[index];
-            string key = DubbingClipCache.ComputeKey(provider.BackendName, voiceId, options.TargetLanguage, cue.EnglishText, options.BaseRate, options.ReferenceAudioPath);
+            string speechText = options.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
+                ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText)
+                : cue.EnglishText;
+            string key = DubbingClipCache.ComputeKey(provider.BackendName, voiceId, options.TargetLanguage, speechText, options.BaseRate, options.ReferenceAudioPath);
             string clipPath;
             DubbedClip clip;
             try
@@ -152,7 +155,7 @@ public sealed class DubbedAudioExporter
                         ? ".mp3"
                         : ".wav";
                     clipPath = cache.GetCachePath(key, cacheExtension);
-                    clip = await provider.SynthesizeAsync(new DubbingOptions(cue.EnglishText, options.TargetLanguage, voiceId, options.BaseRate, options.ReferenceAudioPath), clipPath, ct).ConfigureAwait(false);
+                    clip = await provider.SynthesizeAsync(new DubbingOptions(speechText, options.TargetLanguage, voiceId, options.BaseRate, options.ReferenceAudioPath), clipPath, ct).ConfigureAwait(false);
                     cache.Register(key, clip.AudioPath);
                     clipPath = clip.AudioPath;
                     synthesized++;

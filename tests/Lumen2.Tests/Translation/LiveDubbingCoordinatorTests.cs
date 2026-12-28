@@ -28,6 +28,15 @@ public sealed class LiveDubbingCoordinatorTests
     }
 
     [Fact]
+    public void ShouldSkipUntranslatedCue_RejectsRawCjkForVietnamese()
+    {
+        LiveDubbingCoordinator.ShouldSkipUntranslatedCue(
+            new TranslatedCue(TimeSpan.Zero, TimeSpan.FromSeconds(1), "你好", "你好"), "vi").Should().BeTrue();
+        LiveDubbingCoordinator.ShouldSkipUntranslatedCue(
+            new TranslatedCue(TimeSpan.Zero, TimeSpan.FromSeconds(1), "Xin chào", "你好"), "vi").Should().BeFalse();
+    }
+
+    [Fact]
     public async Task Coordinator_SynthesizesLookahead_PlaysAtCueStart_AndDucksThenRestores()
     {
         var provider = new FakeProvider();

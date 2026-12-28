@@ -21,6 +21,21 @@ namespace Lumen2.Tests.Translation;
 
 public sealed class HardsubOcrTests
 {
+    [Fact]
+    public void SelectSubtitleCropBand_PicksStrongBandAndFallsBackOnLowConfidence()
+    {
+        FfmpegSubtitleFrameExtractor.SelectSubtitleCropBand([(0.48, 0.9), (0.78, 0.2)]).TopFraction.Should().BeInRange(0.40, 0.60);
+        FfmpegSubtitleFrameExtractor.SelectSubtitleCropBand([(0.48, 0.01)]).Should().Be((0.66, 0.32));
+        HardsubOcrTranslator.IsLikelyWatermarkText("TG:@duanjiugou").Should().BeTrue();
+        HardsubOcrTranslator.IsPersistentRepeatedText(
+        [
+            (TimeSpan.Zero, 0.9f, 0.2f, "TG duanjiugou"),
+            (TimeSpan.FromSeconds(1), 0.91f, 0.21f, "TG duanjiugou"),
+            (TimeSpan.FromSeconds(12), 0.9f, 0.2f, "TG duanjiugou"),
+            (TimeSpan.FromSeconds(14), 0.9f, 0.2f, "TG duanjiugou")
+        ]).Should().BeTrue();
+    }
+
     [Theory]
     [InlineData("fr-FR")]
     [InlineData("de-DE")]

@@ -336,6 +336,7 @@ public sealed class ContextMenuHandler
 
         liveMenu.Items.Add(targetMenu);
         var dubbingMenu = new MenuItem { Header = "Dubbing" };
+        dubbingMenu.Items.Add(new MenuItem { Header = "Dub to VI (One-Click)", Command = _vm.DubToViCommand });
         dubbingMenu.Items.Add(CreateCheckableItem("Enable Live Dubbing", null, _vm.IsLiveDubbingEnabled, _vm.ToggleLiveDubbing));
         var outputMenu = new MenuItem { Header = "Output Mode" };
         foreach (var mode in new[] { ("Dubbing + Subtitles", "DubbingAndSubtitles"), ("Dubbing Only", "DubbingOnly"), ("Subtitles Only", "SubtitlesOnly") })

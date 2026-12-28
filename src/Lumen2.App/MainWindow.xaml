@@ -787,6 +787,12 @@
                                  <TextBlock Text="Dub" FontSize="12" VerticalAlignment="Center" />
                              </StackPanel>
                          </ToggleButton>
+                        <Button Content="→VI"
+                                Command="{Binding DubToViCommand}"
+                                IsEnabled="{Binding CanToggleLiveTranslation}"
+                                ToolTip="One-click Live Dubbing to Vietnamese (sets target VI and starts translation + dubbing)"
+                                Padding="7,4"
+                                Margin="0,0,6,0" />
 
                         <Border Background="{StaticResource BgTertiaryBrush}"
                                 BorderBrush="{StaticResource BorderSubtleBrush}"
