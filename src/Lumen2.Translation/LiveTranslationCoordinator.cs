@@ -1667,7 +1667,8 @@ public sealed class LiveTranslationCoordinator : IAsyncDisposable
                 targetLanguage,
                 allowNativeSourceScript: false);
 
-            UpdateSecondaryWarning(null);
+            string? fallbackWarning = (_textTranslator as SmartResilientTextTranslator)?.FallbackWarning;
+            UpdateSecondaryWarning(fallbackWarning);
             return (normalized, false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

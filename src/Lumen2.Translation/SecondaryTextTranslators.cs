@@ -888,18 +888,23 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
     private readonly ITextTranslator? _primaryLlm;
     private readonly ITextTranslator? _webFallback;
     private readonly SecondaryTranslationBackend _mode;
+    private readonly Func<DateTimeOffset> _utcNow;
     private readonly ConcurrentDictionary<(string SourceLang, string TargetLang, string GlossaryTag, string Text), (string Translated, bool FromMultiLineBatch)> _cache = new();
     private string? _lastError;
+    private string? _fallbackWarning;
+    private long _primaryCooldownUntilTicks;
     private int _disposed;
 
     public SmartResilientTextTranslator(
         SecondaryTranslationBackend mode = SecondaryTranslationBackend.Auto,
         ITextTranslator? primaryLlm = null,
-        ITextTranslator? webFallback = null)
+        ITextTranslator? webFallback = null,
+        Func<DateTimeOffset>? utcNow = null)
     {
         _mode = mode;
         _primaryLlm = primaryLlm;
         _webFallback = webFallback;
+        _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
     }
 
     /// <inheritdoc />
@@ -912,6 +917,37 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
 
     /// <summary>Last non-cancellation error message observed when Stage-2 backend failed, or null.</summary>
     public string? LastError => Volatile.Read(ref _lastError);
+
+    public string? FallbackWarning => Volatile.Read(ref _fallbackWarning);
+
+    internal static string SummarizeFallbackReason(Exception ex)
+    {
+        string message = ex.Message;
+        if (message.Contains("429", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("quota", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("rate limit", StringComparison.OrdinalIgnoreCase))
+        {
+            return "LLM quota/rate limit (HTTP 429) — using Web MT";
+        }
+
+        if (message.Contains("404", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("not found", StringComparison.OrdinalIgnoreCase))
+        {
+            return "LLM model/endpoint error (HTTP 404) — using Web MT";
+        }
+
+        if (message.Contains("401", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("403", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("unauthor", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("forbidden", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("authentication", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("auth", StringComparison.OrdinalIgnoreCase))
+        {
+            return "LLM auth error — using Web MT";
+        }
+
+        return "LLM fallback — using Web MT";
+    }
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<string>> TranslateBatchAsync(
@@ -979,10 +1015,8 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
             int idx = uncachedIndices[j];
             string cleanOut = string.IsNullOrWhiteSpace(translated[j]) ? uncachedLines[j] : translated[j].Trim();
             result[idx] = cleanOut;
-            if (!degraded)
-            {
-                _cache[(normSrc, normTgt, glossaryTag, uncachedLines[j])] = (cleanOut, fromMultiLineBatch);
-            }
+            _cache[(normSrc, normTgt, glossaryTag, uncachedLines[j])] =
+                (cleanOut, degraded ? false : fromMultiLineBatch);
         }
 
         Volatile.Write(ref _lastError, null);
@@ -999,12 +1033,17 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
     {
         Exception? primaryError = null;
         if (_mode is SecondaryTranslationBackend.Auto or SecondaryTranslationBackend.LlmEndpoint &&
-            _primaryLlm is not null)
+            _primaryLlm is not null &&
+            !(_mode == SecondaryTranslationBackend.Auto && _webFallback is not null &&
+              _utcNow().UtcTicks < Volatile.Read(ref _primaryCooldownUntilTicks)))
         {
             try
             {
-                return (await _primaryLlm.TranslateBatchAsync(
-                    uncachedLines, sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false), false);
+                IReadOnlyList<string> translated = await _primaryLlm.TranslateBatchAsync(
+                    uncachedLines, sourceLanguage, targetLanguage, contextLines, glossaryPrompt, ct).ConfigureAwait(false);
+                Volatile.Write(ref _fallbackWarning, null);
+                Volatile.Write(ref _primaryCooldownUntilTicks, 0);
+                return (translated, false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -1013,6 +1052,16 @@ public sealed class SmartResilientTextTranslator : ITextTranslator
             catch (Exception ex) when (_mode == SecondaryTranslationBackend.Auto && _webFallback is not null)
             {
                 primaryError = ex;
+                int cooldownSeconds = ex.Message.Contains("429", StringComparison.OrdinalIgnoreCase) ||
+                                      ex.Message.Contains("quota", StringComparison.OrdinalIgnoreCase) ||
+                                      ex.Message.Contains("404", StringComparison.OrdinalIgnoreCase) ||
+                                      ex.Message.Contains("not found", StringComparison.OrdinalIgnoreCase) ||
+                                      ex.Message.Contains("401", StringComparison.OrdinalIgnoreCase) ||
+                                      ex.Message.Contains("403", StringComparison.OrdinalIgnoreCase)
+                    ? 120
+                    : 30;
+                Volatile.Write(ref _primaryCooldownUntilTicks, _utcNow().AddSeconds(cooldownSeconds).UtcTicks);
+                Volatile.Write(ref _fallbackWarning, SummarizeFallbackReason(ex));
             }
             catch (Exception ex)
             {

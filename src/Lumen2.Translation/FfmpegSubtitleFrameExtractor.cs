@@ -9,8 +9,8 @@ namespace Lumen2.Translation;
 /// </summary>
 public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
 {
-    public const int TargetFrameWidth = 960;
-    public const int TargetFrameHeight = 192;
+    public const int TargetFrameWidth = 640;
+    public const int TargetFrameHeight = 288;
     public const double DefaultSampleFps = 1.0;
 
     private readonly Lazy<string?> _ffmpegPath;
@@ -50,7 +50,7 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
         subtitleCropHeightFraction = Math.Clamp(subtitleCropHeightFraction, 0.02, 1.0 - subtitleCropTopFraction);
         string vf = string.Create(
             CultureInfo.InvariantCulture,
-            $"fps={fps:0.###},crop=iw:ih*{subtitleCropHeightFraction:0.###}:0:ih*{subtitleCropTopFraction:0.###},scale={TargetFrameWidth}:{TargetFrameHeight}");
+            $"fps={fps:0.###},crop=iw:ih*{subtitleCropHeightFraction:0.###}:0:ih*{subtitleCropTopFraction:0.###},scale=w={TargetFrameWidth}:h={TargetFrameHeight}:force_original_aspect_ratio=decrease,pad={TargetFrameWidth}:{TargetFrameHeight}:(ow-iw)/2:(oh-ih)/2");
 
         var args = new List<string>(22)
         {

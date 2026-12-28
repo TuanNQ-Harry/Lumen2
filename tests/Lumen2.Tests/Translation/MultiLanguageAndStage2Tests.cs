@@ -184,11 +184,48 @@ public sealed class MultiLanguageAndStage2Tests
         llmCalls.Should().Be(1);
         webCalls.Should().Be(1);
 
-        // Degraded Web fallback results are intentionally not stored under LLM cache keys.
+        // Degraded Web fallback results remain eligible for a later multi-line LLM refresh.
         IReadOnlyList<string> second = await resilient.TranslateBatchAsync(["안녕", "잘 가"], "ko", "vi");
         second.Should().Equal("VI:안녕", "VI:잘 가");
-        llmCalls.Should().Be(2);
+        llmCalls.Should().Be(1);
         webCalls.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task SmartResilientTextTranslator_CoolsDownOn429SetsFallbackWarningAndRecoversAfterCooldown()
+    {
+        var now = DateTimeOffset.UtcNow;
+        int llmCalls = 0;
+        var failingThenSuccessfulLlm = new DelegateTextTranslator("FakeLLM", (lines, _, _, _, _) =>
+        {
+            llmCalls++;
+            if (llmCalls == 1)
+            {
+                throw new HttpRequestException("HTTP 429 daily quota exceeded");
+            }
+
+            return Task.FromResult<IReadOnlyList<string>>(lines.Select(l => $"LLM:{l}").ToArray());
+        });
+        var web = new DelegateTextTranslator("FakeWeb", (lines, _, _, _, _) =>
+            Task.FromResult<IReadOnlyList<string>>(lines.Select(l => $"WEB:{l}").ToArray()));
+
+        await using var resilient = new SmartResilientTextTranslator(
+            SecondaryTranslationBackend.Auto,
+            failingThenSuccessfulLlm,
+            web,
+            () => now);
+
+        (await resilient.TranslateBatchAsync(["first"], "en", "vi")).Should().Equal("WEB:first");
+        resilient.FallbackWarning.Should().Contain("429").And.Contain("Web MT");
+
+        now = now.AddSeconds(1);
+        (await resilient.TranslateBatchAsync(["second"], "en", "vi")).Should().Equal("WEB:second");
+        llmCalls.Should().Be(1);
+
+        now = now.AddSeconds(120);
+        (await resilient.TranslateBatchAsync(["third"], "en", "vi")).Should().Equal("LLM:third");
+        llmCalls.Should().Be(2);
+        resilient.FallbackWarning.Should().BeNull();
     }
 
     [Fact]
