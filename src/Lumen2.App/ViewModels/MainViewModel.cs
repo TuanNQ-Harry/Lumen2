@@ -1955,6 +1955,13 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                     await Playlist.LoadFoldersWatchProgressAsync(cacheFolders, ct).ConfigureAwait(false);
                 }
 
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                await Playlist.HydrateMissingFileSizesAsync(ct).ConfigureAwait(false);
+
                 List<PlaylistItem> unprobed = [];
                 await UiDispatcher.InvokeAsync(_uiDispatch, () =>
                 {

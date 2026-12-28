@@ -8,7 +8,7 @@ public sealed class PlaylistItem
     public string FilePath { get; }
     public string FileName { get; }
     public string FolderPath { get; }
-    public long FileSize { get; }
+    public long FileSize { get; set; }
     public MediaType Type { get; }
 
     public bool IsVideo => Type == MediaType.Video;

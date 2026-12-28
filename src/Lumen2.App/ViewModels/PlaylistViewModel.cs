@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
+using System.IO.Enumeration;
 using System.Windows;
 using System.Windows.Input;
 using Lumen2.App.Helpers;
@@ -100,10 +102,23 @@ public sealed class PlaylistViewModel : ViewModelBase
         public string Path { get; } = path;
         public List<PlaylistItem> DirectItems { get; } = [];
         public Dictionary<string, FolderTreeNode> Children { get; } = new(StringComparer.OrdinalIgnoreCase);
-        public int RecursiveCount => DirectItems.Count + Children.Values.Sum(n => n.RecursiveCount);
-        public long RecursiveSize => SumItemSizes(DirectItems) + Children.Values.Sum(n => n.RecursiveSize);
+        private int _recursiveCount;
+        private long _recursiveSize;
+        public int RecursiveCount => _recursiveCount;
+        public long RecursiveSize => _recursiveSize;
         public double RecursiveDuration => DirectItems.Sum(i => i.Duration is > 0 ? i.Duration.Value : 0d) + Children.Values.Sum(n => n.RecursiveDuration);
         public bool HasKnownDuration => DirectItems.Any(i => i.Duration is > 0) || Children.Values.Any(n => n.HasKnownDuration);
+
+        public void ComputeTotals()
+        {
+            foreach (var child in Children.Values)
+            {
+                child.ComputeTotals();
+            }
+
+            _recursiveCount = DirectItems.Count + Children.Values.Sum(n => n.RecursiveCount);
+            _recursiveSize = SumItemSizes(DirectItems) + Children.Values.Sum(n => n.RecursiveSize);
+        }
     }
 
     /// <summary>Creates a new PlaylistViewModel wired to Lumen2 services.</summary>
@@ -1326,6 +1341,12 @@ public sealed class PlaylistViewModel : ViewModelBase
                     }
 
                     var itemUpdated = false;
+                    if (item.FileSize <= 0 && entry.FileSize > 0)
+                    {
+                        item.FileSize = entry.FileSize;
+                        itemUpdated = true;
+                    }
+
                     if (!item.IsImage && item.Duration is not > 0 && entry.Duration is > 0)
                     {
                         item.Duration = entry.Duration.Value;
@@ -1364,6 +1385,160 @@ public sealed class PlaylistViewModel : ViewModelBase
         }
         catch (Exception)
         {
+        }
+    }
+
+    /// <summary>Hydrates deferred file sizes by reading directory entries without per-file metadata syscalls.</summary>
+    public async Task HydrateMissingFileSizesAsync(CancellationToken ct = default)
+    {
+        Dictionary<string, Dictionary<string, PlaylistItem>> itemsByFolder = [];
+        await UiDispatcher.InvokeAsync(_uiDispatch, () =>
+        {
+            foreach (var item in _playlist.Items)
+            {
+                if (item.FileSize > 0 ||
+                    string.IsNullOrWhiteSpace(item.FolderPath) ||
+                    item.FilePath.Length < 3 ||
+                    (item.FilePath[1] != ':' && !item.FilePath.StartsWith(@"\\", StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
+                if (!itemsByFolder.TryGetValue(item.FolderPath, out var byPath))
+                {
+                    byPath = new Dictionary<string, PlaylistItem>(StringComparer.OrdinalIgnoreCase);
+                    itemsByFolder[item.FolderPath] = byPath;
+                }
+
+                byPath[item.FilePath] = item;
+            }
+        }).ConfigureAwait(false);
+
+        if (itemsByFolder.Count == 0)
+        {
+            return;
+        }
+
+        var pending = new ConcurrentQueue<(PlaylistItem Item, long Length, DateTime LastWriteUtc)>();
+        var lastFlushTicks = Environment.TickCount64;
+        var flushGate = new SemaphoreSlim(1, 1);
+
+        async Task FlushPendingAsync(bool force)
+        {
+            if (!force && Environment.TickCount64 - Volatile.Read(ref lastFlushTicks) < 2000)
+            {
+                return;
+            }
+
+            await flushGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (!force && Environment.TickCount64 - Volatile.Read(ref lastFlushTicks) < 2000)
+                {
+                    return;
+                }
+
+                var updates = new List<(PlaylistItem Item, long Length, DateTime LastWriteUtc)>();
+                while (pending.TryDequeue(out var update))
+                {
+                    updates.Add(update);
+                }
+
+                if (updates.Count == 0)
+                {
+                    Volatile.Write(ref lastFlushTicks, Environment.TickCount64);
+                    return;
+                }
+
+                var changedPaths = new List<string>(updates.Count);
+                await UiDispatcher.InvokeAsync(_uiDispatch, () =>
+                {
+                    foreach (var update in updates)
+                    {
+                        if (update.Item.FileSize <= 0)
+                        {
+                            update.Item.FileSize = update.Length;
+                            update.Item.LastModifiedUtc = update.LastWriteUtc;
+                            changedPaths.Add(update.Item.FilePath);
+                        }
+                    }
+
+                    if (changedPaths.Count > 0 && changedPaths.Count <= 2000)
+                    {
+                        RefreshRowMetadata(changedPaths);
+                    }
+                }).ConfigureAwait(false);
+
+                Volatile.Write(ref lastFlushTicks, Environment.TickCount64);
+                if (changedPaths.Count > 0)
+                {
+                    var sizeOrDateSort = _sortMode is SortMode.SizeAsc or SortMode.SizeDesc or SortMode.DateModifiedAsc or SortMode.DateModifiedDesc ||
+                        (IsGrouped && _playlist.EffectiveGroupSortMode is SortMode.SizeAsc or SortMode.SizeDesc or SortMode.DateModifiedAsc or SortMode.DateModifiedDesc);
+                    if (sizeOrDateSort)
+                    {
+                        await UiDispatcher.InvokeAsync(_uiDispatch, () => _playlist.ReapplySort()).ConfigureAwait(false);
+                    }
+
+                    await RefreshPlaylistItemsAsync(ct).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                flushGate.Release();
+            }
+        }
+
+        try
+        {
+            var options = new ParallelOptions
+            {
+                CancellationToken = ct,
+                MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 4)
+            };
+
+            await Parallel.ForEachAsync(itemsByFolder, options, async (folder, token) =>
+            {
+                try
+                {
+                    var enumerationOptions = new EnumerationOptions
+                    {
+                        IgnoreInaccessible = true,
+                        RecurseSubdirectories = false,
+                        AttributesToSkip = FileAttributes.Directory
+                    };
+                    var entries = new FileSystemEnumerable<(string FullPath, long Length, DateTime LastWriteUtc)>(
+                        folder.Key,
+                        static (ref FileSystemEntry entry) =>
+                            (entry.ToFullPath(), entry.Length, entry.LastWriteTimeUtc.UtcDateTime),
+                        enumerationOptions);
+
+                    foreach (var entry in entries)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (entry.Length > 0 && folder.Value.TryGetValue(entry.FullPath, out var item))
+                        {
+                            pending.Enqueue((item, entry.Length, entry.LastWriteUtc));
+                        }
+
+                        if (Environment.TickCount64 - Volatile.Read(ref lastFlushTicks) >= 2000)
+                        {
+                            await FlushPendingAsync(force: false).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (ArgumentException) { }
+            }).ConfigureAwait(false);
+
+            await FlushPendingAsync(force: true).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            flushGate.Dispose();
         }
     }
 
@@ -1808,6 +1983,8 @@ public sealed class PlaylistViewModel : ViewModelBase
         {
             roots = [roots[0].Children.Values.Single()];
         }
+
+        synthetic.ComputeTotals();
 
         foreach (var root in SortFolderNodes(roots, snapshot))
         {
