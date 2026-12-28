@@ -363,7 +363,10 @@
                         <TextBlock Grid.Row="1" Text="Output Mode:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                         <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding DubbingOutputModes}" SelectedItem="{Binding DubbingOutputMode, Mode=TwoWay}" Margin="0,4" />
                         <TextBlock Grid.Row="2" Text="Backend:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
-                        <ComboBox Grid.Row="2" Grid.Column="1" ItemsSource="{Binding DubbingBackends}" SelectedItem="{Binding DubbingBackend, Mode=TwoWay}" Margin="0,4" />
+                    <StackPanel Grid.Row="2" Grid.Column="1">
+                        <ComboBox ItemsSource="{Binding DubbingBackends}" SelectedItem="{Binding DubbingBackend, Mode=TwoWay}" Margin="0,4" />
+                        <TextBlock Text="{Binding DubbingBackendHintText}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,2,0,4" />
+                    </StackPanel>
                         <TextBlock Grid.Row="3" Text="Voice:" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />
                         <ComboBox Grid.Row="3" Grid.Column="1" ItemsSource="{Binding DubbingVoices}" DisplayMemberPath="DisplayName" SelectedValuePath="VoiceId" SelectedValue="{Binding DubbingVoiceId, Mode=TwoWay}" Margin="0,4" />
                         <TextBlock Grid.Row="4" Text="Original Audio Ducking (%):" VerticalAlignment="Center" Margin="0,6" Foreground="{StaticResource TextSecondaryBrush}" />

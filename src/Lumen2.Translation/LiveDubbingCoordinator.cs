@@ -603,15 +603,16 @@ public sealed class LiveDubbingCoordinator : IAsyncDisposable
             await _synthesisSlots.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                string path = _cache.GetCachePath(state.CacheKey, _provider.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" ? ".wav" : ".mp3");
+                string path = _cache.GetCachePath(state.CacheKey, _provider.BackendName is "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" or "OpenAiCompat" ? ".wav" : ".mp3");
                 string speechText = settings.TargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
                     ? VietnameseSpeechNormalizer.NormalizeForSpeech(state.Cue.EnglishText)
                     : state.Cue.EnglishText;
                 string voiceId = ResolveVoice(state.Cue, settings);
                 DubbedClip clip = await _provider.SynthesizeAsync(new DubbingOptions(speechText, settings.TargetLanguage, voiceId, settings.BaseRate, settings.ReferenceAudioPath, settings.StylePrompt), path, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
-                _cache.Register(state.CacheKey, path);
-                lock (_gate) state.Clip = clip with { AudioPath = path, FromCache = false };
+                string actualPath = !string.IsNullOrWhiteSpace(clip.AudioPath) ? clip.AudioPath : path;
+                _cache.Register(state.CacheKey, actualPath);
+                lock (_gate) state.Clip = clip with { AudioPath = actualPath, FromCache = false };
             }
             finally { _synthesisSlots.Release(); }
         }

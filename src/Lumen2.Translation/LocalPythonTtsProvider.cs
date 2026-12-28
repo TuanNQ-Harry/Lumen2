@@ -16,6 +16,8 @@ public enum LocalPythonTtsEngine
 /// <summary>Provides local Python-backed TTS while keeping its model loaded for the provider lifetime.</summary>
 public sealed class LocalPythonTtsProvider : IDubbingTtsProvider
 {
+    public static readonly IReadOnlySet<string> ChatterboxSupportedLanguages = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        { "ar", "da", "de", "el", "en", "es", "fi", "fr", "he", "hi", "it", "ja", "ko", "ms", "nl", "no", "pl", "pt", "ru", "sv", "sw", "tr", "zh" };
     private const string ProtocolMarker = "LUMEN2_TTS_JSON:";
     private const int MaxCapturedStderrBytes = 4 * 1024;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -64,6 +66,13 @@ public sealed class LocalPythonTtsProvider : IDubbingTtsProvider
     /// <inheritdoc />
     public bool IsAvailable => File.Exists(PythonExecutablePath) &&
         !string.IsNullOrEmpty(DefaultReferenceAudioPathResolved) && File.Exists(DefaultReferenceAudioPathResolved);
+
+    public static bool SupportsLanguage(LocalPythonTtsEngine engine, string? targetLanguage)
+    {
+        if (engine == LocalPythonTtsEngine.VieNeu) return true;
+        string baseTag = targetLanguage?.Trim().Split('-', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "en";
+        return ChatterboxSupportedLanguages.Contains(baseTag);
+    }
 
     /// <summary>Builds the self-contained persistent Python worker script.</summary>
     internal static string BuildWorkerScript(LocalPythonTtsEngine engine)
@@ -153,6 +162,8 @@ public sealed class LocalPythonTtsProvider : IDubbingTtsProvider
     {
         if (options is null || string.IsNullOrWhiteSpace(options.Text)) throw new ArgumentException("Text is required.", nameof(options));
         if (string.IsNullOrWhiteSpace(outputPath)) throw new ArgumentException("Output path is required.", nameof(outputPath));
+        if (!SupportsLanguage(Engine, options.TargetLanguage))
+            throw new NotSupportedException($"{BackendName} does not support target language '{options.TargetLanguage}'. Use EdgeWs, GeminiTts, or VieNeuLocal for Vietnamese.");
         if (!File.Exists(PythonExecutablePath)) throw new InvalidOperationException($"{BackendName} is unavailable. Missing Python executable: '{PythonExecutablePath}'.");
         if (string.IsNullOrEmpty(DefaultReferenceAudioPathResolved) || !File.Exists(DefaultReferenceAudioPathResolved)) throw new InvalidOperationException($"{BackendName} is unavailable. Missing reference WAV.");
 
@@ -178,7 +189,7 @@ public sealed class LocalPythonTtsProvider : IDubbingTtsProvider
                 while (await _worker!.StandardOutput.ReadLineAsync(token).ConfigureAwait(false) is { } line)
                 {
                     if (!TryParseResponseLine(line, out var ok, out var error, out _)) continue;
-                    if (!ok) throw new InvalidOperationException($"{BackendName} worker failed: {error ?? "unknown error"}");
+                    if (!ok) throw new InvalidOperationException($"{BackendName} worker failed: {AppendLowRamHint(error ?? "unknown error")}");
                     if (!File.Exists(tempPath)) throw new InvalidOperationException($"{BackendName} completed without creating an output WAV file.");
                     File.Move(tempPath, fullOutputPath, true);
                     return new DubbedClip(fullOutputPath, VoxCpm2CliTtsProvider.EstimateWavDuration(fullOutputPath, options.Text), BackendName, BackendName, [], false);
@@ -225,7 +236,7 @@ public sealed class LocalPythonTtsProvider : IDubbingTtsProvider
         {
             if (!TryParseResponseLine(line, out _, out var error, out var ready)) continue;
             if (ready) return;
-            if (!string.IsNullOrWhiteSpace(error)) throw new InvalidOperationException($"{BackendName} worker failed to initialize: {error}{FormatStderr()}");
+            if (!string.IsNullOrWhiteSpace(error)) throw new InvalidOperationException($"{BackendName} worker failed to initialize: {AppendLowRamHint(error)}{FormatStderr()}");
         }
         throw new InvalidOperationException($"{BackendName} worker exited before becoming ready.{FormatStderr()}");
     }
@@ -240,7 +251,11 @@ public sealed class LocalPythonTtsProvider : IDubbingTtsProvider
         }
     }
 
-    private string FormatStderr() => _stderrTail is { Length: > 0 } ? $" stderr: {_stderrTail}" : string.Empty;
+    private string FormatStderr() => _stderrTail is { Length: > 0 } ? $" stderr: {AppendLowRamHint(_stderrTail.ToString())}" : string.Empty;
+
+    private static string AppendLowRamHint(string message) =>
+        message.Contains("BFCArena", StringComparison.OrdinalIgnoreCase) || message.Contains("Failed to allocate", StringComparison.OrdinalIgnoreCase)
+            ? $"{message} (low free RAM — close heavy apps and retry, or use EdgeWs/GeminiTts)" : message;
 
     private async Task StopWorkerAsync()
     {

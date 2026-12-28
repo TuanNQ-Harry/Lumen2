@@ -6,6 +6,17 @@ namespace Lumen2.Tests.Translation;
 
 public sealed class LocalPythonTtsProviderTests
 {
+    [Fact]
+    public async Task ChatterboxRejectsVietnameseBeforeStartingPython()
+    {
+        LocalPythonTtsProvider.SupportsLanguage(LocalPythonTtsEngine.Chatterbox, "vi").Should().BeFalse();
+        LocalPythonTtsProvider.SupportsLanguage(LocalPythonTtsEngine.Chatterbox, "en-US").Should().BeTrue();
+        LocalPythonTtsProvider.SupportsLanguage(LocalPythonTtsEngine.Chatterbox, "pl").Should().BeTrue();
+        LocalPythonTtsProvider.SupportsLanguage(LocalPythonTtsEngine.VieNeu, "vi").Should().BeTrue();
+        var provider = new LocalPythonTtsProvider(LocalPythonTtsEngine.Chatterbox, "missing-python.exe");
+        Func<Task> act = () => provider.SynthesizeAsync(new DubbingOptions("hello", "vi"), "out.wav");
+        await act.Should().ThrowAsync<NotSupportedException>();
+    }
     [Theory]
     [InlineData(LocalPythonTtsEngine.VieNeu, "from vieneu import Vieneu")]
     [InlineData(LocalPythonTtsEngine.Chatterbox, "from chatterbox.mtl_tts import ChatterboxMultilingualTTS")]

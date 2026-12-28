@@ -16,7 +16,11 @@ public partial class SettingsWindow : Window
         InitializeComponent();
         DataContext = viewModel;
         _viewModel.CloseRequested += OnCloseRequested;
-        Closed += (_, _) => _viewModel.CloseRequested -= OnCloseRequested;
+        Closed += (_, _) =>
+        {
+            _viewModel.CloseRequested -= OnCloseRequested;
+            _viewModel.DisposePreviewPlayer();
+        };
     }
 
     private void OnCloseRequested()

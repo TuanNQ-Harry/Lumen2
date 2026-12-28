@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 
@@ -27,6 +28,27 @@ public sealed class OpenAiCompatTtsProvider : IDubbingTtsProvider
 
     public string BackendName => "OpenAiCompat";
     public bool IsAvailable => Uri.TryCreate(_baseUrl, UriKind.Absolute, out _);
+
+    public bool ProbeReachable(TimeSpan? timeout = null)
+    {
+        if (!Uri.TryCreate(_baseUrl, UriKind.Absolute, out Uri? uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)) return false;
+
+        try
+        {
+            using var client = new TcpClient();
+            client.ConnectAsync(uri.Host, uri.Port).Wait(timeout ?? TimeSpan.FromMilliseconds(350));
+            return client.Connected;
+        }
+        catch (Exception ex) when (ex is TimeoutException or SocketException or InvalidOperationException or UriFormatException)
+        {
+            return false;
+        }
+        catch (AggregateException ex) when (ex.InnerExceptions.Any(e => e is SocketException))
+        {
+            return false;
+        }
+    }
 
     internal static string NormalizeBaseUrl(string endpoint)
     {
@@ -60,7 +82,17 @@ public sealed class OpenAiCompatTtsProvider : IDubbingTtsProvider
             Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
         };
         AddAuthorization(request);
-        using HttpResponseMessage response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        HttpResponseMessage response;
+        try
+        {
+            response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.InnerException is SocketException || ex.Message.Contains("connection refused", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"OpenAI-compatible server is not reachable at {_baseUrl}: {ex.Message}", ex);
+        }
+        using (response)
+        {
         if (!response.IsSuccessStatusCode) throw await CreateHttpErrorAsync(response, ct).ConfigureAwait(false);
         byte[] audio = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
         string fullPath = Path.GetFullPath(outputPath);
@@ -73,6 +105,7 @@ public sealed class OpenAiCompatTtsProvider : IDubbingTtsProvider
         }
         finally { try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { } }
         return new DubbedClip(fullPath, AudioDurationProbe.MeasureDuration(fullPath, TimeSpan.Zero), payload["voice"]!.ToString()!, BackendName, [], false);
+        }
     }
 
     public async Task<IReadOnlyList<VoiceInfo>> FetchVoicesAsync(CancellationToken ct = default)

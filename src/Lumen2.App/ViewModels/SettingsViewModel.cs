@@ -108,6 +108,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private readonly Func<string, string, string?, string, CancellationToken, Task<string>> _testLlmFunc;
     private CancellationTokenSource? _downloadCts;
     private CancellationTokenSource? _llmTestCts;
+    private DubAudioPlayer? _previewPlayer;
     private bool _isUpdatingFromConfig;
     private bool _disposed;
 
@@ -296,7 +297,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
 
     public bool DubbingEnabled { get => _dubbingEnabled; set { if (SetField(ref _dubbingEnabled, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingEnabled = value); } }
     public string DubbingOutputMode { get => _dubbingOutputMode; set { if (SetField(ref _dubbingOutputMode, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingOutputMode = value); } }
-    public string DubbingBackend { get => _dubbingBackend; set { if (SetField(ref _dubbingBackend, value)) { RefreshDubbingVoices(); if (!_isUpdatingFromConfig) _configService.Update(c => c.DubbingBackend = value); } } }
+    public string DubbingBackend { get => _dubbingBackend; set { if (SetField(ref _dubbingBackend, value)) { RefreshDubbingVoices(); OnPropertyChanged(nameof(DubbingBackendHintText)); if (!_isUpdatingFromConfig) _configService.Update(c => c.DubbingBackend = value); } } }
     public string DubbingVoiceId { get => _dubbingVoiceId; set { if (SetField(ref _dubbingVoiceId, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVoiceId = _dubbingVoiceId); } }
     public int DubbingDuckLevelPercent { get => _dubbingDuckLevelPercent; set { var v = Math.Clamp(value, 0, 100); if (SetField(ref _dubbingDuckLevelPercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingDuckLevelPercent = v); } }
     public int DubbingVolumePercent { get => _dubbingVolumePercent; set { var v = Math.Clamp(value, 0, 200); if (SetField(ref _dubbingVolumePercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVolumePercent = v); } }
@@ -315,6 +316,18 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     public string DubbingOpenAiCompatApiKey { get => _dubbingOpenAiCompatApiKey; set { if (SetField(ref _dubbingOpenAiCompatApiKey, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingOpenAiCompatApiKey = _dubbingOpenAiCompatApiKey); } }
     public string OpenAiCompatVoicesStatusText { get => _openAiCompatVoicesStatusText; private set => SetField(ref _openAiCompatVoicesStatusText, value); }
     public string TestVoiceStatusText { get => _testVoiceStatusText; private set => SetField(ref _testVoiceStatusText, value); }
+    public string DubbingBackendHintText => DubbingBackend switch
+    {
+        "EdgeWs" => "Fast, reliable neural voice — recommended for live playback.",
+        "GeminiTts" => "Expressive studio voice via Gemini API key; auto-falls back to EdgeWs during HTTP 429 cooldown.",
+        "VieNeuLocal" => "Local Vietnamese CPU cloning. Best for Pre-process; keep >4 GB free RAM.",
+        "VoxCpm2Local" => "Local Vulkan GGUF (~2.5 GB RAM + GPU, reloads per cue). Recommended for Pre-process only, not live playback.",
+        "ChatterboxLocal" => !LocalPythonTtsProvider.SupportsLanguage(LocalPythonTtsEngine.Chatterbox, TranslationTargetLanguage)
+            ? "ChatterboxLocal does not support Vietnamese (vi). Choose EdgeWs, GeminiTts, or VieNeuLocal."
+            : "Local multilingual CPU cloning. Recommended for Pre-process only.",
+        "OpenAiCompat" => "Requires a running Voicebox/OpenAI-compatible server (default http://127.0.0.1:17493/v1). Auto-falls back to EdgeWs if unreachable.",
+        _ => string.Empty
+    };
 
     public ICommand ResetSubVerticalPositionCommand { get; }
 
@@ -707,10 +720,11 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         set
         {
             var normalized = TranslationLanguages.NormalizeTargetLanguage(value);
-            if (SetField(ref _translationTargetLanguage, normalized) && !_isUpdatingFromConfig)
+            if (SetField(ref _translationTargetLanguage, normalized))
             {
                 RefreshDubbingVoices();
-                _configService.Update(cfg => cfg.TranslationTargetLanguage = normalized);
+                OnPropertyChanged(nameof(DubbingBackendHintText));
+                if (!_isUpdatingFromConfig) _configService.Update(cfg => cfg.TranslationTargetLanguage = normalized);
             }
         }
     }
@@ -1086,6 +1100,11 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
                 "ChatterboxLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.Chatterbox),
                 _ => new EdgeWsTtsProvider()
             };
+            if (DubbingBackend == "OpenAiCompat" && provider is OpenAiCompatTtsProvider openAi && !openAi.ProbeReachable(TimeSpan.FromMilliseconds(350)))
+            {
+                TestVoiceStatusText = $"Voice test failed: no server listening at {DubbingOpenAiCompatEndpoint}. Start Voicebox or switch Backend to EdgeWs/GeminiTts.";
+                return;
+            }
             string phrase = string.Equals(TranslationTargetLanguage, "vi", StringComparison.OrdinalIgnoreCase)
                 ? "Xin chào, đây là giọng lồng tiếng trực tiếp."
                 : "Hello, this is a live dubbing preview.";
@@ -1095,16 +1114,24 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
                 string.IsNullOrWhiteSpace(DubbingVoiceId) ? null : DubbingVoiceId,
                 ReferenceAudioPath: string.IsNullOrWhiteSpace(DubbingRefAudioPath) ? null : DubbingRefAudioPath,
                 StylePrompt: string.IsNullOrWhiteSpace(DubbingStylePrompt) ? null : DubbingStylePrompt), path).ConfigureAwait(true);
-            using var player = new DubAudioPlayer();
-            player.Initialize();
-            player.SetAudioProfile(DubbingAudioProfile);
-            player.PlayClip(path, DubbingVolumePercent, 1.0);
+            DisposePreviewPlayer();
+            _previewPlayer = new DubAudioPlayer();
+            _previewPlayer.Initialize();
+            _previewPlayer.SetAudioProfile(DubbingAudioProfile);
+            _previewPlayer.PlayClip(path, DubbingVolumePercent, 1.0);
             TestVoiceStatusText = "Playing voice preview.";
         }
         catch (Exception ex)
         {
             TestVoiceStatusText = $"Voice test failed: {ex.Message}";
         }
+    }
+
+    public void DisposePreviewPlayer()
+    {
+        try { _previewPlayer?.Stop(); } catch { }
+        try { _previewPlayer?.Dispose(); } catch { }
+        _previewPlayer = null;
     }
 
     private async Task ExecuteRefreshOpenAiCompatVoicesAsync()
@@ -1425,5 +1452,6 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         _downloadCts?.Dispose();
         _llmTestCts?.Cancel();
         _llmTestCts?.Dispose();
+        DisposePreviewPlayer();
     }
 }

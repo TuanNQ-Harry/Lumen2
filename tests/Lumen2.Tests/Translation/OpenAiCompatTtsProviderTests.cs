@@ -10,6 +10,16 @@ namespace Lumen2.Tests.Translation;
 public sealed class OpenAiCompatTtsProviderTests
 {
     [Fact]
+    public async Task ProbeReachable_ReturnsFalseForClosedLoopbackPort()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        await using var provider = new OpenAiCompatTtsProvider($"http://127.0.0.1:{port}/v1");
+        provider.ProbeReachable(TimeSpan.FromMilliseconds(350)).Should().BeFalse();
+    }
+    [Fact]
     public async Task PostsExactPayloadWritesAtomicallyAndMeasuresWavDuration()
     {
         var handler = new RecordingHandler((request, _) =>

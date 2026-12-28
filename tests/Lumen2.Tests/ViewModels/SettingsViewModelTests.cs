@@ -398,4 +398,20 @@ public sealed class SettingsViewModelTests
         LlmDialogueTextTranslator.ParseApiKeys(reloaded.TranslationLlmKey)
             .Should().Equal("key-one", "key-two", "key-three");
     }
+
+    [Fact]
+    public void DubbingBackendHintText_TracksBackendAndVietnameseCompatibility()
+    {
+        using var scope = new TempTestScope();
+        using var vm = new SettingsViewModel(new ConfigService(Path.Combine(scope.RootDir, "config.json")), new WhisperModelManager(scope.CreateSubDir("models")));
+        vm.DubbingBackend = "EdgeWs";
+        vm.DubbingBackendHintText.Should().Contain("recommended for live playback");
+        vm.DubbingBackend = "VoxCpm2Local";
+        vm.DubbingBackendHintText.Should().Contain("not live playback");
+        vm.DubbingBackend = "OpenAiCompat";
+        vm.DubbingBackendHintText.Should().Contain("Voicebox");
+        vm.TranslationTargetLanguage = "vi";
+        vm.DubbingBackend = "ChatterboxLocal";
+        vm.DubbingBackendHintText.Should().Contain("does not support Vietnamese");
+    }
 }

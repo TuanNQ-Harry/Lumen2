@@ -3166,6 +3166,22 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             "OpenAiCompat" => new OpenAiCompatTtsProvider(cfg.DubbingOpenAiCompatEndpoint, cfg.DubbingOpenAiCompatModel, cfg.DubbingOpenAiCompatApiKey),
             _ => new EdgeWsTtsProvider()
         };
+        if (cfg.DubbingBackend == "OpenAiCompat" && provider is OpenAiCompatTtsProvider openAi && !openAi.ProbeReachable(TimeSpan.FromMilliseconds(350)))
+        {
+            provider.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            fallbackNote = $"Voicebox / OpenAI-compatible server is not reachable at {cfg.DubbingOpenAiCompatEndpoint}; falling back to EdgeWs.";
+            return new EdgeWsTtsProvider();
+        }
+        if (cfg.DubbingBackend == "ChatterboxLocal" && !LocalPythonTtsProvider.SupportsLanguage(LocalPythonTtsEngine.Chatterbox, TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage)))
+        {
+            provider.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            fallbackNote = $"ChatterboxLocal does not support '{cfg.TranslationTargetLanguage}'; falling back to EdgeWs.";
+            return new EdgeWsTtsProvider();
+        }
+        if (cfg.DubbingBackend == "GeminiTts" && provider.IsAvailable)
+            provider = new ResilientDubbingTtsProvider(provider, new EdgeWsTtsProvider(), msg => StatusText = msg);
+        if (cfg.DubbingBackend == "VoxCpm2Local" && provider.IsAvailable)
+            fallbackNote = "VoxCPM2 loads models per cue (~2.5 GB RAM + GPU); Pre-process is recommended over live playback.";
         if (provider.IsAvailable) return provider;
 
         fallbackNote = provider.BackendName switch
