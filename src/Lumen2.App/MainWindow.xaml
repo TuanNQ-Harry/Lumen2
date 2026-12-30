@@ -15,10 +15,6 @@
         PreviewKeyDown="Window_PreviewKeyDown"
         Closing="Window_Closing">
 
-    <Window.Resources>
-        <conv:HexBrushConverter x:Key="HexBrushConverter" />
-    </Window.Resources>
-
     <Grid>
         <Grid.Resources>
             <conv:SortModeLabelConverter x:Key="SortModeLabelConverter" />
@@ -166,7 +162,7 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition x:Name="SidebarColumn" Width="210" />
                 <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" MinWidth="320" />
+                <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition x:Name="PlaylistColumn" Width="300" />
                 <ColumnDefinition Width="Auto" />
@@ -587,7 +583,6 @@
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                     </Grid.RowDefinitions>
 
@@ -603,12 +598,6 @@
                                         Margin="0,0,4,0"
                                         ToolTip="Copy buffered translated transcript lines"
                                         Command="{Binding CopyTranscriptCommand}" />
-                                  <Button Content="Export Dub"
-                                          FontSize="11"
-                                          Padding="8,3"
-                                          Margin="0,0,4,0"
-                                          ToolTip="Export buffered dubbed audio (.m4a/.wav)"
-                                          Command="{Binding ExportDubbedAudioCommand}" />
                                 <Button Style="{StaticResource IconButtonStyle}"
                                         Content="&#xE711;"
                                         ToolTip="Close Live Transcript (Ctrl+L)"
@@ -623,38 +612,7 @@
                         </DockPanel>
                     </Border>
 
-                    <Border Grid.Row="1"
-                            Padding="8,6"
-                            Background="{StaticResource BgTertiaryBrush}"
-                            BorderBrush="{StaticResource BorderSubtleBrush}"
-                            BorderThickness="0,0,0,1"
-                            Visibility="{Binding IsLiveDubbingEnabled, Converter={StaticResource BoolToVisibilityConverter}}">
-                        <StackPanel>
-                             <DockPanel Margin="0,0,0,5">
-                                  <Button DockPanel.Dock="Right" Content="Pre-dub +5m" FontSize="10.5" Padding="6,2" Command="{Binding PreDubNextFiveMinutesCommand}" />
-                                  <Button DockPanel.Dock="Right" Content="Pre-process" FontSize="10.5" Padding="6,2" Margin="0,0,4,0" Command="{Binding PreprocessFullVideoCommand}" />
-                                 <TextBlock Text="{Binding DubReadinessSummaryText}" FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,6,0" />
-                             </DockPanel>
-                            <DockPanel Margin="0,0,0,5" Visibility="{Binding IsPreprocessingDub, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Button DockPanel.Dock="Right" Content="Cancel" FontSize="10" Padding="5,1" Command="{Binding CancelPreprocessCommand}" />
-                                <TextBlock DockPanel.Dock="Right" Text="{Binding DubPreprocessStatusText}" FontSize="9.5" Foreground="{StaticResource TextSecondaryBrush}" Margin="5,0,0,0" TextTrimming="CharacterEllipsis" />
-                                <ProgressBar Height="6" Minimum="0" Maximum="100" Value="{Binding DubPreprocessProgressPercent, Mode=OneWay}" VerticalAlignment="Center" />
-                            </DockPanel>
-                            <DockPanel LastChildFill="True">
-                                <TextBlock DockPanel.Dock="Left" Text="Dub Vol" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
-                                <TextBlock DockPanel.Dock="Right" Text="{Binding DubbingVolumePercent, StringFormat={}{0}%}" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="6,0,0,0" />
-                                <Slider Minimum="0" Maximum="200" TickFrequency="5" IsSnapToTickEnabled="True" Value="{Binding DubbingVolumePercent, Mode=TwoWay}" VerticalAlignment="Center" />
-                            </DockPanel>
-                            <StackPanel Orientation="Horizontal" Margin="0,5,0,0">
-                                <TextBlock Text="Orig" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
-                                <Button Content="15%" Padding="7,2" Margin="0,0,4,0" Command="{Binding SetDubbingDuckPresetCommand}" CommandParameter="15" />
-                                <Button Content="5%" Padding="7,2" Margin="0,0,4,0" Command="{Binding SetDubbingDuckPresetCommand}" CommandParameter="5" />
-                                <Button Content="Mute" Padding="7,2" Command="{Binding SetDubbingDuckPresetCommand}" CommandParameter="0" />
-                            </StackPanel>
-                        </StackPanel>
-                    </Border>
-
-                    <ListBox Grid.Row="2"
+                    <ListBox Grid.Row="1"
                              Padding="4"
                              ItemsSource="{Binding LiveTranscriptCues}"
                              VirtualizingPanel.IsVirtualizing="True"
@@ -670,28 +628,12 @@
                                         HorizontalContentAlignment="Stretch"
                                         ToolTip="Click to seek video to this subtitle">
                                     <DockPanel LastChildFill="True">
-                                         <TextBlock DockPanel.Dock="Left"
-                                                    Text="{Binding DubStatusGlyph}"
-                                                    Foreground="{Binding DubStatusColorHex}"
-                                                    ToolTip="{Binding DubStatusTooltip}"
-                                                    Margin="0,1,5,0"
-                                                    VerticalAlignment="Top"
-                                                    Visibility="{Binding DataContext.IsLiveDubbingEnabled, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource BoolToVisibilityConverter}}" />
                                         <TextBlock DockPanel.Dock="Left"
                                                    Text="{Binding TimeLabel}"
                                                    Foreground="{StaticResource AccentBrush}"
                                                    FontSize="11"
                                                    Margin="0,1,8,0"
                                                    VerticalAlignment="Top" />
-                                        <Border DockPanel.Dock="Left"
-                                                Background="{StaticResource AccentBrush}"
-                                                CornerRadius="7"
-                                                Padding="5,1"
-                                                Margin="0,0,7,0"
-                                                VerticalAlignment="Top"
-                                                Visibility="{Binding HasSpeakerBadge, Converter={StaticResource BoolToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding SpeakerBadgeLabel}" Foreground="White" FontSize="10" FontWeight="SemiBold" />
-                                        </Border>
                                         <StackPanel>
                                             <TextBlock Text="{Binding Text}"
                                                        Foreground="{StaticResource TextPrimaryBrush}"
@@ -737,32 +679,19 @@
                                MinWidth="46"
                                VerticalAlignment="Center" />
 
-                    <Grid Grid.Column="1">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="4" />
-                        </Grid.RowDefinitions>
-                        <Slider x:Name="SeekSlider"
-                                Grid.Row="0"
-                                Margin="10,0"
-                                Minimum="0"
-                                Maximum="{Binding Playback.Duration, Mode=OneWay}"
-                                Value="{Binding Playback.Position, Mode=TwoWay}"
-                                IsMoveToPointEnabled="True"
-                                SmallChange="5"
-                                LargeChange="30"
-                                PreviewMouseLeftButtonDown="SeekSlider_PreviewMouseLeftButtonDown"
-                                PreviewMouseLeftButtonUp="SeekSlider_PreviewMouseLeftButtonUp"
-                                MouseMove="SeekSlider_MouseMove"
-                                MouseLeave="SeekSlider_MouseLeave" />
-                        <views:DubReadinessTimelineBar Grid.Row="1"
-                                                       Margin="10,-2,10,0"
-                                                       DurationSeconds="{Binding Playback.Duration}"
-                                                       BufferedStartSeconds="{Binding TranslationBufferedStartSeconds}"
-                                                       BufferedEndSeconds="{Binding TranslationBufferedEndSeconds}"
-                                                       Spans="{Binding DubReadinessSpans}"
-                                                       Visibility="{Binding ShowTimelineReadinessBar, Converter={StaticResource BoolToVisibilityConverter}}" />
-                    </Grid>
+                    <Slider x:Name="SeekSlider"
+                            Grid.Column="1"
+                            Margin="10,0"
+                            Minimum="0"
+                            Maximum="{Binding Playback.Duration, Mode=OneWay}"
+                            Value="{Binding Playback.Position, Mode=TwoWay}"
+                            IsMoveToPointEnabled="True"
+                            SmallChange="5"
+                            LargeChange="30"
+                            PreviewMouseLeftButtonDown="SeekSlider_PreviewMouseLeftButtonDown"
+                            PreviewMouseLeftButtonUp="SeekSlider_PreviewMouseLeftButtonUp"
+                            MouseMove="SeekSlider_MouseMove"
+                            MouseLeave="SeekSlider_MouseLeave" />
 
                     <TextBlock Grid.Column="2"
                                Text="{Binding Playback.DurationText}"
@@ -840,54 +769,6 @@
                                 <TextBlock Text="{Binding LiveTranslationButtonLabel}" FontSize="12" VerticalAlignment="Center" />
                             </StackPanel>
                         </ToggleButton>
-
-                         <ToggleButton IsChecked="{Binding IsLiveDubbingEnabled, Mode=OneWay}"
-                                       Command="{Binding ToggleLiveDubbingCommand}"
-                                       IsEnabled="{Binding CanToggleLiveTranslation}"
-                                       ToolTip="Toggle Live Dubbing (TTS voice output)"
-                                       Padding="8,4"
-                                       Margin="0,0,6,0">
-                             <StackPanel Orientation="Horizontal">
-                                 <TextBlock Text="&#xE767;" FontFamily="{StaticResource IconFont}" VerticalAlignment="Center" Margin="0,0,5,0" />
-                                 <TextBlock Text="Dub" FontSize="12" VerticalAlignment="Center" />
-                             </StackPanel>
-                         </ToggleButton>
-                        <Button Content="→VI"
-                                Command="{Binding DubToViCommand}"
-                                IsEnabled="{Binding CanToggleLiveTranslation}"
-                                ToolTip="One-click Live Dubbing to Vietnamese (sets target VI and starts translation + dubbing)"
-                                Padding="7,4"
-                                Margin="0,0,6,0" />
-
-                        <Button Command="{Binding OpenSubDubStudioCommand}"
-                                ToolTip="Open Sub &amp; Dub Studio (Ctrl+Shift+D)"
-                                Padding="8,4"
-                                Margin="0,0,6,0">
-                            <StackPanel Orientation="Horizontal">
-                                <Ellipse Width="8"
-                                         Height="8"
-                                         Margin="0,0,6,0"
-                                         VerticalAlignment="Center"
-                                         Fill="{Binding StudioPillColorHex, Converter={StaticResource HexBrushConverter}}" />
-                                <TextBlock Text="Studio • " FontSize="12" VerticalAlignment="Center" />
-                                <TextBlock Text="{Binding StudioPillText}" FontSize="12" VerticalAlignment="Center" />
-                            </StackPanel>
-                        </Button>
-
-                        <Border Background="{StaticResource BgTertiaryBrush}"
-                                BorderBrush="{StaticResource BorderSubtleBrush}"
-                                BorderThickness="1"
-                                CornerRadius="4"
-                                Padding="7,4"
-                                Margin="0,0,6,0"
-                                Visibility="{Binding IsLiveDubbingEnabled, Converter={StaticResource BoolToVisibilityConverter}}"
-                                ToolTip="{Binding DubbingBadgeTooltip}"
-                                VerticalAlignment="Center">
-                            <TextBlock Text="{Binding DubbingBadgeText}"
-                                       Foreground="{StaticResource TextSecondaryBrush}"
-                                       FontSize="11.5"
-                                       VerticalAlignment="Center" />
-                        </Border>
 
                         <Border Background="{StaticResource BgTertiaryBrush}"
                                 BorderBrush="{StaticResource BorderSubtleBrush}"

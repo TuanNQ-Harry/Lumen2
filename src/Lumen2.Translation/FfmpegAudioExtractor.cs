@@ -239,7 +239,7 @@ public sealed class FfmpegAudioExtractor : IAudioExtractor
     /// <summary>
     /// Locates <c>ffmpeg.exe</c> across the application directory, <c>C:\ffmpeg\bin</c>, local app data, and <c>PATH</c>.
     /// </summary>
-    internal static string? FindFfmpegExecutable()
+    public static string? FindFfmpegExecutable()
     {
         const string executableName = "ffmpeg.exe";
         string[] directCandidates =
@@ -319,7 +319,7 @@ public sealed class FfmpegAudioExtractor : IAudioExtractor
         }
     }
 
-    internal static void TryKillProcessTree(Process process)
+    private static void TryKillProcessTree(Process process)
     {
         try
         {

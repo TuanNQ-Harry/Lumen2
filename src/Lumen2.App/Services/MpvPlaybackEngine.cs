@@ -149,7 +149,7 @@ public interface IMediaPlaybackEngine : ISubtitleOverlayTarget, IDisposable
 }
 
 /// <summary>Production <see cref="IMediaPlaybackEngine"/> delegating directly to <see cref="MpvPlayer"/>.</summary>
-public sealed class MpvPlaybackEngine : IMediaPlaybackEngine, IDuckingVolumeTarget
+public sealed class MpvPlaybackEngine : IMediaPlaybackEngine
 {
     private readonly MpvPlayer _player;
     private int _videoWidth;
@@ -272,10 +272,6 @@ public sealed class MpvPlaybackEngine : IMediaPlaybackEngine, IDuckingVolumeTarg
 
     /// <inheritdoc />
     public void SetVolume(double volume) => _player.SetVolume(volume);
-
-    public double DuckFactor => _player.DuckFactor;
-    public void SetDuckFactor(double factor) => _player.SetDuckFactor(factor);
-    public void ResetDuck() => _player.ResetDuck();
 
     /// <inheritdoc />
     public void SetMute(bool muted)

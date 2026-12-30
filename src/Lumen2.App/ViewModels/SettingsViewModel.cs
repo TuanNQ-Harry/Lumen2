@@ -1,12 +1,10 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
-using System.IO;
 using System.Windows.Input;
 using Lumen2.App.Helpers;
 using Lumen2.Core.Models;
 using Lumen2.Services;
 using Lumen2.Translation;
-using Lumen2.Playback;
 using Microsoft.Win32;
 
 namespace Lumen2.App.ViewModels;
@@ -106,11 +104,8 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private readonly Func<AssociationStatusSummary> _getAssociationStatus;
     private readonly Func<AssociationStatusSummary> _registerDefaultApps;
     private readonly Func<string, string, string?, string, CancellationToken, Task<string>> _testLlmFunc;
-    private readonly Func<PipelineStatusSnapshot>? _pipelineStatusProvider;
-    private readonly Action? _openStudioAction;
     private CancellationTokenSource? _downloadCts;
     private CancellationTokenSource? _llmTestCts;
-    private DubAudioPlayer? _previewPlayer;
     private bool _isUpdatingFromConfig;
     private bool _disposed;
 
@@ -145,27 +140,6 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
     private string _translationLlmModel = string.Empty;
     private string _translationLlmKey = string.Empty;
     private bool _dialogueNormalize;
-    private bool _dubbingEnabled;
-    private string _dubbingOutputMode = "DubbingAndSubtitles";
-    private string _dubbingBackend = "EdgeWs";
-    private string _dubbingVoiceId = string.Empty;
-    private int _dubbingDuckLevelPercent = 15;
-    private int _dubbingVolumePercent = 100;
-    private string _dubbingAudioProfile = "CinemaBroadcast";
-    private double _dubbingMaxSpeed = 1.35;
-    private string _dubbingRefAudioPath = string.Empty;
-    private string _dubbingStylePrompt = string.Empty;
-    private bool _dubbingEnableVocalSeparation = true;
-    private string _dubbingVocalSeparatorPath = string.Empty;
-    private bool _dubbingEnableSpeakerDiarization = true;
-    private bool _dubbingEnablePerSpeakerCloning;
-    private bool _dubbingPreprocessCinemaRewrite = true;
-    private bool _dubbingAutoExtractGlossary = true;
-    private string _dubbingOpenAiCompatEndpoint = OpenAiCompatTtsProvider.DefaultEndpoint;
-    private string _dubbingOpenAiCompatModel = OpenAiCompatTtsProvider.DefaultModel;
-    private string _dubbingOpenAiCompatApiKey = string.Empty;
-    private string _openAiCompatVoicesStatusText = string.Empty;
-    private string _testVoiceStatusText = string.Empty;
     private bool _isDownloading;
     private double _downloadProgress;
     private string _downloadStatusText = string.Empty;
@@ -191,9 +165,7 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         Func<AssociationStatusSummary>? getAssociationStatus = null,
         Func<AssociationStatusSummary>? registerDefaultApps = null,
         OcrModelManager? ocrModelManager = null,
-        Func<string, string, string?, string, CancellationToken, Task<string>>? testLlmFunc = null,
-        Func<PipelineStatusSnapshot>? pipelineStatusProvider = null,
-        Action? openStudioAction = null)
+        Func<string, string, string?, string, CancellationToken, Task<string>>? testLlmFunc = null)
     {
         ArgumentNullException.ThrowIfNull(configService);
         ArgumentNullException.ThrowIfNull(modelManager);
@@ -206,8 +178,6 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         _getAssociationStatus = getAssociationStatus ?? FileAssociationHelper.GetAssociationStatus;
         _registerDefaultApps = registerDefaultApps ?? (() => FileAssociationHelper.RegisterAndOpenDefaultApps());
         _testLlmFunc = testLlmFunc ?? DefaultTestLlmAsync;
-        _pipelineStatusProvider = pipelineStatusProvider;
-        _openStudioAction = openStudioAction;
 
         GpuAdapters.Add("Auto");
         if (gpuService is not null)
@@ -237,9 +207,6 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         DownloadOcrModelCommand = new RelayCommand(ExecuteDownloadOcrModel, () => !IsDownloading);
         CancelDownloadCommand = new RelayCommand(ExecuteCancelDownload, () => IsDownloading);
         TestLlmCommand = new RelayCommand(ExecuteTestLlm, () => !IsTestingLlm);
-        TestVoiceCommand = new RelayCommand(() => _ = ExecuteTestVoiceAsync());
-        RefreshOpenAiCompatVoicesCommand = new RelayCommand(() => _ = ExecuteRefreshOpenAiCompatVoicesAsync());
-        OpenSubDubStudioCommand = new RelayCommand(() => _openStudioAction?.Invoke());
         ResetSubVerticalPositionCommand = new RelayCommand(() => SubVerticalPositionPercent = 0);
         SetDefaultMediaAppCommand = new RelayCommand(ExecuteSetDefaultMediaApp);
         SaveCommand = new RelayCommand(() =>
@@ -294,47 +261,6 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
 
     /// <summary>Sends a lightweight test translation request to the configured LLM endpoint.</summary>
     public ICommand TestLlmCommand { get; }
-    public ICommand TestVoiceCommand { get; }
-    public ICommand RefreshOpenAiCompatVoicesCommand { get; }
-
-    public IReadOnlyList<string> DubbingOutputModes { get; } = ["DubbingAndSubtitles", "DubbingOnly", "SubtitlesOnly"];
-    public IReadOnlyList<string> DubbingBackends { get; } = ["EdgeWs", "VoxCpm2Local", "VieNeuLocal", "ChatterboxLocal", "GeminiTts", "OpenAiCompat"];
-    public IReadOnlyList<string> DubbingAudioProfiles { get; } = ["CinemaBroadcast", "CleanLoud", "Raw"];
-    public ObservableCollection<VoiceInfo> DubbingVoices { get; } = [];
-
-    public bool DubbingEnabled { get => _dubbingEnabled; set { if (SetField(ref _dubbingEnabled, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingEnabled = value); } }
-    public string DubbingOutputMode { get => _dubbingOutputMode; set { if (SetField(ref _dubbingOutputMode, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingOutputMode = value); } }
-    public string DubbingBackend { get => _dubbingBackend; set { if (SetField(ref _dubbingBackend, value)) { RefreshDubbingVoices(); OnPropertyChanged(nameof(DubbingBackendHintText)); if (!_isUpdatingFromConfig) _configService.Update(c => c.DubbingBackend = value); } } }
-    public string DubbingVoiceId { get => _dubbingVoiceId; set { if (SetField(ref _dubbingVoiceId, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVoiceId = _dubbingVoiceId); } }
-    public int DubbingDuckLevelPercent { get => _dubbingDuckLevelPercent; set { var v = Math.Clamp(value, 0, 100); if (SetField(ref _dubbingDuckLevelPercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingDuckLevelPercent = v); } }
-    public int DubbingVolumePercent { get => _dubbingVolumePercent; set { var v = Math.Clamp(value, 0, 200); if (SetField(ref _dubbingVolumePercent, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVolumePercent = v); } }
-    public string DubbingAudioProfile { get => _dubbingAudioProfile; set { var v = value is "CinemaBroadcast" or "CleanLoud" or "Raw" ? value : "CinemaBroadcast"; if (SetField(ref _dubbingAudioProfile, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingAudioProfile = v); } }
-    public double DubbingMaxSpeed { get => _dubbingMaxSpeed; set { var v = double.IsFinite(value) ? Math.Clamp(value, 1.0, 2.0) : 1.35; if (SetField(ref _dubbingMaxSpeed, v) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingMaxSpeed = v); } }
-    public string DubbingRefAudioPath { get => _dubbingRefAudioPath; set { if (SetField(ref _dubbingRefAudioPath, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingRefAudioPath = _dubbingRefAudioPath); } }
-    public string DubbingStylePrompt { get => _dubbingStylePrompt; set { if (SetField(ref _dubbingStylePrompt, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingStylePrompt = _dubbingStylePrompt); } }
-    public bool DubbingEnableVocalSeparation { get => _dubbingEnableVocalSeparation; set { if (SetField(ref _dubbingEnableVocalSeparation, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingEnableVocalSeparation = value); } }
-    public string DubbingVocalSeparatorPath { get => _dubbingVocalSeparatorPath; set { if (SetField(ref _dubbingVocalSeparatorPath, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingVocalSeparatorPath = _dubbingVocalSeparatorPath); } }
-    public bool DubbingEnableSpeakerDiarization { get => _dubbingEnableSpeakerDiarization; set { if (SetField(ref _dubbingEnableSpeakerDiarization, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingEnableSpeakerDiarization = value); } }
-    public bool DubbingEnablePerSpeakerCloning { get => _dubbingEnablePerSpeakerCloning; set { if (SetField(ref _dubbingEnablePerSpeakerCloning, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingEnablePerSpeakerCloning = value); } }
-    public bool DubbingPreprocessCinemaRewrite { get => _dubbingPreprocessCinemaRewrite; set { if (SetField(ref _dubbingPreprocessCinemaRewrite, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingPreprocessCinemaRewrite = value); } }
-    public bool DubbingAutoExtractGlossary { get => _dubbingAutoExtractGlossary; set { if (SetField(ref _dubbingAutoExtractGlossary, value) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingAutoExtractGlossary = value); } }
-    public string DubbingOpenAiCompatEndpoint { get => _dubbingOpenAiCompatEndpoint; set { if (SetField(ref _dubbingOpenAiCompatEndpoint, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingOpenAiCompatEndpoint = _dubbingOpenAiCompatEndpoint); } }
-    public string DubbingOpenAiCompatModel { get => _dubbingOpenAiCompatModel; set { if (SetField(ref _dubbingOpenAiCompatModel, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingOpenAiCompatModel = _dubbingOpenAiCompatModel); } }
-    public string DubbingOpenAiCompatApiKey { get => _dubbingOpenAiCompatApiKey; set { if (SetField(ref _dubbingOpenAiCompatApiKey, value ?? string.Empty) && !_isUpdatingFromConfig) _configService.Update(c => c.DubbingOpenAiCompatApiKey = _dubbingOpenAiCompatApiKey); } }
-    public string OpenAiCompatVoicesStatusText { get => _openAiCompatVoicesStatusText; private set => SetField(ref _openAiCompatVoicesStatusText, value); }
-    public string TestVoiceStatusText { get => _testVoiceStatusText; private set => SetField(ref _testVoiceStatusText, value); }
-    public string DubbingBackendHintText => DubbingBackend switch
-    {
-        "EdgeWs" => "Fast, reliable neural voice — recommended for live playback.",
-        "GeminiTts" => "Expressive studio voice via Gemini API key; auto-falls back to EdgeWs during HTTP 429 cooldown.",
-        "VieNeuLocal" => "Local Vietnamese CPU cloning. Best for Pre-process; keep >4 GB free RAM.",
-        "VoxCpm2Local" => "Local Vulkan GGUF (~2.5 GB RAM + GPU, reloads per cue). Recommended for Pre-process only, not live playback.",
-        "ChatterboxLocal" => !LocalPythonTtsProvider.SupportsLanguage(LocalPythonTtsEngine.Chatterbox, TranslationTargetLanguage)
-            ? "ChatterboxLocal does not support Vietnamese (vi). Choose EdgeWs, GeminiTts, or VieNeuLocal."
-            : "Local multilingual CPU cloning. Recommended for Pre-process only.",
-        "OpenAiCompat" => "Requires a running Voicebox/OpenAI-compatible server (default http://127.0.0.1:17493/v1). Auto-falls back to EdgeWs if unreachable.",
-        _ => string.Empty
-    };
 
     public ICommand ResetSubVerticalPositionCommand { get; }
 
@@ -343,23 +269,6 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
 
     /// <summary>Saves settings and requests dialog closure.</summary>
     public ICommand SaveCommand { get; }
-
-    /// <summary>Opens the shared non-modal Sub &amp; Dub Studio surface.</summary>
-    public ICommand OpenSubDubStudioCommand { get; }
-
-    /// <summary>Compact live summary of the shared Sub &amp; Dub Studio pipeline.</summary>
-    public string SubDubSummaryText => _pipelineStatusProvider?.Invoke().CompactSummary ?? "OFF";
-
-    /// <summary>ARGB color for the shared Sub &amp; Dub Studio status indicator.</summary>
-    public string SubDubSummaryHealthColorHex => HealthColor(_pipelineStatusProvider?.Invoke().OverallHealth ?? PipelineCardHealth.Off);
-
-    private static string HealthColor(PipelineCardHealth health) => health switch
-    {
-        PipelineCardHealth.Ok => "#FF22C55E",
-        PipelineCardHealth.Fallback => "#FFF59E0B",
-        PipelineCardHealth.Error => "#FFEF4444",
-        _ => "#FF64748B"
-    };
 
     /// <summary>Human-readable summary of HKCU file association coverage.</summary>
     public string DefaultAppStatusText
@@ -744,11 +653,9 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         set
         {
             var normalized = TranslationLanguages.NormalizeTargetLanguage(value);
-            if (SetField(ref _translationTargetLanguage, normalized))
+            if (SetField(ref _translationTargetLanguage, normalized) && !_isUpdatingFromConfig)
             {
-                RefreshDubbingVoices();
-                OnPropertyChanged(nameof(DubbingBackendHintText));
-                if (!_isUpdatingFromConfig) _configService.Update(cfg => cfg.TranslationTargetLanguage = normalized);
+                _configService.Update(cfg => cfg.TranslationTargetLanguage = normalized);
             }
         }
     }
@@ -1097,82 +1004,6 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         return $"{translator.BackendName}{keySlot} -> \"{line}\"";
     }
 
-    private void RefreshDubbingVoices()
-    {
-        var selected = DubbingVoiceId;
-        DubbingVoices.Clear();
-        DubbingVoices.Add(new VoiceInfo(string.Empty, "Auto (Language Default)", TranslationTargetLanguage, string.Empty));
-        foreach (var voice in VoiceCatalog.GetVoicesForBackendAndLanguage(DubbingBackend, TranslationTargetLanguage))
-            DubbingVoices.Add(voice);
-        if (!string.IsNullOrWhiteSpace(selected) && DubbingVoices.All(v => !string.Equals(v.VoiceId, selected, StringComparison.OrdinalIgnoreCase)))
-            DubbingVoiceId = string.Empty;
-        OnPropertyChanged(nameof(DubbingVoices));
-    }
-
-    private async Task ExecuteTestVoiceAsync()
-    {
-        TestVoiceStatusText = "Synthesizing voice preview...";
-        string path = Path.Combine(Path.GetTempPath(), "Lumen2", $"dubbing-preview-{Guid.NewGuid():N}.{(DubbingBackend is "EdgeWs" ? "mp3" : "wav")}");
-        try
-        {
-            await using IDubbingTtsProvider provider = DubbingBackend switch
-            {
-                "GeminiTts" => new GeminiTtsProvider(TranslationLlmKey, TranslationLlmEndpoint),
-                "OpenAiCompat" => new OpenAiCompatTtsProvider(DubbingOpenAiCompatEndpoint, DubbingOpenAiCompatModel, DubbingOpenAiCompatApiKey),
-                "VoxCpm2Local" => new VoxCpm2CliTtsProvider(),
-                "VieNeuLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.VieNeu),
-                "ChatterboxLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.Chatterbox),
-                _ => new EdgeWsTtsProvider()
-            };
-            if (DubbingBackend == "OpenAiCompat" && provider is OpenAiCompatTtsProvider openAi && !openAi.ProbeReachable(TimeSpan.FromMilliseconds(350)))
-            {
-                TestVoiceStatusText = $"Voice test failed: no server listening at {DubbingOpenAiCompatEndpoint}. Start Voicebox or switch Backend to EdgeWs/GeminiTts.";
-                return;
-            }
-            string phrase = string.Equals(TranslationTargetLanguage, "vi", StringComparison.OrdinalIgnoreCase)
-                ? "Xin chào, đây là giọng lồng tiếng trực tiếp."
-                : "Hello, this is a live dubbing preview.";
-            await provider.SynthesizeAsync(new DubbingOptions(
-                phrase,
-                TranslationTargetLanguage,
-                string.IsNullOrWhiteSpace(DubbingVoiceId) ? null : DubbingVoiceId,
-                ReferenceAudioPath: string.IsNullOrWhiteSpace(DubbingRefAudioPath) ? null : DubbingRefAudioPath,
-                StylePrompt: string.IsNullOrWhiteSpace(DubbingStylePrompt) ? null : DubbingStylePrompt), path).ConfigureAwait(true);
-            DisposePreviewPlayer();
-            _previewPlayer = new DubAudioPlayer();
-            _previewPlayer.Initialize();
-            _previewPlayer.SetAudioProfile(DubbingAudioProfile);
-            _previewPlayer.PlayClip(path, DubbingVolumePercent, 1.0);
-            TestVoiceStatusText = "Playing voice preview.";
-        }
-        catch (Exception ex)
-        {
-            TestVoiceStatusText = $"Voice test failed: {ex.Message}";
-        }
-    }
-
-    public void DisposePreviewPlayer()
-    {
-        try { _previewPlayer?.Stop(); } catch { }
-        try { _previewPlayer?.Dispose(); } catch { }
-        _previewPlayer = null;
-    }
-
-    private async Task ExecuteRefreshOpenAiCompatVoicesAsync()
-    {
-        OpenAiCompatVoicesStatusText = "Refreshing voices...";
-        try
-        {
-            await using var provider = new OpenAiCompatTtsProvider(DubbingOpenAiCompatEndpoint, DubbingOpenAiCompatModel, DubbingOpenAiCompatApiKey);
-            var voices = await provider.FetchVoicesAsync().ConfigureAwait(true);
-            DubbingVoices.Clear();
-            DubbingVoices.Add(new VoiceInfo(string.Empty, "Auto (Language Default)", TranslationTargetLanguage, string.Empty));
-            foreach (var voice in voices) DubbingVoices.Add(voice);
-            OpenAiCompatVoicesStatusText = $"Loaded {voices.Count} voice{(voices.Count == 1 ? string.Empty : "s")}.";
-        }
-        catch (Exception ex) { OpenAiCompatVoicesStatusText = $"Voice refresh failed: {ex.Message}"; }
-    }
-
     internal async Task DownloadOcrModelsAsync()
     {
         if (IsDownloading)
@@ -1343,25 +1174,6 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             cfg.TranslationLlmModel = TranslationLlmModel;
             cfg.TranslationLlmKey = TranslationLlmKey;
             cfg.DialogueNormalize = DialogueNormalize;
-            cfg.DubbingEnabled = DubbingEnabled;
-            cfg.DubbingOutputMode = DubbingOutputMode;
-            cfg.DubbingBackend = DubbingBackend;
-            cfg.DubbingVoiceId = DubbingVoiceId;
-            cfg.DubbingDuckLevelPercent = DubbingDuckLevelPercent;
-            cfg.DubbingVolumePercent = DubbingVolumePercent;
-            cfg.DubbingAudioProfile = DubbingAudioProfile;
-            cfg.DubbingMaxSpeed = DubbingMaxSpeed;
-            cfg.DubbingRefAudioPath = DubbingRefAudioPath;
-            cfg.DubbingStylePrompt = DubbingStylePrompt;
-            cfg.DubbingEnableVocalSeparation = DubbingEnableVocalSeparation;
-            cfg.DubbingVocalSeparatorPath = DubbingVocalSeparatorPath;
-            cfg.DubbingEnableSpeakerDiarization = DubbingEnableSpeakerDiarization;
-            cfg.DubbingEnablePerSpeakerCloning = DubbingEnablePerSpeakerCloning;
-            cfg.DubbingPreprocessCinemaRewrite = DubbingPreprocessCinemaRewrite;
-            cfg.DubbingAutoExtractGlossary = DubbingAutoExtractGlossary;
-            cfg.DubbingOpenAiCompatEndpoint = DubbingOpenAiCompatEndpoint;
-            cfg.DubbingOpenAiCompatModel = DubbingOpenAiCompatModel;
-            cfg.DubbingOpenAiCompatApiKey = DubbingOpenAiCompatApiKey;
             cfg.FavoriteFolders ??= new string?[AppConfig.FavoriteSlotCount];
             for (var i = 0; i < AppConfig.FavoriteSlotCount && i < FavoriteSlots.Count; i++)
             {
@@ -1411,26 +1223,6 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
             TranslationLlmModel = snapshot.TranslationLlmModel ?? string.Empty;
             TranslationLlmKey = snapshot.TranslationLlmKey ?? string.Empty;
             DialogueNormalize = snapshot.DialogueNormalize;
-            DubbingEnabled = snapshot.DubbingEnabled;
-            DubbingOutputMode = snapshot.DubbingOutputMode;
-            DubbingBackend = snapshot.DubbingBackend;
-            DubbingVoiceId = snapshot.DubbingVoiceId ?? string.Empty;
-            DubbingDuckLevelPercent = snapshot.DubbingDuckLevelPercent;
-            DubbingVolumePercent = snapshot.DubbingVolumePercent;
-            DubbingAudioProfile = snapshot.DubbingAudioProfile;
-            DubbingMaxSpeed = snapshot.DubbingMaxSpeed;
-            DubbingRefAudioPath = snapshot.DubbingRefAudioPath ?? string.Empty;
-            DubbingStylePrompt = snapshot.DubbingStylePrompt ?? string.Empty;
-            DubbingEnableVocalSeparation = snapshot.DubbingEnableVocalSeparation;
-            DubbingVocalSeparatorPath = snapshot.DubbingVocalSeparatorPath ?? string.Empty;
-            DubbingEnableSpeakerDiarization = snapshot.DubbingEnableSpeakerDiarization;
-            DubbingEnablePerSpeakerCloning = snapshot.DubbingEnablePerSpeakerCloning;
-            DubbingPreprocessCinemaRewrite = snapshot.DubbingPreprocessCinemaRewrite;
-            DubbingAutoExtractGlossary = snapshot.DubbingAutoExtractGlossary;
-            DubbingOpenAiCompatEndpoint = snapshot.DubbingOpenAiCompatEndpoint ?? OpenAiCompatTtsProvider.DefaultEndpoint;
-            DubbingOpenAiCompatModel = snapshot.DubbingOpenAiCompatModel ?? OpenAiCompatTtsProvider.DefaultModel;
-            DubbingOpenAiCompatApiKey = snapshot.DubbingOpenAiCompatApiKey ?? string.Empty;
-            RefreshDubbingVoices();
 
             for (var i = 0; i < AppConfig.FavoriteSlotCount && i < FavoriteSlots.Count; i++)
             {
@@ -1476,6 +1268,5 @@ public sealed class SettingsViewModel : ViewModelBase, IDisposable
         _downloadCts?.Dispose();
         _llmTestCts?.Cancel();
         _llmTestCts?.Dispose();
-        DisposePreviewPlayer();
     }
 }

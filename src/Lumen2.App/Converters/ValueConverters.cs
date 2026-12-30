@@ -8,27 +8,6 @@ using Lumen2.App.ViewModels;
 
 namespace Lumen2.App.Converters;
 
-/// <summary>Converts ARGB/RGB hex strings exposed by view models into WPF brushes.</summary>
-public sealed class HexBrushConverter : IValueConverter
-{
-    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
-    {
-        try
-        {
-            var color = (Color)ColorConverter.ConvertFromString(value?.ToString() ?? string.Empty)!;
-            var brush = new SolidColorBrush(color);
-            brush.Freeze();
-            return brush;
-        }
-        catch (FormatException)
-        {
-            return Brushes.Transparent;
-        }
-    }
-
-    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => Binding.DoNothing;
-}
-
 public sealed class SortModeLabelConverter : IValueConverter
 {
     public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture) =>

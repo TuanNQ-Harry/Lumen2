@@ -49,9 +49,6 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
     [GeneratedRegex(@"(?:(?:联系|加|进)?(?:微信号?|QQ群?|Q群|电报|Telegram|TG|VX)\s*[:：]?\s*[@A-Za-z0-9_-]{4,})", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
     private static partial Regex PromoContactRegex();
 
-    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:TG|Telegram|VX|WX|QQ)\s*[:：]?\s*@?[A-Za-z0-9_.-]{3,}", RegexOptions.Compiled | RegexOptions.IgnoreCase)]
-    private static partial Regex SocialHandleRegex();
-
     private readonly IVideoSubtitleFrameExtractor _frameExtractor;
     private readonly Func<VideoSubtitleFrame, CancellationToken, IReadOnlyList<OcrDetectedBlock>> _recognizeFrameBlocks;
     private readonly WatermarkPersistenceTracker _watermarkTracker = new();
@@ -266,7 +263,6 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
                 var winner = activeVotes.Values
                     .OrderByDescending(static v => v.Count)
                     .ThenByDescending(static v => v.Score / v.Count)
-                    .ThenByDescending(static v => OcrTextQualityScore(v.Text))
                     .ThenByDescending(static v => v.Text.Length)
                     .First();
                 if (!string.Equals(winner.Text, activeText, StringComparison.Ordinal))
@@ -292,151 +288,8 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         }
 
         cues.Add(new TranslatedCue(activeStart, activeLast + frameInterval, activeText, activeText));
-        return MergeNearDuplicateOcrCues(cues);
+        return cues;
     }
-
-    private static IReadOnlyList<TranslatedCue> MergeNearDuplicateOcrCues(IReadOnlyList<TranslatedCue> input)
-    {
-        var merged = new List<TranslatedCue>();
-        TranslatedCue[] ordered = input.OrderBy(static c => c.Start).ToArray();
-        for (int cueIndex = 0; cueIndex < ordered.Length; cueIndex++)
-        {
-            TranslatedCue cue = ordered[cueIndex];
-            if (cue.Duration < TimeSpan.FromSeconds(0.6) && IsGarbageTransitionText(cue.EnglishText) &&
-                !((cueIndex > 0 && AreNearDuplicateOcrText(cue.EnglishText, ordered[cueIndex - 1].EnglishText)) ||
-                  (cueIndex + 1 < ordered.Length && AreNearDuplicateOcrText(cue.EnglishText, ordered[cueIndex + 1].EnglishText))) &&
-                ((cueIndex > 0 && cue.Start - ordered[cueIndex - 1].End <= TimeSpan.FromSeconds(1.5)) ||
-                 (cueIndex + 1 < ordered.Length && ordered[cueIndex + 1].Start - cue.End <= TimeSpan.FromSeconds(1.5))))
-            {
-                continue;
-            }
-            int match = -1;
-            for (int i = merged.Count - 1; i >= 0; i--)
-            {
-                TranslatedCue prior = merged[i];
-                if (cue.Start - prior.End > TimeSpan.FromSeconds(2.0)) break;
-                if (AreNearDuplicateOcrText(prior.EnglishText, cue.EnglishText))
-                {
-                    match = i;
-                    break;
-                }
-            }
-
-            if (match < 0)
-            {
-                merged.Add(cue);
-                continue;
-            }
-
-            TranslatedCue existing = merged[match];
-            string winner = PreferCleanerOcrText(existing.EnglishText, cue.EnglishText);
-            merged[match] = existing with
-            {
-                Start = existing.Start < cue.Start ? existing.Start : cue.Start,
-                End = existing.End > cue.End ? existing.End : cue.End,
-                EnglishText = winner,
-                RawChineseText = winner
-            };
-        }
-
-        return merged;
-    }
-
-    private static bool AreNearDuplicateOcrText(string first, string second)
-    {
-        string a = StripPunctuationAndSpaces(first);
-        string b = StripPunctuationAndSpaces(second);
-        if (a.Length == 0 || b.Length == 0) return false;
-        if (string.Equals(a, b, StringComparison.Ordinal)) return true;
-        string shorterText = a.Length <= b.Length ? a : b;
-        string longerText = a.Length <= b.Length ? b : a;
-        if (shorterText.Length >= 8 && longerText.Contains(shorterText, StringComparison.Ordinal)) return true;
-        int maxLen = Math.Max(a.Length, b.Length);
-        if (1.0 - (double)LevenshteinDistance(a, b) / maxLen >= 0.70) return true;
-
-        HashSet<string> firstTokens = TokenSet(first);
-        HashSet<string> secondTokens = TokenSet(second);
-        if (firstTokens.Count == 0 || secondTokens.Count == 0) return false;
-
-        HashSet<string> smaller = firstTokens.Count <= secondTokens.Count ? firstTokens : secondTokens;
-        HashSet<string> larger = ReferenceEquals(smaller, firstTokens) ? secondTokens : firstTokens;
-        var matchedLargerTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        int matchedCount = 0;
-        foreach (string token in smaller.OrderByDescending(static token => token.Length))
-        {
-            string? match = larger
-                .Where(candidate => !matchedLargerTokens.Contains(candidate))
-                .OrderByDescending(candidate => string.Equals(token, candidate, StringComparison.OrdinalIgnoreCase))
-                .ThenByDescending(candidate => 1.0 - (double)LevenshteinDistance(token, candidate) /
-                    Math.Max(token.Length, candidate.Length))
-                .FirstOrDefault(candidate => TokensRoughlyMatch(token, candidate));
-            if (match is null) continue;
-            matchedLargerTokens.Add(match);
-            matchedCount++;
-        }
-
-        double fuzzyJaccard = (double)matchedCount / (firstTokens.Count + secondTokens.Count - matchedCount);
-        double containment = (double)matchedCount / Math.Min(firstTokens.Count, secondTokens.Count);
-        return fuzzyJaccard >= 0.50 ||
-            (Math.Min(firstTokens.Count, secondTokens.Count) >= 3 && containment >= 0.60);
-    }
-
-    private static bool TokensRoughlyMatch(string a, string b)
-    {
-        if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase)) return true;
-
-        string shorter = a.Length <= b.Length ? a : b;
-        string longer = a.Length <= b.Length ? b : a;
-        if (shorter.Length >= 4 && longer.Contains(shorter, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        if (shorter.Length >= 5 &&
-            (double)shorter.Length / longer.Length >= 0.70 &&
-            IsSubsequence(shorter, longer))
-        {
-            return true;
-        }
-
-        return a.Length >= 5 && b.Length >= 5 &&
-            1.0 - (double)LevenshteinDistance(a, b) / Math.Max(a.Length, b.Length) >= 0.60;
-    }
-
-    private static bool IsSubsequence(string shorter, string longer)
-    {
-        int shorterIndex = 0;
-        foreach (char character in longer)
-        {
-            if (shorterIndex < shorter.Length &&
-                char.ToLowerInvariant(character) == char.ToLowerInvariant(shorter[shorterIndex]))
-            {
-                shorterIndex++;
-            }
-        }
-
-        return shorterIndex == shorter.Length;
-    }
-
-    private static string PreferCleanerOcrText(string first, string second)
-    {
-        bool firstGarbage = IsGarbageTransitionText(first);
-        bool secondGarbage = IsGarbageTransitionText(second);
-        if (firstGarbage != secondGarbage) return firstGarbage ? second : first;
-        double Score(string text) => OcrTextQualityScore(text);
-        return Score(second) > Score(first) ? second : first;
-    }
-
-    private static double OcrTextQualityScore(string text) =>
-        TokenSet(text).Count + text.Count(char.IsLetter) * 0.01 - GarbagePenalty(text) * 3.0;
-
-    private static bool IsGarbageTransitionText(string text) => GarbagePenalty(text) >= 0.16;
-
-    private static HashSet<string> TokenSet(string text) =>
-        text.Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
-            .Select(static token => new string(token.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant())
-            .Where(static token => token.Length > 0)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     internal static string AssembleSubtitleTextFromBlocks(IEnumerable<(float TopY, string Text, float Score)> blocks)
     {
@@ -453,7 +306,7 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             return (string.Empty, 0f);
         }
 
-        var kept = new List<OcrDetectedBlock>(blocks.Count);
+        var kept = new List<(float TopY, float CenterX, string Text, float Score)>(blocks.Count);
         foreach (OcrDetectedBlock block in blocks)
         {
             if (string.IsNullOrWhiteSpace(block.Text))
@@ -467,7 +320,7 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
                 continue;
             }
 
-            kept.Add(block with { Text = clean });
+            kept.Add((block.TopY, block.CenterX, clean, block.Score));
         }
 
         if (kept.Count == 0)
@@ -475,57 +328,37 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             return (string.Empty, 0f);
         }
 
-        var lines = new List<(float CenterY, float Height, List<OcrDetectedBlock> Blocks)>();
+        var lines = new List<(float Top, float Bottom, List<(float TopY, float CenterX, string Text, float Score)> Blocks)>();
         foreach (var block in kept)
         {
             int lineIndex = lines.FindIndex(line =>
-                Math.Abs(block.CenterY - line.CenterY) <=
-                0.55f * Math.Min(Math.Max(0.001f, block.Height), Math.Max(0.001f, line.Height)));
+            {
+                float overlap = Math.Min(line.Bottom, block.TopY + 0.08f) - Math.Max(line.Top, block.TopY - 0.08f);
+                return overlap > 0f;
+            });
             if (lineIndex < 0)
             {
-                lines.Add((block.CenterY, block.Height, [block]));
+                lines.Add((block.TopY, block.TopY, [block]));
             }
             else
             {
                 var line = lines[lineIndex];
-                // RapidOCR can emit a full word and a noisy substring at the same location.
-                // Retain the cleaner representative instead of joining both into one cue.
-                int duplicateIndex = line.Blocks.FindIndex(existing =>
-                {
-                    string existingNorm = NormalizedTokenText(existing.Text);
-                    string blockNorm = NormalizedTokenText(block.Text);
-                    return Math.Abs(existing.CenterY - block.CenterY) <= 0.55f * Math.Min(existing.Height, block.Height) &&
-                        Math.Max(existing.LeftX, block.LeftX) <= Math.Min(existing.RightX, block.RightX) &&
-                        existingNorm.Length > 0 && blockNorm.Length > 0 &&
-                        (existingNorm.Contains(blockNorm, StringComparison.Ordinal) ||
-                         blockNorm.Contains(existingNorm, StringComparison.Ordinal));
-                });
-                if (duplicateIndex >= 0)
-                {
-                    OcrDetectedBlock existing = line.Blocks[duplicateIndex];
-                    line.Blocks[duplicateIndex] = ScoreOcrRepresentative(existing, block);
-                }
-                else
-                {
-                    line.Blocks.Add(block);
-                }
-                line.CenterY = line.Blocks.Average(static b => b.CenterY);
-                line.Height = line.Blocks.Average(static b => Math.Max(0.001f, b.Height));
+                line.Blocks.Add(block);
+                line.Top = Math.Min(line.Top, block.TopY);
+                line.Bottom = Math.Max(line.Bottom, block.TopY);
                 lines[lineIndex] = line;
             }
         }
 
-        lines.Sort(static (a, b) => a.CenterY.CompareTo(b.CenterY));
+        lines.Sort(static (a, b) => a.Top.CompareTo(b.Top));
         var sb = new StringBuilder();
         float scoreSum = 0f;
         int keptCount = 0;
         foreach (var line in lines)
         {
-            line.Blocks.Sort(static (a, b) => a.LeftX.CompareTo(b.LeftX));
-            foreach (OcrDetectedBlock block in line.Blocks)
+            line.Blocks.Sort(static (a, b) => a.CenterX.CompareTo(b.CenterX));
+            foreach ((_, _, string text, float score) in line.Blocks)
             {
-                string text = block.Text;
-                float score = block.Score;
                 if (sb.Length > 0)
                 {
                     char prevLast = sb[^1];
@@ -546,25 +379,6 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         return (sb.ToString().Trim(), keptCount > 0 ? scoreSum / keptCount : 0f);
     }
 
-    private static OcrDetectedBlock ScoreOcrRepresentative(OcrDetectedBlock first, OcrDetectedBlock second)
-    {
-        double FirstScore(OcrDetectedBlock block) => block.Score + 0.02 * Math.Min(1.0, block.Text.Length / 24.0) - GarbagePenalty(block.Text);
-        return FirstScore(second) > FirstScore(first) ? second : first;
-    }
-
-    private static double GarbagePenalty(string text)
-    {
-        int clusters = Regex.Matches(text, "[bcdfghjklmnpqrstvwxyz]{4,}", RegexOptions.IgnoreCase).Count;
-        int smearTokens = text.Normalize().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
-            .Count(token => token.Length >= 10 &&
-                Regex.IsMatch(token, "[bcdfghjklmnpqrstvwxyz]{4,}", RegexOptions.IgnoreCase) &&
-                Regex.Matches(token, "([a-z])\\1", RegexOptions.IgnoreCase).Count >= 2);
-        return clusters * 0.08 + smearTokens * 0.12;
-    }
-
-    private static string NormalizedTokenText(string text) =>
-        string.Concat(text.Normalize().Where(char.IsLetterOrDigit)).ToLowerInvariant();
-
     internal static bool IsLikelyWatermarkText(string text)
     {
         if (string.IsNullOrWhiteSpace(text))
@@ -576,8 +390,7 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         if (ExplicitUrlRegex().IsMatch(trimmed) ||
             HighRiskDomainRegex().IsMatch(trimmed) ||
             PromoPhraseRegex().IsMatch(trimmed) ||
-            PromoContactRegex().IsMatch(trimmed) ||
-            SocialHandleRegex().IsMatch(trimmed))
+            PromoContactRegex().IsMatch(trimmed))
         {
             return true;
         }
@@ -592,24 +405,6 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         bool hostHasDigit = generalDomain.Groups["host"].Value.Any(char.IsDigit);
         int wordCount = trimmed.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries).Length;
         return hasEastAsian || hostHasDigit || wordCount <= 2;
-    }
-
-    /// <summary>Returns true when short identical OCR text persists at one spatial location.</summary>
-    internal static bool IsPersistentRepeatedText(
-        IReadOnlyList<(TimeSpan Timestamp, float CenterY, float CenterX, string Text)> samples)
-    {
-        if (samples is null || samples.Count < 4) return false;
-        foreach (var group in samples.Where(s => !string.IsNullOrWhiteSpace(s.Text))
-                     .GroupBy(s => StripPunctuationAndSpaces(s.Text), StringComparer.OrdinalIgnoreCase))
-        {
-            if (group.Key.Length is 0 or > 64 || group.Count() < 4) continue;
-            var items = group.ToArray();
-            bool fixedPosition = items.Max(s => s.CenterY) - items.Min(s => s.CenterY) <= 0.08f &&
-                                 items.Max(s => s.CenterX) - items.Min(s => s.CenterX) <= 0.16f;
-            bool spansTenSeconds = items.Max(s => s.Timestamp) - items.Min(s => s.Timestamp) >= TimeSpan.FromSeconds(10);
-            if (fixedPosition && (spansTenSeconds || items.Length >= 4)) return true;
-        }
-        return false;
     }
 
     internal static bool IsEdgeOrCornerPinned(
@@ -727,7 +522,7 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             TimeSpan timestamp,
             IReadOnlyList<OcrDetectedBlock> rawBlocks)
         {
-            if (_candidates.Count > 0 && timestamp - _candidates.Max(static c => c.MaxTimestamp) > TimeSpan.FromSeconds(30))
+            if (_candidates.Count > 0 && timestamp - _candidates.Max(static c => c.MaxTimestamp) > TimeSpan.FromSeconds(1.8))
             {
                 _candidates.Clear();
                 _suppressed.Clear();
@@ -773,11 +568,6 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
                 if (timestamp < entry.MinTimestamp) entry.MinTimestamp = timestamp;
                 if (timestamp > entry.MaxTimestamp) entry.MaxTimestamp = timestamp;
                 entry.EvaluatedSightings++;
-                if (StripPunctuationAndSpaces(entry.Text).Length <= 64 &&
-                    string.Equals(StripPunctuationAndSpaces(entry.Text), StripPunctuationAndSpaces(block.Text), StringComparison.OrdinalIgnoreCase))
-                {
-                    entry.ExactSightings++;
-                }
                 if (isEdgePinned)
                 {
                     entry.EdgePinnedSightings++;
@@ -887,10 +677,6 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         private static bool ShouldPromoteCandidate(CandidateEntry entry)
         {
             TimeSpan span = entry.MaxTimestamp - entry.MinTimestamp;
-            if (entry.ExactSightings >= 4 && (span >= TimeSpan.FromSeconds(10) || entry.EdgePinnedSightings > 0))
-            {
-                return true;
-            }
             if (entry.EvaluatedSightings >= 10 && span >= CenteredPersistenceDuration)
             {
                 return true;
@@ -971,7 +757,6 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
             public TimeSpan MaxTimestamp { get; set; } = timestamp;
             public int EvaluatedSightings { get; set; }
             public int EdgePinnedSightings { get; set; }
-            public int ExactSightings { get; set; }
             public HashSet<string> CoOccurringOtherTexts { get; } = new(StringComparer.OrdinalIgnoreCase);
         }
 
@@ -1004,16 +789,7 @@ public sealed partial class HardsubOcrTranslator : IOcrChunkExtractor
         }
 
         int dist = LevenshteinDistance(a, b);
-        if (1.0 - ((double)dist / maxLen) >= 0.70) return true;
-        HashSet<string> firstTokens = TokenSet(first);
-        HashSet<string> secondTokens = TokenSet(second);
-        if (firstTokens.Count == 0 || secondTokens.Count == 0) return false;
-        int intersection = firstTokens.Intersect(secondTokens, StringComparer.OrdinalIgnoreCase).Count();
-        double union = firstTokens.Union(secondTokens, StringComparer.OrdinalIgnoreCase).Count();
-        if (intersection / union >= 0.55) return true;
-        HashSet<string> shorter = firstTokens.Count <= secondTokens.Count ? firstTokens : secondTokens;
-        HashSet<string> longer = ReferenceEquals(shorter, firstTokens) ? secondTokens : firstTokens;
-        return shorter.Count >= 3 && (double)shorter.Count(longer.Contains) / shorter.Count >= 0.75;
+        return 1.0 - ((double)dist / maxLen) >= 0.84;
     }
 
     private static bool IsTransientOcrArtifact(string text, float score)

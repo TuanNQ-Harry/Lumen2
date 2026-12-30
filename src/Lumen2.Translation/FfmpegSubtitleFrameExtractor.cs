@@ -34,9 +34,7 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
         TimeSpan start,
         TimeSpan duration,
         double fps = DefaultSampleFps,
-        bool useHardwareDecode = true,
-        double subtitleCropTopFraction = 0.62,
-        double subtitleCropHeightFraction = 0.34)
+        bool useHardwareDecode = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mediaPath);
         ArgumentOutOfRangeException.ThrowIfLessThan(start, TimeSpan.Zero);
@@ -46,11 +44,9 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
             throw new ArgumentOutOfRangeException(nameof(fps), "FPS must be positive and finite.");
         }
 
-        subtitleCropTopFraction = Math.Clamp(subtitleCropTopFraction, 0.0, 0.98);
-        subtitleCropHeightFraction = Math.Clamp(subtitleCropHeightFraction, 0.02, 1.0 - subtitleCropTopFraction);
         string vf = string.Create(
             CultureInfo.InvariantCulture,
-            $"fps={fps:0.###},crop=iw:ih*{subtitleCropHeightFraction:0.###}:0:ih*{subtitleCropTopFraction:0.###},scale=w={TargetFrameWidth}:h={TargetFrameHeight}:force_original_aspect_ratio=decrease,pad={TargetFrameWidth}:{TargetFrameHeight}:(ow-iw)/2:(oh-ih)/2");
+            $"fps={fps:0.###},crop=iw:ih*0.34:0:ih*0.62,scale=w={TargetFrameWidth}:h={TargetFrameHeight}:force_original_aspect_ratio=decrease,pad={TargetFrameWidth}:{TargetFrameHeight}:(ow-iw)/2:(oh-ih)/2");
 
         var args = new List<string>(22)
         {
@@ -81,62 +77,6 @@ public sealed class FfmpegSubtitleFrameExtractor : IVideoSubtitleFrameExtractor
         args.Add("pipe:1");
 
         return args;
-    }
-
-    /// <summary>Selects a subtitle crop band from sampled vertical text-energy scores.</summary>
-    internal static (double TopFraction, double HeightFraction) SelectSubtitleCropBand(
-        IReadOnlyList<(double YFraction, double Score)> bandScores,
-        double defaultTop = 0.62,
-        double defaultHeight = 0.34)
-    {
-        if (bandScores is null || bandScores.Count == 0) return (defaultTop, defaultHeight);
-        (double y, double score) best = bandScores
-            .Where(s => double.IsFinite(s.YFraction) && double.IsFinite(s.Score) && s.YFraction is >= 0.40 and <= 0.98)
-            .OrderByDescending(s => s.Score)
-            .FirstOrDefault();
-        if (best.score < 0.12) return (defaultTop, defaultHeight);
-        double height = Math.Clamp(defaultHeight, 0.18, 0.45);
-        double top = Math.Clamp(best.y - height * 0.28, 0.40, 1.0 - height);
-        return (top, height);
-    }
-
-    /// <summary>Probes a few frames and returns an adaptive subtitle band, falling back safely on probe errors.</summary>
-    internal async Task<(double TopFraction, double HeightFraction)> DetectSubtitleBandAsync(
-        string mediaPath, TimeSpan duration, CancellationToken ct = default)
-    {
-        const double defaultTop = 0.62;
-        const double defaultHeight = 0.34;
-        try
-        {
-            if (duration <= TimeSpan.Zero) return (defaultTop, defaultHeight);
-            int sampleCount = Math.Clamp((int)Math.Ceiling(duration.TotalSeconds / 20.0), 3, 5);
-            var scores = new List<(double YFraction, double Score)>();
-            for (int i = 0; i < sampleCount; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                TimeSpan at = TimeSpan.FromTicks(duration.Ticks * (i + 1) / (sampleCount + 1));
-                IReadOnlyList<VideoSubtitleFrame> frames = await ExtractFramesAsync(mediaPath, at, TimeSpan.FromMilliseconds(250), 1.0, ct).ConfigureAwait(false);
-                foreach (VideoSubtitleFrame frame in frames)
-                {
-                    for (int y = 0; y < frame.Height; y += Math.Max(1, frame.Height / 12))
-                    {
-                        double energy = 0;
-                        int count = 0;
-                        for (int x = 1; x < frame.Width; x += Math.Max(1, frame.Width / 64))
-                        {
-                            int p = (y * frame.Width + x) * 4;
-                            int prior = p - 4;
-                            energy += Math.Abs(frame.BgraPixels[p] - frame.BgraPixels[prior]) + Math.Abs(frame.BgraPixels[p + 1] - frame.BgraPixels[prior + 1]);
-                            count++;
-                        }
-                        scores.Add((defaultTop + (y / (double)Math.Max(1, frame.Height)) * defaultHeight, count == 0 ? 0 : energy / (count * 510.0)));
-                    }
-                }
-            }
-            return SelectSubtitleCropBand(scores, defaultTop, defaultHeight);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch { return (defaultTop, defaultHeight); }
     }
 
     /// <inheritdoc />

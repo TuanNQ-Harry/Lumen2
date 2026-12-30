@@ -106,7 +106,7 @@
                                 <Grid Height="3" VerticalAlignment="Bottom"
                                       Visibility="{Binding WatchProgress, Converter={StaticResource NonZeroToVisibleConverter}}">
                                     <Border Background="#66000000" />
-                                    <ProgressBar Minimum="0" Maximum="1" Value="{Binding WatchProgress, Mode=OneWay}" Height="3" />
+                                    <ProgressBar Minimum="0" Maximum="1" Value="{Binding WatchProgress}" Height="3" />
                                 </Grid>
                             </Grid>
 

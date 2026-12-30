@@ -154,13 +154,6 @@ public sealed class ConfigService
             clone.GpuAdapter = "Auto";
         }
 
-        clone.StudioWindowWidth = double.IsFinite(clone.StudioWindowWidth) && clone.StudioWindowWidth >= 640
-            ? clone.StudioWindowWidth
-            : 980;
-        clone.StudioWindowHeight = double.IsFinite(clone.StudioWindowHeight) && clone.StudioWindowHeight >= 480
-            ? clone.StudioWindowHeight
-            : 700;
-
         if (string.IsNullOrWhiteSpace(clone.TranslationModel))
         {
             clone.TranslationModel = TranslationModelOption.DefaultModelFileName;
@@ -176,46 +169,6 @@ public sealed class ConfigService
         clone.TranslationLlmEndpoint = clone.TranslationLlmEndpoint?.Trim() ?? string.Empty;
         clone.TranslationLlmModel = clone.TranslationLlmModel?.Trim() ?? string.Empty;
         clone.TranslationLlmKey = clone.TranslationLlmKey?.Trim() ?? string.Empty;
-
-        clone.DubbingOutputMode = clone.DubbingOutputMode is "SubtitlesOnly" or "DubbingOnly" or "DubbingAndSubtitles"
-            ? clone.DubbingOutputMode : "DubbingAndSubtitles";
-        clone.DubbingBackend = clone.DubbingBackend is "EdgeWs" or "VoxCpm2Local" or "VieNeuLocal" or "ChatterboxLocal" or "GeminiTts" or "OpenAiCompat"
-            ? clone.DubbingBackend : "EdgeWs";
-        clone.DubbingVoiceId = clone.DubbingVoiceId?.Trim() ?? string.Empty;
-        clone.DubbingDuckLevelPercent = Math.Clamp(clone.DubbingDuckLevelPercent, 0, 100);
-        clone.DubbingVolumePercent = Math.Clamp(clone.DubbingVolumePercent, 0, 200);
-        clone.DubbingAudioProfile = clone.DubbingAudioProfile is "CinemaBroadcast" or "CleanLoud" or "Raw"
-            ? clone.DubbingAudioProfile : "CinemaBroadcast";
-        clone.DubbingMaxSpeed = double.IsFinite(clone.DubbingMaxSpeed) ? Math.Clamp(clone.DubbingMaxSpeed, 1.0, 2.0) : 1.35;
-        clone.DubbingRefAudioPath = clone.DubbingRefAudioPath?.Trim() ?? string.Empty;
-        clone.DubbingStylePrompt = clone.DubbingStylePrompt?.Trim() ?? string.Empty;
-        clone.DubbingVocalSeparatorPath = clone.DubbingVocalSeparatorPath?.Trim() ?? string.Empty;
-        clone.DubbingOpenAiCompatEndpoint = string.IsNullOrWhiteSpace(clone.DubbingOpenAiCompatEndpoint)
-            ? "http://127.0.0.1:17493/v1" : clone.DubbingOpenAiCompatEndpoint.Trim();
-        clone.DubbingOpenAiCompatModel = string.IsNullOrWhiteSpace(clone.DubbingOpenAiCompatModel)
-            ? "tts-1" : clone.DubbingOpenAiCompatModel.Trim();
-        clone.DubbingOpenAiCompatApiKey = clone.DubbingOpenAiCompatApiKey?.Trim() ?? string.Empty;
-
-        if (clone.SubDubPresets is null || clone.SubDubPresets.Count == 0)
-        {
-            clone.SubDubPresets = SubDubPresetCatalog.CreateDefaultPresets().ToList();
-        }
-        else
-        {
-            var normalizedPresets = new List<SubDubPreset>();
-            foreach (var preset in clone.SubDubPresets)
-            {
-                if (preset is null)
-                {
-                    continue;
-                }
-
-                SubDubPresetCatalog.NormalizePreset(preset);
-                normalizedPresets.Add(preset);
-            }
-
-            clone.SubDubPresets = normalizedPresets;
-        }
 
         return clone;
     }

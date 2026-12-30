@@ -653,17 +653,16 @@ public sealed class WhisperLiveTranslationSessionFactory : ILiveTranslationSessi
             GlossaryPrompt = config.TranslationGlossaryPrompt
         };
 
-    internal static ITextTranslator CreateSecondaryTranslator(Core.Models.AppConfig config)
+    private ITextTranslator CreateSecondaryTranslator(Core.Models.AppConfig config)
     {
-        var httpClient = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         LlmDialogueTextTranslator? llm = !string.IsNullOrWhiteSpace(config.TranslationLlmEndpoint)
             ? new LlmDialogueTextTranslator(
                 config.TranslationLlmEndpoint,
                 config.TranslationLlmModel,
                 config.TranslationLlmKey,
-                httpClient)
+                _sharedHttpClient)
             : null;
-        var web = new WebNeuralTextTranslator(httpClient);
+        var web = new WebNeuralTextTranslator(_sharedHttpClient);
         return new SmartResilientTextTranslator(config.TranslationSecondaryBackend, llm, web);
     }
 

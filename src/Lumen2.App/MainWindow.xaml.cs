@@ -38,7 +38,6 @@ public partial class MainWindow : Window
     private double _savedSidebarWidth = 210;
     private double _savedPlaylistWidth = 300;
     private Window? _floatingFullscreenBar;
-    private SubDubStudioWindow? _studioWindow;
     private System.Windows.Threading.DispatcherTimer? _fullscreenHideTimer;
     private DateTime _lastPreviewUtc = DateTime.MinValue;
     private bool _windowCleanedUp;
@@ -217,13 +216,11 @@ public partial class MainWindow : Window
         _vm.MiniPlayerChanged += ApplyMiniPlayerState;
         _vm.PropertyChanged += OnMainViewModelPropertyChanged;
         _vm.SettingsRequested += OpenSettingsDialog;
-        _vm.SubDubStudioRequested += OpenSubDubStudioWindow;
         _vm.ShortcutsRequested += OpenShortcutsDialog;
         _vm.LoadPlaylistRequested += OpenLoadPlaylistDialog;
         _vm.SavePlaylistRequested += OpenSavePlaylistDialog;
         _vm.MediaInfoRequested += OpenMediaInfoDialog;
         _vm.OpenUrlRequested += OpenUrlDialog;
-        _vm.RequestMuxDubbedVideo += OnRequestMuxDubbedVideo;
 
         _fullscreenHideTimer = new System.Windows.Threading.DispatcherTimer(
             TimeSpan.FromSeconds(2.5),
@@ -646,62 +643,11 @@ public partial class MainWindow : Window
         Margin = new Thickness(0, 0, 2, 0)
     };
 
-    private void OnRequestMuxDubbedVideo(string suggestedFileName)
-    {
-        var dialog = new Microsoft.Win32.SaveFileDialog
-        {
-            Title = "Save Dubbed Video",
-            Filter = "Matroska Video (*.mkv)|*.mkv|MP4 Video (*.mp4)|*.mp4",
-            FileName = suggestedFileName
-        };
-        if (dialog.ShowDialog() == true) _ = _vm.MuxDubbedVideoToFileAsync(dialog.FileName);
-    }
-
     private void OpenSettingsDialog()
     {
-        SettingsWindow? window = null;
-        using var settingsVm = new SettingsViewModel(
-            _vm.ConfigService,
-            _modelManager,
-            _gpuService,
-            pipelineStatusProvider: () => _vm.PipelineStatus,
-            openStudioAction: () =>
-            {
-                if (window is not null)
-                {
-                    window.DialogResult = true;
-                }
-
-                Dispatcher.BeginInvoke(new Action(OpenSubDubStudioWindow));
-            });
-        window = new SettingsWindow(settingsVm) { Owner = this };
+        using var settingsVm = new SettingsViewModel(_vm.ConfigService, _modelManager, _gpuService);
+        var window = new SettingsWindow(settingsVm) { Owner = this };
         window.ShowDialog();
-    }
-
-    private void OpenSubDubStudioWindow()
-    {
-        if (_studioWindow is { IsVisible: true } existing)
-        {
-            if (existing.WindowState == WindowState.Minimized)
-            {
-                existing.WindowState = WindowState.Normal;
-            }
-
-            existing.Activate();
-            return;
-        }
-
-        var studioViewModel = new SubDubStudioViewModel(_vm.ConfigService, _vm, _modelManager);
-        var studioWindow = new SubDubStudioWindow(studioViewModel, path => _ = _vm.MuxDubbedVideoToFileAsync(path)) { Owner = this };
-        _studioWindow = studioWindow;
-        studioWindow.Closed += (_, _) =>
-        {
-            if (ReferenceEquals(_studioWindow, studioWindow))
-            {
-                _studioWindow = null;
-            }
-        };
-        studioWindow.Show();
     }
 
     private void OpenShortcutsDialog()
@@ -931,9 +877,6 @@ public partial class MainWindow : Window
         }
 
         _windowCleanedUp = true;
-        _vm.SubDubStudioRequested -= OpenSubDubStudioWindow;
-        _studioWindow?.Close();
-        _studioWindow = null;
         RestoreCursor();
         _fullscreenHideTimer?.Stop();
         _fullscreenHideTimer = null;
@@ -1059,9 +1002,7 @@ public partial class MainWindow : Window
         var targetSeconds = ratio * duration;
 
         SeekPreviewPopup.HorizontalOffset = Math.Clamp(pos.X - 96, 0, Math.Max(0, SeekSlider.ActualWidth - 192));
-        SeekPreviewTimeText.Text = _vm.ShowTimelineReadinessBar
-            ? $"{DisplayFormatHelper.FormatDuration(targetSeconds)} • {_vm.DescribeTimelineReadinessAt(targetSeconds)}"
-            : DisplayFormatHelper.FormatDuration(targetSeconds);
+        SeekPreviewTimeText.Text = DisplayFormatHelper.FormatDuration(targetSeconds);
         SeekPreviewPopup.IsOpen = true;
 
         var now = DateTime.UtcNow;

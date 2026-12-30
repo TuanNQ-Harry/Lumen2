@@ -10,7 +10,7 @@ namespace Lumen2.Playback;
 /// Managed wrapper for <c>libmpv-2.dll</c> lifecycle, playback control, typed property observation,
 /// and native ASS <c>osd-overlay</c> rendering.
 /// </summary>
-public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
+public sealed class MpvPlayer : IDisposable
 {
     private const ulong ObserveIdPause = 1;
     private const ulong ObserveIdTimePos = 2;
@@ -28,7 +28,6 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
     private readonly object _lifecycleLock = new();
     private readonly object _callLock = new();
     private readonly object _teardownLock = new();
-    private readonly object _volumeLock = new();
 
     private IntPtr _mpvHandle;
     private IntPtr _pendingDestroyHandle;
@@ -39,9 +38,6 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
     private int _activeCalls;
     private int _lastEofReached;
     private int _eofEmittedForCurrentFile;
-    private double _baseVolume = 100.0;
-    private double _duckFactor = 1.0;
-    private double? _pendingVolumeEcho;
 
     /// <summary>Raised when mpv finishes reading headers and starts decoding a media file.</summary>
     public event Action? FileLoaded;
@@ -88,9 +84,6 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
 
     /// <summary>Raw <c>mpv_handle*</c> pointer, or <see cref="IntPtr.Zero"/> when uninitialized or disposed.</summary>
     public IntPtr Handle => Volatile.Read(ref _mpvHandle);
-
-    /// <summary>Gets the temporary ducking multiplier applied to the base volume.</summary>
-    public double DuckFactor { get { lock (_volumeLock) return _duckFactor; } }
 
     /// <summary>
     /// Initializes the underlying libmpv instance, configures options, observes key properties,
@@ -260,65 +253,27 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
     public void SetVolume(double volume)
     {
         ValidateFinite(volume, nameof(volume));
-        double effective;
-        lock (_volumeLock)
-        {
-            _baseVolume = Math.Clamp(volume, 0.0, 150.0);
-            effective = EffectiveVolumeUnsafe();
-            _pendingVolumeEcho = _duckFactor >= 0.999 && Volatile.Read(ref _mpvHandle) != IntPtr.Zero
-                ? effective
-                : null;
-        }
-
-        SetPropertyWithLease("volume", FormatDouble(effective));
+        double clamped = Math.Clamp(volume, 0.0, 150.0);
+        SetPropertyWithLease("volume", FormatDouble(clamped));
     }
 
     /// <summary>Adjusts current volume by <paramref name="delta"/>.</summary>
     public void AdjustVolume(double delta)
     {
         ValidateFinite(delta, nameof(delta));
-        double effective;
-        lock (_volumeLock)
-        {
-            _baseVolume = Math.Clamp(_baseVolume + delta, 0.0, 150.0);
-            effective = EffectiveVolumeUnsafe();
-            _pendingVolumeEcho = _duckFactor >= 0.999 && Volatile.Read(ref _mpvHandle) != IntPtr.Zero
-                ? effective
-                : null;
-        }
-
-        SetPropertyWithLease("volume", FormatDouble(effective));
-    }
-
-    /// <summary>Applies a temporary ducking multiplier without changing the user's base volume.</summary>
-    public void SetDuckFactor(double factor)
-    {
-        ValidateFinite(factor, nameof(factor));
-        double effective;
-        lock (_volumeLock)
-        {
-            _duckFactor = Math.Clamp(factor, 0.0, 1.0);
-            if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _mpvHandle) == IntPtr.Zero)
-            {
-                return;
-            }
-
-            effective = EffectiveVolumeUnsafe();
-            _pendingVolumeEcho = _duckFactor >= 0.999 ? effective : null;
-        }
-
+        IntPtr handle = AcquireHandleOrThrow();
         try
         {
-            SetPropertyWithLease("volume", FormatDouble(effective));
+            int err = MpvNative.mpv_get_property(handle, "volume", MpvNative.MPV_FORMAT_DOUBLE, out double current);
+            double currentVolume = err >= 0 && double.IsFinite(current) ? current : 100.0;
+            double clamped = Math.Clamp(currentVolume + delta, 0.0, 150.0);
+            SetPropertyCore(handle, "volume", FormatDouble(clamped));
         }
-        catch (ObjectDisposedException)
+        finally
         {
-            // Dispose may race with the lease acquisition; the requested volume is no longer relevant.
+            ReleaseHandle();
         }
     }
-
-    /// <summary>Restores the temporary ducking multiplier to 1.0.</summary>
-    public void ResetDuck() => SetDuckFactor(1.0);
 
     /// <summary>Sets playback speed clamped to <c>[0.25, 4.0]</c> using invariant formatting.</summary>
     public void SetSpeed(double speed)
@@ -488,58 +443,6 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
     /// <summary>Selects a specific audio track by 1-based libmpv <c>aid</c>, or disables audio when <paramref name="trackId"/> &lt;= 0.</summary>
     public void SelectAudioTrack(long trackId) =>
         SetPropertyWithLease("aid", trackId <= 0 ? "no" : trackId.ToString(CultureInfo.InvariantCulture));
-
-    public long GetCurrentAudioTrackId() => GetPropertyLong("aid") ?? 0;
-
-    public bool TryAddAndSelectExternalAudioTrack(string audioPath, out long addedTrackId)
-    {
-        addedTrackId = 0;
-        if (!IsInitialized || string.IsNullOrWhiteSpace(audioPath) || !File.Exists(audioPath)) return false;
-        const string title = "Dub BGM (Instrumental)";
-        long original = 0;
-        long? added = null;
-        bool attached = false;
-        try
-        {
-            original = GetCurrentAudioTrackId();
-            var before = GetMediaTracks().Where(t => t.Type == "audio").Select(t => t.Id).ToHashSet();
-            if (!TryCommandArray(out _, "audio-add", audioPath, "select", title)) return false;
-            attached = true;
-            long selected = GetCurrentAudioTrackId();
-            added = selected > 0 && selected != original && !before.Contains(selected)
-                ? selected
-                : GetMediaTracks().FirstOrDefault(t => t.Type == "audio" && t.Title == title && !before.Contains(t.Id))?.Id;
-            if (added is not > 0) return false;
-            if (selected != added)
-            {
-                SelectAudioTrack(added.Value);
-                if (GetCurrentAudioTrackId() != added) return false;
-            }
-            addedTrackId = added.Value;
-            return true;
-        }
-        catch (Exception) { return false; }
-        finally
-        {
-            if (attached && addedTrackId == 0) RemoveExternalAudioAndRestore(added, original);
-        }
-    }
-
-    public void RemoveExternalAudioAndRestore(long? addedTrackId, long restoreAid)
-    {
-        if (!IsInitialized) return;
-        try
-        {
-            if (restoreAid > 0) SelectAudioTrack(restoreAid);
-            else SetPropertyWithLease("aid", "auto");
-        }
-        catch (Exception) { /* The handle can close during shutdown. */ }
-        if (addedTrackId is > 0)
-        {
-            try { TryCommandArray(out _, "audio-remove", addedTrackId.Value.ToString(CultureInfo.InvariantCulture)); }
-            catch (Exception) { /* Best effort during shutdown. */ }
-        }
-    }
 
     /// <summary>Selects a specific subtitle track by 1-based libmpv <c>sid</c>, or disables subtitles when <paramref name="trackId"/> &lt;= 0.</summary>
     public void SelectSubtitleTrack(long trackId) =>
@@ -1223,8 +1126,6 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
     private static void SetPropertyCore(IntPtr handle, string name, string value) =>
         MpvNative.mpv_set_property_string(handle, name, value);
 
-    private double EffectiveVolumeUnsafe() => Math.Clamp(_baseVolume * _duckFactor, 0.0, 150.0);
-
     private static void StopCore(IntPtr handle)
     {
         MpvNative.mpv_command_string(handle, "stop");
@@ -1353,26 +1254,6 @@ public sealed class MpvPlayer : IDisposable, IDuckingVolumeTarget
             case ObserveIdVolume:
                 if (prop.Format == MpvNative.MPV_FORMAT_DOUBLE && TryReadDouble(prop.Data, out double volume))
                 {
-                    lock (_volumeLock)
-                    {
-                        if (_duckFactor < 0.999)
-                        {
-                            break;
-                        }
-
-                        if (_pendingVolumeEcho is { } expected)
-                        {
-                            if (Math.Abs(volume - expected) > 0.01)
-                            {
-                                break;
-                            }
-
-                            _pendingVolumeEcho = null;
-                        }
-
-                        _baseVolume = Math.Clamp(volume, 0.0, 150.0);
-                    }
-
                     InvokeSafely(VolumeChanged, volume);
                 }
 

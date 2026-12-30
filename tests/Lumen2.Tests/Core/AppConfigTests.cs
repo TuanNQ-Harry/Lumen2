@@ -29,11 +29,6 @@ public sealed class AppConfigTests
         config.WindowHeight.Should().Be(720);
         config.FolderTreeWidth.Should().Be(200);
         config.PlaylistWidth.Should().Be(300);
-        double.IsNaN(config.StudioWindowLeft).Should().BeTrue();
-        double.IsNaN(config.StudioWindowTop).Should().BeTrue();
-        config.StudioWindowWidth.Should().Be(980);
-        config.StudioWindowHeight.Should().Be(700);
-        config.SubDubPresets.Should().BeEmpty();
 
         config.TranslationModel.Should().Be("ggml-medium-q5_0.bin");
         config.TranslationUseVulkan.Should().BeTrue();
@@ -59,14 +54,6 @@ public sealed class AppConfigTests
         config.TranslationLlmEndpoint.Should().BeEmpty();
         config.TranslationLlmModel.Should().BeEmpty();
         config.TranslationLlmKey.Should().BeEmpty();
-        config.DubbingEnableVocalSeparation.Should().BeTrue();
-        config.DubbingVocalSeparatorPath.Should().BeEmpty();
-        config.DubbingUseSeparatedBgmInPlayer.Should().BeTrue();
-        config.DubbingEnableSpeakerDiarization.Should().BeTrue();
-        config.DubbingEnablePerSpeakerCloning.Should().BeFalse();
-        config.DubbingOpenAiCompatEndpoint.Should().Be("http://127.0.0.1:17493/v1");
-        config.DubbingOpenAiCompatModel.Should().Be("tts-1");
-        config.DubbingOpenAiCompatApiKey.Should().BeEmpty();
     }
 
     [Fact]
@@ -105,10 +92,6 @@ public sealed class AppConfigTests
             nameof(AppConfig.WindowHeight),
             nameof(AppConfig.FolderTreeWidth),
             nameof(AppConfig.PlaylistWidth),
-            nameof(AppConfig.StudioWindowLeft),
-            nameof(AppConfig.StudioWindowTop),
-            nameof(AppConfig.StudioWindowWidth),
-            nameof(AppConfig.StudioWindowHeight),
             nameof(AppConfig.PlaylistShuffle),
             nameof(AppConfig.PlaylistRepeatMode),
             nameof(AppConfig.PlaylistGroupByFolder),
@@ -131,28 +114,7 @@ public sealed class AppConfigTests
             nameof(AppConfig.TranslationLlmEndpoint),
             nameof(AppConfig.TranslationLlmModel),
             nameof(AppConfig.TranslationLlmKey),
-            nameof(AppConfig.TranslationShowBilingualOverlay),
-            nameof(AppConfig.DubbingEnabled),
-            nameof(AppConfig.DubbingOutputMode),
-            nameof(AppConfig.DubbingBackend),
-            nameof(AppConfig.DubbingVoiceId),
-            nameof(AppConfig.DubbingDuckLevelPercent),
-            nameof(AppConfig.DubbingVolumePercent),
-            nameof(AppConfig.DubbingMaxSpeed),
-            nameof(AppConfig.DubbingAudioProfile),
-            nameof(AppConfig.DubbingRefAudioPath),
-            nameof(AppConfig.DubbingStylePrompt),
-            nameof(AppConfig.DubbingPreprocessCinemaRewrite),
-            nameof(AppConfig.DubbingAutoExtractGlossary),
-            nameof(AppConfig.DubbingEnableVocalSeparation),
-            nameof(AppConfig.DubbingVocalSeparatorPath),
-            nameof(AppConfig.DubbingUseSeparatedBgmInPlayer),
-            nameof(AppConfig.DubbingEnableSpeakerDiarization),
-            nameof(AppConfig.DubbingEnablePerSpeakerCloning),
-            nameof(AppConfig.DubbingOpenAiCompatEndpoint),
-            nameof(AppConfig.DubbingOpenAiCompatModel),
-            nameof(AppConfig.DubbingOpenAiCompatApiKey),
-            nameof(AppConfig.SubDubPresets)
+            nameof(AppConfig.TranslationShowBilingualOverlay)
         });
     }
 
@@ -179,26 +141,7 @@ public sealed class AppConfigTests
             PlaylistRepeatMode = 2,
             PlaylistGroupByFolder = true,
             DialogueNormalize = true,
-            FavoriteFolders = new string?[] { @"D:\Fav1", @"D:\Fav2" },
-            DubbingEnableVocalSeparation = false,
-            DubbingVocalSeparatorPath = @" C:\tools\UVR_CLI.exe ",
-            DubbingUseSeparatedBgmInPlayer = false
-            ,DubbingEnableSpeakerDiarization = false,
-            DubbingEnablePerSpeakerCloning = true,
-            DubbingOpenAiCompatEndpoint = " http://localhost:17493/v1 ",
-            DubbingOpenAiCompatModel = " voice-model ",
-            DubbingOpenAiCompatApiKey = " secret ",
-            SubDubPresets =
-            [
-                new SubDubPreset
-                {
-                    Id = "custom",
-                    Name = "Custom",
-                    TranslationTargetLanguage = "vi",
-                    DubbingBackend = "GeminiTts",
-                    DubbingVolumePercent = 150
-                }
-            ]
+            FavoriteFolders = new string?[] { @"D:\Fav1", @"D:\Fav2" }
         };
 
         var clone = original.Clone();
@@ -225,17 +168,5 @@ public sealed class AppConfigTests
         clone.PlaylistRepeatMode.Should().Be(2);
         clone.PlaylistGroupByFolder.Should().BeTrue();
         clone.DialogueNormalize.Should().BeTrue();
-        clone.DubbingEnableVocalSeparation.Should().BeFalse();
-        clone.DubbingVocalSeparatorPath.Should().Be(@" C:\tools\UVR_CLI.exe ");
-        clone.DubbingUseSeparatedBgmInPlayer.Should().BeFalse();
-        clone.DubbingEnableSpeakerDiarization.Should().BeFalse();
-        clone.DubbingEnablePerSpeakerCloning.Should().BeTrue();
-        clone.DubbingOpenAiCompatEndpoint.Should().Be(" http://localhost:17493/v1 ");
-        clone.DubbingOpenAiCompatModel.Should().Be(" voice-model ");
-        clone.DubbingOpenAiCompatApiKey.Should().Be(" secret ");
-        clone.SubDubPresets.Should().HaveCount(1);
-        clone.SubDubPresets[0].Should().NotBeSameAs(original.SubDubPresets[0]);
-        clone.SubDubPresets[0].DubbingVolumePercent = 25;
-        original.SubDubPresets[0].DubbingVolumePercent.Should().Be(150);
     }
 }

@@ -12,7 +12,6 @@ using Lumen2.App.Services;
 using Lumen2.Core.Models;
 using Lumen2.Services;
 using Lumen2.Translation;
-using Lumen2.Playback;
 using Microsoft.Win32;
 
 namespace Lumen2.App.ViewModels;
@@ -22,45 +21,9 @@ namespace Lumen2.App.ViewModels;
 /// <param name="TimeLabel">Formatted timestamp string (<c>mm:ss</c> or <c>h:mm:ss</c>).</param>
 /// <param name="Text">Translated subtitle text in the active output language.</param>
 /// <param name="SourceText">Optional Stage-1 original or pivot line when bilingual Stage-2 translation runs.</param>
-public sealed record LiveTranscriptEntry(
-    TimeSpan Start,
-    TimeSpan End,
-    string TimeLabel,
-    string Text,
-    string? SourceText = null,
-    CueDubStatus DubStatus = CueDubStatus.Pending,
-    string? SpeakerId = null)
+public sealed record LiveTranscriptEntry(TimeSpan Start, TimeSpan End, string TimeLabel, string Text, string? SourceText = null)
 {
     public bool IsActive { get; init; }
-    public string DubStatusGlyph => DubStatus switch
-    {
-        CueDubStatus.Playing => "▶", CueDubStatus.Ready => "●", CueDubStatus.Synthesizing => "◐",
-        CueDubStatus.Played => "✓", CueDubStatus.Failed => "✕", CueDubStatus.Skipped => "–", _ => "○",
-    };
-    public string DubStatusColorHex => DubStatus switch
-    {
-        CueDubStatus.Playing => "#FF38BDF8", CueDubStatus.Ready => "#FF22C55E", CueDubStatus.Synthesizing => "#FFF59E0B",
-        CueDubStatus.Played => "#FF86EFAC", CueDubStatus.Failed => "#FFEF4444", CueDubStatus.Skipped => "#FF94A3B8", _ => "#FF64748B",
-    };
-    public string DubStatusTooltip => DubStatus switch
-    {
-        CueDubStatus.Playing => "Currently speaking dub", CueDubStatus.Ready => "Dub ready — click to seek & hear",
-        CueDubStatus.Synthesizing => "Synthesizing dub audio…", CueDubStatus.Played => "Dub ready (already played)",
-        CueDubStatus.Failed => "Dub synthesis failed — click to retry", CueDubStatus.Skipped => "Skipped to catch up — click to hear",
-        _ => "Queued for dubbing — click to prioritize",
-    };
-    public string SpeakerBadgeLabel
-    {
-        get
-        {
-            if (string.IsNullOrWhiteSpace(SpeakerId)) return string.Empty;
-            string value = SpeakerId.Trim();
-            if (value.StartsWith("spk", StringComparison.OrdinalIgnoreCase) && int.TryParse(value[3..], out int index)) return $"S{index + 1}";
-            return value.StartsWith("S", StringComparison.OrdinalIgnoreCase) && int.TryParse(value[1..], out _)
-                ? value.ToUpperInvariant() : string.Empty;
-        }
-    }
-    public bool HasSpeakerBadge => !string.IsNullOrEmpty(SpeakerBadgeLabel);
 }
 
 /// <summary>Top-level application coordinator linking folder browsing, playlist, libmpv playback, and live ZH-to-EN translation.</summary>
@@ -78,7 +41,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private readonly PerformanceLogService _perfLog;
     private readonly ILiveTranslationSessionFactory _translationFactory;
     private readonly ISubtitleOverlayTarget _overlayTarget;
-    private readonly ISubtitleOverlayTarget _translationOverlayTarget;
     private readonly Func<string?> _folderPicker;
     private readonly Func<IReadOnlyList<string>> _filePicker;
     private readonly Action<Action>? _uiDispatch;
@@ -91,18 +53,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private CancellationTokenSource? _previewCts;
     private CancellationTokenSource? _playItemCts;
     private CancellationTokenSource? _translationStartCts;
-    private CancellationTokenSource? _dubbingPreflightCts;
-    private CancellationTokenSource? _dubPreprocessCts;
-    private readonly DubPackStore _dubPackStore = new();
-    private long? _externalBgmTrackId;
-    private long? _originalAidBeforeBgmSwap;
-    private int? _originalStreamBeforeBgmSwap;
-    private string? _externalBgmMediaPath;
-    private string? _externalBgmStemPath;
-    private bool _mediaLoadedForBgm;
-    private bool _isPreprocessingDub;
-    private double _dubPreprocessProgressPercent;
-    private string _dubPreprocessStatusText = string.Empty;
     private readonly SemaphoreSlim _translationLifecycleGate = new(1, 1);
     private ILiveTranslationSession? _translationSession;
     private Task? _activePlayTask;
@@ -131,20 +81,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     private bool _isMiniPlayer;
     private bool _isScanning;
     private bool _isLiveTranslationEnabled;
-    private bool _isLiveDubbingEnabled;
-    private LiveDubbingCoordinator? _dubbingCoordinator;
-    private IDubbingTtsProvider? _dubbingProvider;
-    private IDubAudioPlayer? _dubAudioPlayer;
-    private DubbingClipCache? _dubClipCache;
-    private string _activeDubbingBackend = string.Empty;
-    private string? _dubbingFallbackNote;
-    private bool _vocalSeparatorAvailable;
-    private bool _acousticDiarizerAvailable;
-    private AppConfig? _lastPipelineConfig;
-    private string _dubbingBadgeText = "Off";
-    private string _dubbingBadgeTooltip = "Live dubbing is off.";
-    private readonly Dictionary<string, AudioPreflightProfile> _audioPreflightCache = new(StringComparer.OrdinalIgnoreCase);
-    private AudioPreflightProfile? _activeAudioPreflight;
     private string _liveTranslationStatusText = "Off";
     private string? _liveTranslationErrorTooltip;
     private string? _liveTranslationStatsTooltip;
@@ -219,24 +155,12 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         _perfLog = perfLog;
         _translationFactory = translationFactory;
         _overlayTarget = overlayTargetOverride ?? playback.Engine;
-        _translationOverlayTarget = new DubbingAwareOverlayTarget(_overlayTarget, () =>
-        {
-            var cfg = _configService.GetSnapshot();
-            return cfg.DubbingEnabled && string.Equals(cfg.DubbingOutputMode, "DubbingOnly", StringComparison.OrdinalIgnoreCase);
-        });
         _folderPicker = folderPickerOverride ?? DefaultOpenFolderDialog;
         _filePicker = filePickerOverride ?? DefaultOpenFileDialog;
         _uiDispatch = uiDispatch;
-        PipelineLog = new PipelineEventLog(secretProvider: () =>
-        {
-            var snapshot = _configService.GetSnapshot();
-            return new[] { snapshot.TranslationLlmKey, snapshot.DubbingOpenAiCompatApiKey };
-        });
 
         WireSubViewModels();
         _configService.ConfigChanged += OnConfigChanged;
-        ApplyDubbingConfig(_configService.GetSnapshot());
-        RefreshPipelineStatus();
 
         if (_uiDispatch is null &&
             Application.Current?.Dispatcher is { HasShutdownStarted: false, HasShutdownFinished: false } appDispatcher &&
@@ -274,27 +198,9 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         ToggleFullscreenCommand = new RelayCommand(() => IsFullscreen = !IsFullscreen);
         ToggleMiniPlayerCommand = new RelayCommand(() => IsMiniPlayer = !IsMiniPlayer);
         ToggleLiveTranslationCommand = new RelayCommand(() => _ = ToggleLiveTranslationAsync());
-        ToggleLiveDubbingCommand = new RelayCommand(ToggleLiveDubbing);
-        OpenSubDubStudioCommand = new RelayCommand(() => SubDubStudioRequested?.Invoke());
-        SetDubbingDuckPresetCommand = new RelayCommand(parameter =>
-        {
-            if (int.TryParse(parameter?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int preset))
-                SetDubbingDuckLevel(preset);
-        });
-        DubToViCommand = new RelayCommand(() => _ = StartDubToViAsync());
-        PreDubNextFiveMinutesCommand = new RelayCommand(() => _ = PreDubAsync(300.0));
-        PreDubAllBufferedCommand = new RelayCommand(() => _ = PreDubAsync(null));
         ToggleTranscriptDrawerCommand = new RelayCommand(() => IsTranscriptDrawerOpen = !IsTranscriptDrawerOpen);
         CopyTranscriptCommand = new RelayCommand(CopyTranscriptToClipboard);
         ExportTranscriptCommand = new RelayCommand(ExportTranscript);
-        ExportDubbedAudioCommand = new RelayCommand(() => _ = ExportDubbedAudioAsync());
-        PreprocessFullVideoCommand = new RelayCommand(() => _ = PreprocessVideoAsync(CurrentMediaItem?.FilePath));
-        CancelPreprocessCommand = new RelayCommand(() => _dubPreprocessCts?.Cancel());
-        MuxDubbedVideoCommand = new RelayCommand(() =>
-        {
-            string name = CurrentMediaItem is null ? "dubbed" : Path.GetFileNameWithoutExtension(CurrentMediaItem.FileName);
-            RequestMuxDubbedVideo?.Invoke($"{name}.dub-{_configService.GetSnapshot().TranslationTargetLanguage}.mkv");
-        });
         LoadPlaylistCommand = new RelayCommand(() => LoadPlaylistRequested?.Invoke());
         SavePlaylistCommand = new RelayCommand(() => SavePlaylistRequested?.Invoke());
         ShowShortcutsCommand = new RelayCommand(() => ShortcutsRequested?.Invoke());
@@ -327,9 +233,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Raised when the user opens Settings.</summary>
     public event Action? SettingsRequested;
 
-    /// <summary>Raised when the user requests the non-modal Sub &amp; Dub Studio window.</summary>
-    public event Action? SubDubStudioRequested;
-
     /// <summary>Raised when the user requests the keyboard shortcuts reference dialog.</summary>
     public event Action? ShortcutsRequested;
 
@@ -345,8 +248,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Raised when the user triggers Open URL prompt.</summary>
     public event Action? OpenUrlRequested;
 
-    public event Action<string>? RequestMuxDubbedVideo;
-
     /// <summary>Raised when fullscreen mode toggles.</summary>
     public event Action<bool>? FullscreenChanged;
 
@@ -358,45 +259,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Shared ConfigService singleton exposed for window bounds persistence.</summary>
     public ConfigService ConfigService => _configService;
-
-    public PipelineEventLog PipelineLog { get; }
-
-    public PipelineStatusSnapshot PipelineStatus { get; private set; } = new(
-        new PipelineCardStatus("input", "Input", PipelineCardHealth.Off, "Off", "Disabled"),
-        new PipelineCardStatus("translator", "Translator", PipelineCardHealth.Off, "Off", "Disabled"),
-        new PipelineCardStatus("dub-tts", "Dub TTS", PipelineCardHealth.Off, "Off", "Disabled"),
-        new PipelineCardStatus("studio-addons", "Studio Add-ons", PipelineCardHealth.Off, "Off", "Disabled"),
-        new PipelineCardStatus("audio-mix", "Audio Mix", PipelineCardHealth.Off, "Off", "Disabled"),
-        DateTimeOffset.UtcNow);
-
-    public string StudioPillText => PipelineStatus.CompactSummary;
-    public PipelineCardHealth StudioPillHealth => PipelineStatus.OverallHealth;
-    public string StudioPillColorHex => HealthColor(StudioPillHealth);
-    public string DubbingFallbackNote => _dubbingFallbackNote ?? string.Empty;
-
-    public void RecordStudioEvent(string stage, string severity, string message) => PipelineLog.Add(stage, severity, message);
-
-    private static string HealthColor(PipelineCardHealth health) => health switch
-    {
-        PipelineCardHealth.Ok => "#FF22C55E",
-        PipelineCardHealth.Fallback => "#FFF59E0B",
-        PipelineCardHealth.Error => "#FFEF4444",
-        _ => "#FF64748B"
-    };
-
-    public void RefreshPipelineStatus()
-    {
-        var cfg = _configService.GetSnapshot();
-        PipelineStatus = PipelineStatusBuilder.Build(cfg, IsLiveTranslationEnabled, LiveTranslationStatusText, LiveTranslationErrorTooltip,
-            _secondaryTranslationWarning, IsLiveDubbingEnabled, _activeDubbingBackend, _dubbingFallbackNote,
-            _dubbingCoordinator?.GetDiagnosticsSnapshot() ?? default, _vocalSeparatorAvailable, _acousticDiarizerAvailable,
-            _activeAudioPreflight?.IsNearClipping == true, IsPreprocessingDub ? DubPreprocessStatusText : string.Empty);
-        OnPropertyChanged(nameof(PipelineStatus));
-        OnPropertyChanged(nameof(StudioPillText));
-        OnPropertyChanged(nameof(StudioPillHealth));
-        OnPropertyChanged(nameof(StudioPillColorHex));
-        OnPropertyChanged(nameof(DubbingFallbackNote));
-    }
 
     /// <summary>Playback state and libmpv coordinator.</summary>
     public PlaybackViewModel Playback { get; }
@@ -452,21 +314,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>Toggles real-time offline ZH-to-EN subtitle translation (shortcut: T).</summary>
     public ICommand ToggleLiveTranslationCommand { get; }
 
-    /// <summary>Toggles live translated audio dubbing.</summary>
-    public ICommand ToggleLiveDubbingCommand { get; }
-
-    /// <summary>Sets a quick original-audio ducking preset for live dubbing.</summary>
-    public ICommand SetDubbingDuckPresetCommand { get; }
-
-    /// <summary>Enables Vietnamese live dubbing and starts live translation when needed.</summary>
-    public ICommand DubToViCommand { get; }
-
-    /// <summary>Pre-synthesizes the next five minutes of buffered dubbing cues.</summary>
-    public ICommand PreDubNextFiveMinutesCommand { get; }
-
-    /// <summary>Pre-synthesizes every currently buffered dubbing cue.</summary>
-    public ICommand PreDubAllBufferedCommand { get; }
-
     /// <summary>Toggles the interactive Live Transcript drawer.</summary>
     public ICommand ToggleTranscriptDrawerCommand { get; }
 
@@ -474,31 +321,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     public ICommand CopyTranscriptCommand { get; }
 
     public ICommand ExportTranscriptCommand { get; }
-
-    /// <summary>Exports buffered translated cues as dubbed M4A or WAV audio.</summary>
-    public ICommand ExportDubbedAudioCommand { get; }
-
-    public ICommand PreprocessFullVideoCommand { get; }
-    public ICommand CancelPreprocessCommand { get; }
-    public ICommand MuxDubbedVideoCommand { get; }
-
-    public bool IsPreprocessingDub
-    {
-        get => _isPreprocessingDub;
-        private set => SetField(ref _isPreprocessingDub, value);
-    }
-
-    public double DubPreprocessProgressPercent
-    {
-        get => _dubPreprocessProgressPercent;
-        private set => SetField(ref _dubPreprocessProgressPercent, Math.Clamp(value, 0, 100));
-    }
-
-    public string DubPreprocessStatusText
-    {
-        get => _dubPreprocessStatusText;
-        private set => SetField(ref _dubPreprocessStatusText, value);
-    }
 
     /// <summary>Prompts to load a saved M3U/M3U8 playlist file.</summary>
     public ICommand LoadPlaylistCommand { get; }
@@ -511,9 +333,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
     /// <summary>Opens Settings window.</summary>
     public ICommand OpenSettingsCommand { get; }
-
-    /// <summary>Opens the shared non-modal Sub &amp; Dub Studio window.</summary>
-    public ICommand OpenSubDubStudioCommand { get; }
 
     /// <summary>Opens Media Info dialog for the active item.</summary>
     public ICommand ShowMediaInfoCommand { get; }
@@ -538,15 +357,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         get => _currentMediaItem;
         private set
         {
-            string? previousPath = _currentMediaItem?.FilePath;
             if (SetField(ref _currentMediaItem, value))
             {
-                if (!string.Equals(value?.FilePath, previousPath, StringComparison.OrdinalIgnoreCase))
-                {
-                    _dubbingPreflightCts?.Cancel();
-                    _activeAudioPreflight = value is not null && _audioPreflightCache.TryGetValue(value.FilePath, out AudioPreflightProfile? cached)
-                        ? cached : null;
-                }
                 OnPropertyChanged(nameof(WindowTitle));
                 OnPropertyChanged(nameof(IsIdleMode));
                 OnPropertyChanged(nameof(IsVideoSurfaceVisible));
@@ -742,10 +554,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     public bool IsLiveTranslationEnabled
     {
         get => _isLiveTranslationEnabled;
-        private set
-        {
-            if (SetField(ref _isLiveTranslationEnabled, value)) { OnPropertyChanged(nameof(ShowTimelineReadinessBar)); RefreshPipelineStatus(); }
-        }
+        private set => SetField(ref _isLiveTranslationEnabled, value);
     }
 
     /// <summary>Shows or hides the interactive click-to-seek Live Transcript drawer.</summary>
@@ -824,408 +633,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     /// <summary>True when live translation can be toggled for the active media.</summary>
     public bool CanToggleLiveTranslation =>
         CurrentMediaItem is not null && !CurrentMediaItem.IsImage && !CurrentMediaItem.IsDocument;
-
-    /// <summary>True when live translated audio dubbing is enabled.</summary>
-    public bool IsLiveDubbingEnabled
-    {
-        get => _isLiveDubbingEnabled;
-        private set
-        {
-            if (SetField(ref _isLiveDubbingEnabled, value)) { OnPropertyChanged(nameof(ShowTimelineReadinessBar)); RefreshPipelineStatus(); }
-        }
-    }
-
-    public IReadOnlyList<CueReadinessSpan> DubReadinessSpans { get; private set; } = [];
-    public double TranslationBufferedStartSeconds { get; private set; }
-    public double TranslationBufferedEndSeconds { get; private set; }
-    public string DubReadinessSummaryText { get; private set; } = "Dub readiness unavailable";
-    public bool ShowTimelineReadinessBar => IsLiveTranslationEnabled || IsLiveDubbingEnabled;
-
-    /// <summary>Configured live dubbing volume in the range [0..200].</summary>
-    public int DubbingVolumePercent
-    {
-        get => _configService.GetSnapshot().DubbingVolumePercent;
-        set => SetDubbingVolumePercent(value);
-    }
-
-    /// <summary>Configured original-audio ducking level in the range [0..100].</summary>
-    public int DubbingDuckLevelPercent
-    {
-        get => _configService.GetSnapshot().DubbingDuckLevelPercent;
-        set => SetDubbingDuckLevel(value);
-    }
-
-    /// <summary>Compact live dubbing diagnostics badge text.</summary>
-    public string DubbingBadgeText
-    {
-        get => _dubbingBadgeText;
-        private set => SetField(ref _dubbingBadgeText, value);
-    }
-
-    /// <summary>Detailed live dubbing diagnostics tooltip.</summary>
-    public string DubbingBadgeTooltip
-    {
-        get => _dubbingBadgeTooltip;
-        private set => SetField(ref _dubbingBadgeTooltip, value);
-    }
-
-    /// <summary>Formats the compact diagnostics badge.</summary>
-    public static string FormatDubbingBadgeText(DubbingDiagnosticsSnapshot snapshot)
-    {
-        if (snapshot.IsCircuitOpen) return "Dub: Cooldown";
-        if (snapshot.ErrorCount > 0 && string.Equals(snapshot.State, "Error", StringComparison.OrdinalIgnoreCase)) return "Dub: Error";
-        if (string.Equals(snapshot.State, "Playing", StringComparison.OrdinalIgnoreCase)) return "Dub: Playing";
-        if (snapshot.PendingSynthesisCount > 0 || string.Equals(snapshot.State, "Synthesizing", StringComparison.OrdinalIgnoreCase))
-            return $"Dub: Synth {snapshot.PendingSynthesisCount}";
-        if (string.Equals(snapshot.State, "CacheHit", StringComparison.OrdinalIgnoreCase)) return "Dub: Cache";
-        if (snapshot.ReadyCueCount > 0) return "Dub: Ready";
-        return "Off";
-    }
-
-    /// <summary>Formats the detailed diagnostics tooltip, including cache and preflight information.</summary>
-    internal static string FormatDubbingBadgeTooltip(DubbingDiagnosticsSnapshot snapshot, DubbingClipCache? cache, AudioPreflightProfile? preflight)
-    {
-        string circuit = snapshot.IsCircuitOpen ? "Open" : "Closed";
-        string loudness = preflight is null
-            ? "Preflight: pending"
-            : $"Preflight: Mean {preflight.MeanVolumeDb.ToString("F1", CultureInfo.InvariantCulture)} dB / Peak {preflight.MaxVolumeDb.ToString("F1", CultureInfo.InvariantCulture)} dBFS (headroom -3 dB)";
-        string cacheText = cache is null
-            ? "Cache: unavailable"
-            : $"Cache: {snapshot.CacheHits} hits / {snapshot.CacheMisses} misses / {(cache.TotalBytes / (1024d * 1024d)).ToString("F1", CultureInfo.InvariantCulture)} MB / {cache.EvictionCount} evictions";
-        return string.Join(Environment.NewLine,
-            $"Backend: {snapshot.BackendName}",
-            $"State: {snapshot.State}",
-            $"Pending: {snapshot.PendingSynthesisCount}  Ready: {snapshot.ReadyCueCount}  Played: {snapshot.PlayedCueCount}",
-            cacheText,
-            $"Errors: {snapshot.ErrorCount}  Circuit: {circuit}",
-            $"Last error: {snapshot.LastError ?? "none"}",
-            loudness);
-    }
-
-    public void ToggleLiveDubbing()
-    {
-        bool next = !IsLiveDubbingEnabled;
-        _configService.Update(c => c.DubbingEnabled = next);
-        if (next && !IsLiveTranslationEnabled && CurrentMediaItem is { IsImage: false, IsDocument: false })
-        {
-            _stickyTranslationIntent = true;
-            _ = StartLiveTranslationForCurrentMediaAsync(TimeSpan.FromSeconds(Math.Max(0, Playback.Position)));
-        }
-        else if (!next)
-        {
-            RestoreOriginalAudioTrackIfSwapped();
-            _dubbingCoordinator?.Stop();
-        }
-        ShowOsd(next ? "Live Dubbing: On" : "Live Dubbing: Off");
-    }
-
-    /// <summary>Sets Vietnamese dubbing atomically and starts or restarts live translation at the current position.</summary>
-    public async Task StartDubToViAsync(CancellationToken ct = default)
-    {
-        ct.ThrowIfCancellationRequested();
-        if (CurrentMediaItem is null || CurrentMediaItem.IsImage || CurrentMediaItem.IsDocument)
-        {
-            ShowOsd("Open a video to start Vietnamese dubbing");
-            return;
-        }
-
-        _configService.Update(c =>
-        {
-            c.TranslationTargetLanguage = "vi";
-            c.DubbingEnabled = true;
-            if (!string.Equals(c.DubbingOutputMode, "DubbingOnly", StringComparison.OrdinalIgnoreCase))
-                c.DubbingOutputMode = "DubbingAndSubtitles";
-            if (string.IsNullOrWhiteSpace(c.DubbingVoiceId) || !c.DubbingVoiceId.StartsWith("vi-VN-", StringComparison.OrdinalIgnoreCase))
-                c.DubbingVoiceId = "vi-VN-NamMinhNeural";
-        });
-
-        var cfg = _configService.GetSnapshot();
-        ApplyDubbingConfig(cfg);
-        _stickyTranslationIntent = true;
-        if (_translationSession is null || !_activeTranslationTargetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase))
-        {
-            await StopTranslationSessionAsync().ConfigureAwait(true);
-            ct.ThrowIfCancellationRequested();
-            await StartLiveTranslationForCurrentMediaAsync(TimeSpan.FromSeconds(Math.Max(0, Playback.Position))).ConfigureAwait(true);
-        }
-        else
-        {
-            UpdateDubbingSettings(cfg);
-        }
-
-        ShowOsd($"Dub to VI: On ({_activeDubbingBackend})");
-    }
-
-    /// <summary>Pre-synthesizes currently buffered dubbing cues and displays a summary.</summary>
-    public async Task PreDubAsync(double? durationSeconds, CancellationToken ct = default)
-    {
-        if (_dubbingCoordinator is null || !IsDubbingAudioActive)
-        {
-            ShowOsd("Enable live dubbing first");
-            return;
-        }
-
-        var cues = _translationSession?.GetBufferedCuesSnapshot() ?? [];
-        if (cues.Count == 0)
-        {
-            ShowOsd("No buffered cues to pre-dub");
-            return;
-        }
-
-        double start = durationSeconds is null ? 0.0 : Math.Max(0.0, Playback.Position);
-        var progress = new Progress<(int Done, int Total, string Status)>(p => StatusText = p.Total > 0 ? $"{p.Status} {p.Done}/{p.Total}" : p.Status);
-        try
-        {
-            var result = await _dubbingCoordinator.PreDubWindowAsync(start, durationSeconds, progress, ct).ConfigureAwait(true);
-            ShowOsd($"Pre-dub complete: {result.Synthesized} new, {result.Reused} cached, {result.Skipped} skipped");
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            ShowOsd("Pre-dub cancelled");
-        }
-        catch (Exception ex)
-        {
-            StatusText = $"Pre-dub failed: {ex.Message}";
-            ShowOsd("Pre-dub failed");
-        }
-    }
-
-    public async Task PreprocessVideoAsync(string? mediaPath, CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(mediaPath) || !File.Exists(mediaPath)) { ShowOsd("Open a local video first"); return; }
-        _dubPreprocessCts?.Cancel();
-        _dubPreprocessCts?.Dispose();
-        _dubPreprocessCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        CancellationToken token = _dubPreprocessCts.Token;
-        IsPreprocessingDub = true;
-        DubPreprocessProgressPercent = 0;
-        RecordStudioEvent("PreProcess", "info", "Pre-process started");
-        RefreshPipelineStatus();
-        IDubbingTtsProvider? provider = null;
-        bool ownsProvider = _dubbingProvider is null;
-        try
-        {
-            var cfg = _configService.GetSnapshot();
-            provider = _dubbingProvider ?? CreateDubbingProvider(cfg, out _);
-            TimeSpan duration = TimeSpan.Zero;
-                if (CurrentMediaItem is not null && string.Equals(CurrentMediaItem.FilePath, mediaPath, StringComparison.OrdinalIgnoreCase) && Playback.Duration > 0)
-                    duration = TimeSpan.FromSeconds(Playback.Duration);
-                if (duration <= TimeSpan.Zero)
-                {
-                    PlaylistItem? match = Playlist.Model.Items.FirstOrDefault(x => string.Equals(x.FilePath, mediaPath, StringComparison.OrdinalIgnoreCase) && x.Duration > 0);
-                    if (match is not null) duration = TimeSpan.FromSeconds(match.Duration!.Value);
-                }
-                if (duration <= TimeSpan.Zero) duration = await VideoDubPreprocessor.ProbeDurationAsync(mediaPath, token).ConfigureAwait(false);
-                if (duration <= TimeSpan.Zero) { UiDispatcher.Post(_uiDispatch, () => ShowOsd("Unable to determine video duration")); return; }
-            await PreprocessVideoCoreAsync(mediaPath, duration, cfg, provider, token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { RecordStudioEvent("PreProcess", "info", "Pre-process cancelled"); UiDispatcher.Post(_uiDispatch, () => ShowOsd("Dub preprocessing cancelled")); }
-        catch (Exception ex) { UiDispatcher.Post(_uiDispatch, () => { DubPreprocessStatusText = $"Preprocessing failed: {ex.Message}"; ShowOsd("Dub preprocessing failed"); }); }
-        finally
-        {
-            if (ownsProvider && provider is not null) await provider.DisposeAsync().ConfigureAwait(false);
-            RecordStudioEvent("PreProcess", "info", "Pre-process complete");
-            UiDispatcher.Post(_uiDispatch, () => { IsPreprocessingDub = false; RefreshPipelineStatus(); });
-        }
-    }
-
-    private async Task PreprocessVideoCoreAsync(string mediaPath, TimeSpan duration, AppConfig cfg, IDubbingTtsProvider provider, CancellationToken token)
-    {
-        IOcrChunkExtractor? ocr = null;
-        WhisperChineseTranslator? whisper = null;
-        ITextTranslator? translator = null;
-        try
-        {
-            string sourceLanguage = TranslationLanguages.NormalizeSourceLanguage(cfg.TranslationSourceLanguage);
-            string targetLanguage = TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage);
-            IReadOnlyList<TranslatedCue> buffered = _translationSession?.GetBufferedCuesSnapshot() ?? [];
-            bool useOcr = cfg.TranslationInputMode == TranslationInputMode.BurnedSubtitleOcr;
-            if (useOcr)
-            {
-                try { ocr = HardsubOcrTranslator.FromModelManager(new OcrModelManager(), sourceLanguage); }
-                catch (Exception ex) when (ex is FileNotFoundException or InvalidOperationException)
-                { ocr = null; }
-            }
-            else
-            {
-                var models = new WhisperModelManager();
-                if (models.ResolveAvailableModelPath(cfg.TranslationModel) is { } modelPath)
-                {
-                    string? vadPath = models.IsVadModelInstalled() ? models.GetVadModelPath() : null;
-                    whisper = new WhisperChineseTranslator(modelPath, vadPath, cfg.TranslationUseVulkan,
-                        glossaryPrompt: cfg.TranslationGlossaryPrompt, sourceLanguage: sourceLanguage,
-                        translateToEnglish: false, normalizeQuietSpeech: cfg.TranslationEnhancedAudio);
-                }
-            }
-            bool sameMedia = CurrentMediaItem is not null && string.Equals(CurrentMediaItem.FilePath, mediaPath, StringComparison.OrdinalIgnoreCase);
-            if (ocr is null && whisper is null && (!sameMedia || buffered.Count == 0))
-            { UiDispatcher.Post(_uiDispatch, () => ShowOsd("Install Whisper or OCR models in Sub & Dub Studio (or buffer cues first) to pre-process this video")); return; }
-            if ((ocr is not null || whisper is not null) && !string.Equals(sourceLanguage, targetLanguage, StringComparison.OrdinalIgnoreCase))
-                translator = WhisperLiveTranslationSessionFactory.CreateSecondaryTranslator(cfg);
-            var progress = new Progress<VideoDubPreprocessProgress>(p =>
-            {
-                UiDispatcher.Post(_uiDispatch, () => { double stages = Math.Max(1, p.StageCount); DubPreprocessProgressPercent = ((p.StageIndex - 1) + Math.Clamp(p.PercentComplete, 0, 100) / 100.0) / stages * 100.0; DubPreprocessStatusText = p.StatusText; StatusText = p.StatusText; });
-            });
-            var options = new VideoDubPreprocessOptions(mediaPath, duration, sourceLanguage, targetLanguage, cfg.DubbingBackend, string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId, string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath, cfg.TranslationGlossaryPrompt, EnableCinemaRewrite: cfg.DubbingPreprocessCinemaRewrite, AutoExtractGlossary: cfg.DubbingAutoExtractGlossary, EnableVocalSeparation: cfg.DubbingEnableVocalSeparation, EnableSpeakerDiarization: cfg.DubbingEnableSpeakerDiarization, EnablePerSpeakerCloning: cfg.DubbingEnablePerSpeakerCloning);
-            var audioExtractor = whisper is null ? null : new FfmpegAudioExtractor();
-            var result = await new VideoDubPreprocessor().PreprocessAsync(options, async (start, length, innerCt) =>
-            {
-                if (ocr is not null) return (await ocr.ExtractCuesFromChunkAsync(mediaPath, start, length, start + length >= duration, innerCt).ConfigureAwait(false)).Cues;
-                return buffered.Where(c => c.Start < start + length && c.End > start).ToArray();
-            }, translator, provider, _dubPackStore, progress, token,
-                vocalSeparator: cfg.DubbingEnableVocalSeparation ? ExternalVocalSeparator.CreateDefault(cfg.DubbingVocalSeparatorPath) : null,
-                diarizer: cfg.DubbingEnableSpeakerDiarization ? new SpeakerDiarizationService() : null,
-                extractChunkCuesWithAudioAsync: whisper is null ? null : async (start, length, vocalsPath, innerCt) =>
-                {
-                    float[] pcm = await audioExtractor!.ExtractPcm16kMonoAsync(vocalsPath ?? mediaPath, start, length,
-                        ffmpegStreamIndex: null, speechFilter: cfg.TranslationSpeechFilter,
-                        enhancedVoice: cfg.TranslationEnhancedAudio, innerCt).ConfigureAwait(false);
-                    return await whisper.TranslateChunkAsync(pcm, start, innerCt).ConfigureAwait(false);
-                }).ConfigureAwait(false);
-            UiDispatcher.Post(_uiDispatch, () => { if (sameMedia) TryHydrateDubPackForActiveMedia(); ShowOsd($"Pre-processed dub pack ready ({result.Manifest.Cues.Count} cues)"); });
-        }
-        finally
-        {
-            if (whisper is not null) await whisper.DisposeAsync().ConfigureAwait(false);
-            if (ocr is not null) await ocr.DisposeAsync().ConfigureAwait(false);
-            if (translator is not null) await translator.DisposeAsync().ConfigureAwait(false);
-        }
-    }
-
-    private void RestoreOriginalAudioTrackIfSwapped()
-    {
-        if (_externalBgmTrackId is not { } track) return;
-        long original = _originalAidBeforeBgmSwap ?? 0;
-        _externalBgmTrackId = _originalAidBeforeBgmSwap = null;
-        _originalStreamBeforeBgmSwap = null;
-        _externalBgmMediaPath = _externalBgmStemPath = null;
-        if (Playback.Engine is MpvPlaybackEngine engine)
-            engine.InnerPlayer.RemoveExternalAudioAndRestore(track, original);
-        UpdateDubbingSettings(_configService.GetSnapshot());
-    }
-
-    private void SyncInstrumentalTrack(AppConfig cfg, string mediaPath, string? stem)
-    {
-        if (!_mediaLoadedForBgm || !cfg.DubbingUseSeparatedBgmInPlayer || !IsDubbingAudioActive ||
-            stem is null || Playback.Engine is not MpvPlaybackEngine engine)
-        {
-            RestoreOriginalAudioTrackIfSwapped();
-            return;
-        }
-        var player = engine.InnerPlayer;
-        if (_externalBgmTrackId.HasValue && _externalBgmMediaPath == mediaPath && _externalBgmStemPath == stem) return;
-        RestoreOriginalAudioTrackIfSwapped();
-        long original = player.GetCurrentAudioTrackId();
-        int? stream = Playback.GetActiveAudioStreamIndex();
-        if (!player.TryAddAndSelectExternalAudioTrack(stem, out long track)) return;
-        _originalAidBeforeBgmSwap = original;
-        _originalStreamBeforeBgmSwap = stream;
-        _externalBgmTrackId = track;
-        _externalBgmMediaPath = mediaPath;
-        _externalBgmStemPath = stem;
-        UpdateDubbingSettings(cfg);
-    }
-
-    public void TryHydrateDubPackForActiveMedia()
-    {
-        if (_dubbingCoordinator is null || CurrentMediaItem is not { IsImage: false, IsDocument: false } item || !File.Exists(item.FilePath)) return;
-        var cfg = _configService.GetSnapshot();
-        string backend = _activeDubbingBackend.Length == 0 ? cfg.DubbingBackend : _activeDubbingBackend;
-        string targetLang = TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage);
-        string dir = _dubPackStore.GetPackDirectory(item.FilePath, targetLang, backend, cfg.DubbingVoiceId);
-        if (!_dubPackStore.TryLoadManifest(dir, out DubPackManifest? manifest) || manifest is null)
-        {
-            RestoreOriginalAudioTrackIfSwapped();
-            return;
-        }
-        var loaded = _dubPackStore.LoadReadyClips(dir, manifest);
-        if (loaded.ReadyClips.Count == 0)
-        {
-            RestoreOriginalAudioTrackIfSwapped();
-            return;
-        }
-        LiveTranscriptCues.ReplaceAll(loaded.Cues.Select(c => new LiveTranscriptEntry(c.Start, c.End, DisplayFormatHelper.FormatDuration(c.Start.TotalSeconds), c.EnglishText, c.SourceText)).ToArray());
-        TranslationBufferedStartSeconds = 0; TranslationBufferedEndSeconds = manifest.DurationSeconds;
-        OnPropertyChanged(nameof(TranslationBufferedStartSeconds)); OnPropertyChanged(nameof(TranslationBufferedEndSeconds));
-        int ready = _dubbingCoordinator.HydrateFromPack(loaded.Cues, loaded.ReadyClips);
-        SyncInstrumentalTrack(cfg, item.FilePath, ready > 0 ? _dubPackStore.ResolveStemPaths(dir, manifest).InstrumentalPath : null);
-        ShowOsd($"Loaded pre-processed dub pack ({ready} cues ready)");
-    }
-
-    public async Task MuxDubbedVideoToFileAsync(string outputPath, CancellationToken ct = default)
-    {
-        var cfg = _configService.GetSnapshot();
-        if (CurrentMediaItem is not { IsImage: false, IsDocument: false } item) { ShowOsd("Open a video first"); return; }
-
-        IDubbingTtsProvider? temporaryProvider = null;
-        try
-        {
-            IDubbingTtsProvider provider;
-            if (_dubbingProvider is not null)
-                provider = _dubbingProvider;
-            else
-            {
-                provider = temporaryProvider = CreateDubbingProvider(cfg, out var fallbackNote);
-                if (!string.IsNullOrWhiteSpace(fallbackNote)) StatusText = fallbackNote;
-            }
-
-            var cache = _dubClipCache ?? new DubbingClipCache();
-            string targetLanguage = TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage);
-            string backend = _activeDubbingBackend.Length == 0 ? cfg.DubbingBackend : _activeDubbingBackend;
-            string? voiceId = string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId;
-            string? referenceAudioPath = string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath;
-            IReadOnlyList<TranslatedCue>? cues = null;
-            string packDir = _dubPackStore.GetPackDirectory(item.FilePath, targetLanguage, backend, voiceId);
-            string? instrumentalPath = null;
-            if (_dubPackStore.TryLoadManifest(packDir, out DubPackManifest? manifest) && manifest is { Cues.Count: > 0 })
-            {
-                instrumentalPath = _dubPackStore.ResolveStemPaths(packDir, manifest).InstrumentalPath;
-                var loaded = _dubPackStore.LoadReadyClips(packDir, manifest);
-                cues = loaded.Cues;
-                var voices = manifest.SpeakerVoiceMap is { Count: > 0 } ? manifest.SpeakerVoiceMap
-                    : VoiceCatalog.BuildSpeakerVoiceMap(loaded.Cues, provider.BackendName, targetLanguage, voiceId);
-                foreach (TranslatedCue cue in loaded.Cues)
-                {
-                    if (!loaded.ReadyClips.TryGetValue(LiveDubbingCoordinator.ComputeCueKey(cue, targetLanguage), out var ready)) continue;
-                    string speechText = targetLanguage.StartsWith("vi", StringComparison.OrdinalIgnoreCase)
-                        ? VietnameseSpeechNormalizer.NormalizeForSpeech(cue.EnglishText) : cue.EnglishText;
-                    string resolvedVoice = cue.SpeakerId is not null && voices.TryGetValue(cue.SpeakerId, out string? mapped)
-                        ? mapped : VoiceCatalog.ResolveVoiceId(targetLanguage, voiceId);
-                    string key = DubbingClipCache.ComputeKey(provider.BackendName, resolvedVoice, targetLanguage, speechText, 1.0, referenceAudioPath);
-                    cache.Register(key, ready.AudioPath);
-                }
-            }
-
-            IReadOnlyList<TranslatedCue> buffered = _translationSession?.GetBufferedCuesSnapshot() ?? [];
-            IReadOnlyList<TranslatedCue> live = LiveTranscriptCues.Select(c => new TranslatedCue(c.Start, c.End, c.Text, c.SourceText)).ToArray();
-            cues ??= buffered.Count >= live.Count ? buffered : live;
-            if (cues.Count == 0) { ShowOsd("No translated cues available"); return; }
-
-            double durationSeconds = Playback.Duration;
-            string? partialNote = null;
-            if (durationSeconds > 30 && cues.Max(c => c.End.TotalSeconds) < durationSeconds * 0.8)
-            {
-                string end = TimeSpan.FromSeconds(Math.Max(0, cues.Max(c => c.End.TotalSeconds))).ToString(@"mm\:ss", CultureInfo.InvariantCulture);
-                partialNote = $"Saving partial dub (00:00–{end} of full video); run Pre-process first for full-video dub";
-                StatusText = partialNote;
-            }
-
-            var options = new DubbedAudioExportOptions(targetLanguage, voiceId, cfg.DubbingMaxSpeed, 1.0, referenceAudioPath, TotalDuration: durationSeconds > 0 ? TimeSpan.FromSeconds(durationSeconds) : null, SpeakerVoiceMap: manifest?.SpeakerVoiceMap);
-            await new VideoDubPreprocessor().MuxDubbedVideoAsync(item.FilePath, cues, provider, cache, options, outputPath, new Progress<(int Done, int Total, string Status)>(p => StatusText = p.Status), ct, instrumentalPath).ConfigureAwait(true);
-            if (partialNote is not null) StatusText = partialNote;
-            ShowOsd("Dubbed video saved");
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException) { ShowOsd($"Video remux failed: {ex.Message}"); }
-        finally
-        {
-            if (temporaryProvider is not null) await temporaryProvider.DisposeAsync().ConfigureAwait(true);
-        }
-    }
-
-    public void SetDubbingOutputMode(string mode) => _configService.Update(c => c.DubbingOutputMode = mode);
-    public void SetDubbingDuckLevel(int percent) => _configService.Update(c => c.DubbingDuckLevelPercent = Math.Clamp(percent, 0, 100));
-    public void SetDubbingVoiceId(string voiceId) => _configService.Update(c => c.DubbingVoiceId = voiceId ?? string.Empty);
-    public void SetDubbingVolumePercent(int percent) => _configService.Update(c => c.DubbingVolumePercent = Math.Clamp(percent, 0, 200));
 
     /// <summary>Shows a brief HUD overlay banner.</summary>
     public void ShowOsd(string message)
@@ -1575,15 +982,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         await SaveActivePlaybackPositionAsync().ConfigureAwait(true);
         await StopTranslationSessionAsync().ConfigureAwait(true);
-        _dubbingCoordinator?.ResetForNewMedia();
-        DubReadinessSpans = [];
-        TranslationBufferedStartSeconds = 0;
-        TranslationBufferedEndSeconds = 0;
-        DubReadinessSummaryText = "Dub readiness unavailable";
-        OnPropertyChanged(nameof(DubReadinessSpans));
-        OnPropertyChanged(nameof(TranslationBufferedStartSeconds));
-        OnPropertyChanged(nameof(TranslationBufferedEndSeconds));
-        OnPropertyChanged(nameof(DubReadinessSummaryText));
 
         if (itemCt.IsCancellationRequested ||
             requestGeneration != Volatile.Read(ref _playRequestGeneration) ||
@@ -1592,8 +990,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return;
         }
 
-        _mediaLoadedForBgm = false;
-        RestoreOriginalAudioTrackIfSwapped();
         _pendingResumePositionSeconds = null;
         IsThumbnailGridVisible = false;
 
@@ -1770,8 +1166,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         await SaveActivePlaybackPositionAsync().ConfigureAwait(true);
         await StopTranslationSessionAsync().ConfigureAwait(true);
 
-        _mediaLoadedForBgm = false;
-        RestoreOriginalAudioTrackIfSwapped();
         Playback.Stop();
         ClearOverlaySafely();
 
@@ -1837,7 +1231,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         var cfg = _configService.GetSnapshot();
         var targetItem = CurrentMediaItem;
-        var audioStreamIndex = _externalBgmTrackId.HasValue ? _originalStreamBeforeBgmSwap : Playback.GetActiveAudioStreamIndex();
+        var audioStreamIndex = Playback.GetActiveAudioStreamIndex();
         var playbackSpeed = Playback.Speed;
 
         IsLiveTranslationEnabled = true;
@@ -2051,7 +1445,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         var session = _translationSession;
         _translationSession = null;
         IsLiveTranslationEnabled = false;
-        ClearDubReadiness();
         if (!preserveErrorState)
         {
             _secondaryTranslationWarning = null;
@@ -2203,11 +1596,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
 
         Playback.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName == nameof(PlaybackViewModel.HasActiveMedia) && !Playback.HasActiveMedia)
-            {
-                _mediaLoadedForBgm = false;
-                RestoreOriginalAudioTrackIfSwapped();
-            }
             if (e.PropertyName == nameof(PlaybackViewModel.Duration))
             {
                 SyncActiveDurationMetadata();
@@ -2218,18 +1606,11 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             {
                 _translationSession.UpdateOptions(BuildLiveTranslationOptions(_configService.GetSnapshot()));
             }
-
-            if (e.PropertyName == nameof(PlaybackViewModel.Speed))
-                UpdateDubbingSettings(_configService.GetSnapshot());
-            else if (e.PropertyName == nameof(PlaybackViewModel.IsPaused))
-                _dubbingCoordinator?.OnPauseChanged(Playback.IsPaused);
-            else if (e.PropertyName == nameof(PlaybackViewModel.IsMuted))
-                _dubbingCoordinator?.OnMuteChanged(Playback.IsMuted);
         };
 
         Playback.AudioTrackChanged += aid =>
         {
-            if (_externalBgmTrackId == aid && _externalBgmTrackId.HasValue) return;
+            _ = aid;
             if (IsLiveTranslationEnabled &&
                 CurrentMediaItem is { IsImage: false, IsDocument: false } &&
                 _translationSession is not null &&
@@ -2273,27 +1654,15 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         Playback.PositionObserved += pos =>
         {
             _translationSession?.OnPositionChanged(TimeSpan.FromSeconds(pos));
-            if (IsDubbingAudioActive && CurrentMediaItem is { IsImage: false, IsDocument: false })
-                _dubbingCoordinator?.OnPositionChanged(pos);
         };
 
         Playback.SeekCompleted += pos =>
         {
             _translationSession?.OnSeeked(TimeSpan.FromSeconds(pos));
-            if (IsDubbingAudioActive)
-                _dubbingCoordinator?.OnSeeked(pos);
         };
 
         Playback.MediaLoaded += () =>
         {
-            _mediaLoadedForBgm = true;
-            if (IsLiveDubbingEnabled && CurrentMediaItem is { IsImage: false, IsDocument: false })
-            {
-                EnsureDubbingCoordinator(_configService.GetSnapshot());
-                UpdateDubbingSettings(_configService.GetSnapshot());
-                _dubbingCoordinator?.OnPauseChanged(Playback.IsPaused);
-            }
-
             TimeSpan? resumedPosition = null;
             if (_pendingResumePositionSeconds is { } resumePos && resumePos > 3.0)
             {
@@ -2324,7 +1693,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
                 var startPosition = resumedPosition ?? TimeSpan.FromSeconds(Math.Max(0, Playback.Position));
                 _ = StartLiveTranslationForCurrentMediaAsync(startPosition);
             }
-            if (IsDubbingAudioActive) TryHydrateDubPackForActiveMedia();
         };
 
         Playback.EndOfFileReached += () => PlayNext(fromEndOfFile: true);
@@ -2796,21 +2164,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             return;
         }
 
-        if (_lastPipelineConfig is not null)
-        {
-            if (!string.Equals(_lastPipelineConfig.DubbingBackend, cfg.DubbingBackend, StringComparison.OrdinalIgnoreCase))
-                RecordStudioEvent("Config", "info", $"Dubbing backend changed to {cfg.DubbingBackend}");
-            if (_lastPipelineConfig.TranslationInputMode != cfg.TranslationInputMode)
-                RecordStudioEvent("Config", "info", $"Translation input mode changed to {cfg.TranslationInputMode}");
-        }
-        _lastPipelineConfig = cfg.Clone();
-
         OnPropertyChanged(nameof(LiveTranslationShortPair));
         OnPropertyChanged(nameof(LiveTranslationButtonLabel));
-        OnPropertyChanged(nameof(DubbingVolumePercent));
-        OnPropertyChanged(nameof(DubbingDuckLevelPercent));
-        ApplyDubbingConfig(cfg);
-        RefreshPipelineStatus();
         if (_translationSession is null)
         {
             if ((IsLiveTranslationEnabled || _stickyTranslationIntent) &&
@@ -2919,7 +2274,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         double seconds = Math.Max(0, start.TotalSeconds);
-        _dubbingCoordinator?.PrioritizeCueAt(seconds);
         Playback.SeekTo(seconds);
     }
 
@@ -2963,77 +2317,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         string content = Path.GetExtension(dialog.FileName).Equals(".ass", StringComparison.OrdinalIgnoreCase)
             ? BuildTranscriptAss() : BuildTranscriptSrt();
         File.WriteAllText(dialog.FileName, content, Encoding.UTF8);
-    }
-
-    /// <summary>Exports the currently buffered translated cues to a caller-supplied path.</summary>
-    public async Task ExportDubbedAudioToPathAsync(string outputPath, CancellationToken ct = default)
-    {
-        var cues = _translationSession?.GetBufferedCuesSnapshot()
-            ?? LiveTranscriptCues.Select(entry => new TranslatedCue(entry.Start, entry.End, entry.Text)).ToArray();
-        if (cues.Count == 0)
-        {
-            ShowOsd("No translated cues buffered yet");
-            return;
-        }
-
-        var cfg = _configService.GetSnapshot();
-        IDubbingTtsProvider? temporaryProvider = null;
-        try
-        {
-            IDubbingTtsProvider provider;
-            if (_dubbingProvider is not null)
-            {
-                provider = _dubbingProvider;
-            }
-            else
-            {
-                provider = temporaryProvider = CreateDubbingProvider(cfg, out var fallbackNote);
-                if (!string.IsNullOrWhiteSpace(fallbackNote)) StatusText = fallbackNote;
-            }
-
-            var cache = _dubClipCache ?? new DubbingClipCache();
-            var options = new DubbedAudioExportOptions(
-                TargetLanguage: TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage),
-                VoiceId: string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId,
-                MaxDubSpeed: Math.Clamp(cfg.DubbingMaxSpeed, 1.0, 2.0),
-                BaseRate: 1.0,
-                ReferenceAudioPath: string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath,
-                TotalDuration: Playback.Duration > 0 ? TimeSpan.FromSeconds(Playback.Duration) : null);
-            StatusText = "Exporting dubbed audio...";
-            var progress = new Progress<(int Done, int Total, string Status)>(p => StatusText = p.Status);
-            var result = await new DubbedAudioExporter().ExportAsync(cues, provider, cache, options, outputPath, progress, ct).ConfigureAwait(true);
-            StatusText = $"Exported dubbed audio ({result.SynthesizedCount + result.ReusedCacheCount} cues)";
-            ShowOsd(StatusText);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            StatusText = "Dubbed audio export cancelled";
-            ShowOsd(StatusText);
-        }
-        catch (Exception ex)
-        {
-            StatusText = $"Dubbed audio export failed: {ex.Message}";
-            ShowOsd("Dubbed audio export failed");
-        }
-        finally
-        {
-            if (temporaryProvider is not null)
-                await temporaryProvider.DisposeAsync().ConfigureAwait(true);
-        }
-    }
-
-    private async Task ExportDubbedAudioAsync()
-    {
-        string baseName = CurrentMediaItem is { } item
-            ? Path.GetFileNameWithoutExtension(item.FileName)
-            : "dubbed";
-        var dialog = new SaveFileDialog
-        {
-            Filter = "M4A audio (*.m4a)|*.m4a|WAV audio (*.wav)|*.wav",
-            FileName = string.IsNullOrWhiteSpace(baseName) ? "dubbed.m4a" : $"{baseName}.dub.m4a"
-        };
-        if (dialog.ShowDialog() == true)
-            await ExportDubbedAudioToPathAsync(dialog.FileName).ConfigureAwait(true);
     }
 
     private string BuildTranscriptAss()
@@ -3164,246 +2447,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
     {
         Interlocked.Exchange(ref _consecutiveTranslationErrors, 0);
         UpdateLiveTranscript(cues);
-        if (IsDubbingAudioActive)
-            _dubbingCoordinator?.UpdateCues(cues);
-    }
-
-    private void RefreshAddonAvailability(AppConfig cfg)
-    {
-        // These are file/configuration checks only; subprocess diagnostics remain background work.
-        _vocalSeparatorAvailable = ExternalVocalSeparator.CreateDefault(cfg.DubbingVocalSeparatorPath) is not null;
-        _acousticDiarizerAvailable = new SpeakerDiarizationService().IsAcousticAvailable;
-    }
-
-    private void ApplyDubbingConfig(AppConfig cfg)
-    {
-        RefreshAddonAvailability(cfg);
-        if (_dubbingCoordinator is not null &&
-            !string.Equals(_activeDubbingBackend, cfg.DubbingBackend, StringComparison.OrdinalIgnoreCase))
-        {
-            DisposeDubbingResources();
-        }
-
-        bool enabled = cfg.DubbingEnabled;
-        IsLiveDubbingEnabled = enabled;
-        if (!IsDubbingAudioActive || !cfg.DubbingUseSeparatedBgmInPlayer)
-            RestoreOriginalAudioTrackIfSwapped();
-        if (!enabled || CurrentMediaItem is not { IsImage: false, IsDocument: false } || string.Equals(cfg.DubbingOutputMode, "SubtitlesOnly", StringComparison.OrdinalIgnoreCase))
-        {
-            _dubbingCoordinator?.Stop();
-            if (enabled && string.Equals(cfg.DubbingOutputMode, "DubbingOnly", StringComparison.OrdinalIgnoreCase))
-                _overlayTarget.ClearAssOverlay(TranslationOverlayId);
-            return;
-        }
-
-        EnsureDubbingCoordinator(cfg);
-        UpdateDubbingSettings(cfg);
-        StartAudioPreflightIfNeeded();
-        if (enabled && string.Equals(cfg.DubbingOutputMode, "DubbingOnly", StringComparison.OrdinalIgnoreCase))
-            _overlayTarget.ClearAssOverlay(TranslationOverlayId);
-        if (_translationSession is not null)
-            _dubbingCoordinator?.UpdateCues(_translationSession.GetBufferedCuesSnapshot());
-        TryHydrateDubPackForActiveMedia();
-    }
-
-    private bool IsDubbingAudioActive => IsLiveDubbingEnabled &&
-        !string.Equals(_configService.GetSnapshot().DubbingOutputMode, "SubtitlesOnly", StringComparison.OrdinalIgnoreCase);
-
-    private void EnsureDubbingCoordinator(AppConfig cfg)
-    {
-        if (_dubbingCoordinator is not null) return;
-        _dubbingProvider = CreateDubbingProvider(cfg, out var fallbackNote);
-        _dubbingFallbackNote = fallbackNote;
-        if (!string.IsNullOrWhiteSpace(fallbackNote)) { StatusText = fallbackNote; RecordStudioEvent("DubTTS", "warn", fallbackNote); }
-
-        _activeDubbingBackend = _dubbingProvider.BackendName;
-        var dubAudioPlayer = new DubAudioPlayer();
-        dubAudioPlayer.Initialize();
-        _dubAudioPlayer = dubAudioPlayer;
-        _dubClipCache = new DubbingClipCache();
-        var duckTarget = _overlayTarget as IDuckingVolumeTarget ?? new PassiveDuckTarget();
-        _dubbingCoordinator = new LiveDubbingCoordinator(_dubbingProvider, _dubClipCache, _dubAudioPlayer, duckTarget);
-        _dubbingCoordinator.OnMuteChanged(Playback.IsMuted);
-        _dubbingCoordinator.DiagnosticMessage += message => StatusText = message;
-        _dubbingCoordinator.DiagnosticsChanged += OnDubbingDiagnosticsChanged;
-        RefreshPipelineStatus();
-        _dubbingCoordinator.ReadinessChanged += OnDubbingReadinessChanged;
-        StartAudioPreflightIfNeeded();
-    }
-
-    private void OnDubbingDiagnosticsChanged(DubbingDiagnosticsSnapshot snapshot)
-    {
-        UiDispatcher.Post(_uiDispatch, () =>
-        {
-            DubbingBadgeText = FormatDubbingBadgeText(snapshot);
-            DubbingBadgeTooltip = FormatDubbingBadgeTooltip(snapshot, _dubClipCache, _activeAudioPreflight);
-            if (string.Equals(snapshot.State, "Error", StringComparison.OrdinalIgnoreCase)) RecordStudioEvent("DubTTS", "error", snapshot.LastError ?? "Dubbing error");
-            RefreshPipelineStatus();
-        });
-    }
-
-    private void OnDubbingReadinessChanged(IReadOnlyList<CueReadinessSpan> spans)
-    {
-        UiDispatcher.Post(_uiDispatch, () =>
-        {
-            DubReadinessSpans = spans;
-            OnPropertyChanged(nameof(DubReadinessSpans));
-            DubReadinessSummaryText = FormatDubReadinessSummary(
-                TimeSpan.FromSeconds(TranslationBufferedStartSeconds),
-                TimeSpan.FromSeconds(TranslationBufferedEndSeconds), spans, IsLiveDubbingEnabled);
-            OnPropertyChanged(nameof(DubReadinessSummaryText));
-            RefreshTranscriptStatuses();
-        });
-    }
-
-    public static string FormatDubReadinessSummary(TimeSpan bufferedStart, TimeSpan bufferedEnd,
-        IReadOnlyList<CueReadinessSpan> spans, bool dubbingEnabled)
-    {
-        int ready = spans.Count(s => s.Status is CueDubStatus.Ready or CueDubStatus.Playing or CueDubStatus.Played);
-        int synthesizing = spans.Count(s => s.Status == CueDubStatus.Synthesizing);
-        int queued = spans.Count(s => s.Status == CueDubStatus.Pending);
-        string buffer = bufferedEnd > bufferedStart
-            ? $"{DisplayFormatHelper.FormatDuration(bufferedStart.TotalSeconds)}–{DisplayFormatHelper.FormatDuration(bufferedEnd.TotalSeconds)}"
-            : "not scanned";
-        return dubbingEnabled
-            ? $"{buffer} • {ready} ready • {synthesizing} synthesizing • {queued} queued"
-            : $"{buffer} • subtitles ready";
-    }
-
-    public string DescribeTimelineReadinessAt(double seconds) => LiveDubbingCoordinator.DescribeReadinessAt(
-        seconds, DubReadinessSpans, TimeSpan.FromSeconds(TranslationBufferedStartSeconds),
-        TimeSpan.FromSeconds(TranslationBufferedEndSeconds), IsLiveDubbingEnabled);
-
-    private CueDubStatus GetDubStatus(TimeSpan start, TimeSpan end)
-    {
-        CueReadinessSpan? span = DubReadinessSpans.FirstOrDefault(s =>
-            (s.Start == start && s.End == end) || Math.Abs((s.Start - start).TotalSeconds) <= 0.05);
-        return span?.Status ?? CueDubStatus.Pending;
-    }
-
-    private void RefreshTranscriptStatuses()
-    {
-        IReadOnlyList<LiveTranscriptEntry> current = LiveTranscriptCues.Count > 0 ? LiveTranscriptCues.ToArray() : _pendingTranscriptSnapshot;
-        if (current.Count == 0) return;
-        var updated = current.Select(entry => entry with { DubStatus = GetDubStatus(entry.Start, entry.End) }).ToArray();
-        if (current.Select(e => e.DubStatus).SequenceEqual(updated.Select(e => e.DubStatus))) return;
-        if (LiveTranscriptCues.Count > 0) LiveTranscriptCues.ReplaceAll(updated);
-        else _pendingTranscriptSnapshot = updated;
-    }
-
-    private void StartAudioPreflightIfNeeded()
-    {
-        if (!IsDubbingAudioActive || CurrentMediaItem is not { IsImage: false, IsDocument: false } item || !IsLocalMediaPath(item.FilePath)) return;
-        if (_audioPreflightCache.TryGetValue(item.FilePath, out AudioPreflightProfile? cached))
-        {
-            _activeAudioPreflight = cached;
-            UpdateDubbingSettings(_configService.GetSnapshot());
-            DubbingBadgeTooltip = FormatDubbingBadgeTooltip(_dubbingCoordinator?.GetDiagnosticsSnapshot() ?? default, _dubClipCache, cached);
-            return;
-        }
-
-        _dubbingPreflightCts?.Cancel();
-        _dubbingPreflightCts?.Dispose();
-        _dubbingPreflightCts = new CancellationTokenSource();
-        CancellationToken preflightToken = _dubbingPreflightCts.Token;
-        string path = item.FilePath;
-        double duration = Playback.Duration > 0 ? Playback.Duration : item.Duration ?? 0;
-        _ = Task.Run(async () =>
-        {
-            AudioPreflightProfile? profile = await new AudioPreflightAnalyzer().AnalyzeAsync(path, TimeSpan.FromSeconds(duration), preflightToken).ConfigureAwait(false);
-            if (profile is null || _disposed != 0) return;
-            UiDispatcher.Post(_uiDispatch, () =>
-            {
-                if (CurrentMediaItem is null || !string.Equals(CurrentMediaItem.FilePath, path, StringComparison.OrdinalIgnoreCase)) return;
-                _audioPreflightCache[path] = profile;
-                _activeAudioPreflight = profile;
-                UpdateDubbingSettings(_configService.GetSnapshot());
-                DubbingBadgeTooltip = FormatDubbingBadgeTooltip(_dubbingCoordinator?.GetDiagnosticsSnapshot() ?? default, _dubClipCache, profile);
-            });
-        }, preflightToken);
-    }
-
-    private static bool IsLocalMediaPath(string path) =>
-        !Uri.TryCreate(path, UriKind.Absolute, out Uri? uri) || uri.IsFile;
-
-    private IDubbingTtsProvider CreateDubbingProvider(AppConfig cfg, out string? fallbackNote)
-    {
-        fallbackNote = null;
-        IDubbingTtsProvider provider = cfg.DubbingBackend switch
-        {
-            "VoxCpm2Local" => new VoxCpm2CliTtsProvider(),
-            "VieNeuLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.VieNeu),
-            "ChatterboxLocal" => new LocalPythonTtsProvider(LocalPythonTtsEngine.Chatterbox),
-            "GeminiTts" => new GeminiTtsProvider(cfg.TranslationLlmKey, cfg.TranslationLlmEndpoint),
-            "OpenAiCompat" => new OpenAiCompatTtsProvider(cfg.DubbingOpenAiCompatEndpoint, cfg.DubbingOpenAiCompatModel, cfg.DubbingOpenAiCompatApiKey),
-            _ => new EdgeWsTtsProvider()
-        };
-        if (cfg.DubbingBackend == "OpenAiCompat" && provider is OpenAiCompatTtsProvider openAi && !openAi.ProbeReachable(TimeSpan.FromMilliseconds(350)))
-        {
-            provider.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            fallbackNote = $"Voicebox / OpenAI-compatible server is not reachable at {cfg.DubbingOpenAiCompatEndpoint}; falling back to EdgeWs.";
-            return new EdgeWsTtsProvider();
-        }
-        if (cfg.DubbingBackend == "ChatterboxLocal" && !LocalPythonTtsProvider.SupportsLanguage(LocalPythonTtsEngine.Chatterbox, TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage)))
-        {
-            provider.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            fallbackNote = $"ChatterboxLocal does not support '{cfg.TranslationTargetLanguage}'; falling back to EdgeWs.";
-            return new EdgeWsTtsProvider();
-        }
-        if (cfg.DubbingBackend == "GeminiTts" && provider.IsAvailable)
-            provider = new ResilientDubbingTtsProvider(provider, new EdgeWsTtsProvider(), msg => { _dubbingFallbackNote = msg; RecordStudioEvent("DubTTS", "warn", msg); StatusText = msg; RefreshPipelineStatus(); });
-        if (cfg.DubbingBackend == "VoxCpm2Local" && provider.IsAvailable)
-            fallbackNote = "VoxCPM2 loads models per cue (~2.5 GB RAM + GPU); Pre-process is recommended over live playback.";
-        if (provider.IsAvailable) return provider;
-
-        fallbackNote = provider.BackendName switch
-        {
-            "VoxCpm2Local" => "VoxCPM2 binary/weights not found; falling back to EdgeWs.",
-            "VieNeuLocal" => "VieNeu Python or reference WAV not found; falling back to EdgeWs.",
-            "ChatterboxLocal" => "Chatterbox Python or reference WAV not found; falling back to EdgeWs.",
-            "GeminiTts" => "Gemini API key not configured in Translation LLM settings; falling back to EdgeWs.",
-            "OpenAiCompat" => "OpenAI-compatible endpoint is invalid; falling back to EdgeWs.",
-            _ => null
-        };
-        provider.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        return new EdgeWsTtsProvider();
-    }
-
-    private void UpdateDubbingSettings(AppConfig cfg)
-    {
-        if (_dubbingCoordinator is null) return;
-        _dubbingCoordinator.UpdateSettings(new LiveDubbingSettings(
-            TargetLanguage: TranslationLanguages.NormalizeTargetLanguage(cfg.TranslationTargetLanguage),
-            VoiceId: string.IsNullOrWhiteSpace(cfg.DubbingVoiceId) ? null : cfg.DubbingVoiceId,
-            DuckLevel: _externalBgmTrackId.HasValue ? 0.75 : Math.Clamp(cfg.DubbingDuckLevelPercent, 0, 100) / 100.0,
-            DubVolumePercent: Math.Clamp(cfg.DubbingVolumePercent, 0, 200),
-            MaxDubSpeed: Math.Clamp(cfg.DubbingMaxSpeed, 1.0, 2.0),
-            PlaybackSpeed: Playback.Speed,
-            ReferenceAudioPath: string.IsNullOrWhiteSpace(cfg.DubbingRefAudioPath) ? null : cfg.DubbingRefAudioPath,
-            StylePrompt: string.IsNullOrWhiteSpace(cfg.DubbingStylePrompt) ? null : cfg.DubbingStylePrompt,
-            MediaCacheNamespace: CurrentMediaItem is { IsImage: false, IsDocument: false } item && IsLocalMediaPath(item.FilePath)
-                ? DubbingClipCache.ComputeVideoNamespace(item.FilePath) : null,
-            SourceAttenuationDb: _activeAudioPreflight?.IsNearClipping == true ? -3.0 : 0.0,
-            AudioProfile: cfg.DubbingAudioProfile));
-        DubbingBadgeTooltip = FormatDubbingBadgeTooltip(_dubbingCoordinator.GetDiagnosticsSnapshot(), _dubClipCache, _activeAudioPreflight);
-    }
-
-    private sealed class PassiveDuckTarget : IDuckingVolumeTarget
-    {
-        public double DuckFactor { get; private set; } = 1.0;
-        public void SetDuckFactor(double factor) => DuckFactor = factor;
-        public void ResetDuck() => DuckFactor = 1.0;
-    }
-
-    private sealed class DubbingAwareOverlayTarget(ISubtitleOverlayTarget inner, Func<bool> suppress) : ISubtitleOverlayTarget
-    {
-        public void SetAssOverlay(int overlayId, string assEventsData, int resX = 1280, int resY = 720)
-        {
-            if (suppress()) inner.ClearAssOverlay(overlayId);
-            else inner.SetAssOverlay(overlayId, assEventsData, resX, resY);
-        }
-
-        public void ClearAssOverlay(int overlayId) => inner.ClearAssOverlay(overlayId);
     }
 
     private void UpdateLiveTranscript(IReadOnlyList<TranslatedCue> cues)
@@ -3414,8 +2457,8 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
             string? sourceText = !string.IsNullOrWhiteSpace(cue.RawChineseText) &&
                                  !string.Equals(cue.RawChineseText, cue.EnglishText, StringComparison.Ordinal)
                 ? cue.RawChineseText : null;
-            return new LiveTranscriptEntry(cue.Start, cue.End, timeLabel, cue.EnglishText, sourceText, SpeakerId: cue.SpeakerId)
-            { DubStatus = GetDubStatus(cue.Start, cue.End), IsActive = Playback.Position >= cue.Start.TotalSeconds && Playback.Position < cue.End.TotalSeconds };
+            return new LiveTranscriptEntry(cue.Start, cue.End, timeLabel, cue.EnglishText, sourceText)
+            { IsActive = Playback.Position >= cue.Start.TotalSeconds && Playback.Position < cue.End.TotalSeconds };
         }).ToArray();
         if (!IsTranscriptDrawerOpen)
         {
@@ -3433,8 +2476,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         UiDispatcher.Post(_uiDispatch, () =>
         {
             _secondaryTranslationWarning = warning;
-            if (!string.IsNullOrWhiteSpace(warning)) RecordStudioEvent("Translator", "warn", warning);
-            RefreshPipelineStatus();
             OnPropertyChanged(nameof(LiveTranslationBadgeTooltip));
             if (IsLiveTranslationEnabled && _translationSession is not null)
             {
@@ -3453,12 +2494,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         {
             var startStr = DisplayFormatHelper.FormatDuration(metrics.BufferedStart.TotalSeconds);
             var endStr = DisplayFormatHelper.FormatDuration(metrics.BufferedEnd.TotalSeconds);
-            TranslationBufferedStartSeconds = metrics.BufferedStart.TotalSeconds;
-            TranslationBufferedEndSeconds = metrics.BufferedEnd.TotalSeconds;
-            OnPropertyChanged(nameof(TranslationBufferedStartSeconds));
-            OnPropertyChanged(nameof(TranslationBufferedEndSeconds));
-            DubReadinessSummaryText = FormatDubReadinessSummary(metrics.BufferedStart, metrics.BufferedEnd, DubReadinessSpans, IsLiveDubbingEnabled);
-            OnPropertyChanged(nameof(DubReadinessSummaryText));
             var runtimeLabel = _activeTranslationRuntime switch
             {
                 WhisperActiveRuntime.Vulkan => "Vulkan",
@@ -3578,7 +2613,6 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         ClearOverlaySafely();
-        DisposeDubbingResources();
         DisposeOwnedResources();
     }
 
@@ -3618,48 +2652,7 @@ public sealed class MainViewModel : ViewModelBase, IAsyncDisposable, IDisposable
         }
 
         ClearOverlaySafely();
-        DisposeDubbingResources();
         DisposeOwnedResources();
-    }
-
-    private void DisposeDubbingResources()
-    {
-        RestoreOriginalAudioTrackIfSwapped();
-        _dubbingPreflightCts?.Cancel();
-        _dubbingPreflightCts?.Dispose();
-        _dubbingPreflightCts = null;
-        _activeAudioPreflight = null;
-        try { _dubbingCoordinator?.Stop(); } catch { }
-        if (_dubbingCoordinator is not null)
-        {
-            _dubbingCoordinator.DiagnosticsChanged -= OnDubbingDiagnosticsChanged;
-            _dubbingCoordinator.ReadinessChanged -= OnDubbingReadinessChanged;
-        }
-        try { _dubbingCoordinator?.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
-        try { _dubAudioPlayer?.Dispose(); } catch { }
-        try { _dubbingProvider?.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
-        _dubbingCoordinator = null;
-        _dubAudioPlayer = null;
-        _dubbingProvider = null;
-        _dubClipCache = null;
-        _activeDubbingBackend = string.Empty;
-        _dubbingFallbackNote = null;
-        DubbingBadgeText = "Off";
-        DubbingBadgeTooltip = "Live dubbing is off.";
-        RefreshPipelineStatus();
-    }
-
-    private void ClearDubReadiness()
-    {
-        DubReadinessSpans = [];
-        TranslationBufferedStartSeconds = 0;
-        TranslationBufferedEndSeconds = 0;
-        DubReadinessSummaryText = "Dub readiness unavailable";
-        OnPropertyChanged(nameof(DubReadinessSpans));
-        OnPropertyChanged(nameof(TranslationBufferedStartSeconds));
-        OnPropertyChanged(nameof(TranslationBufferedEndSeconds));
-        OnPropertyChanged(nameof(DubReadinessSummaryText));
-        RefreshTranscriptStatuses();
     }
 
     private void ClearOverlaySafely()

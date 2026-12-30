@@ -48,12 +48,6 @@ public sealed class AppConfig
     public double FolderTreeWidth { get; set; } = 200;
     public double PlaylistWidth { get; set; } = 300;
 
-    // Sub & Dub Studio window layout
-    public double StudioWindowLeft { get; set; } = double.NaN;
-    public double StudioWindowTop { get; set; } = double.NaN;
-    public double StudioWindowWidth { get; set; } = 980;
-    public double StudioWindowHeight { get; set; } = 700;
-
     // Playlist state persistence
     public bool PlaylistShuffle { get; set; } = false;
     public int PlaylistRepeatMode { get; set; } = 1; // 0 = None, 1 = All, 2 = One
@@ -83,31 +77,6 @@ public sealed class AppConfig
     public string TranslationGlossaryPrompt { get; set; } = string.Empty;
     public bool TranslationShowBilingualOverlay { get; set; } = false;
 
-    // Live dubbing (kept as primitives so Core does not reference Translation)
-    public bool DubbingEnabled { get; set; } = false;
-    public string DubbingOutputMode { get; set; } = "DubbingAndSubtitles";
-    public string DubbingBackend { get; set; } = "EdgeWs";
-    public string DubbingVoiceId { get; set; } = string.Empty;
-    public int DubbingDuckLevelPercent { get; set; } = 15;
-    public int DubbingVolumePercent { get; set; } = 100;
-    public string DubbingAudioProfile { get; set; } = "CinemaBroadcast";
-    public double DubbingMaxSpeed { get; set; } = 1.35;
-    public string DubbingRefAudioPath { get; set; } = string.Empty;
-    public string DubbingStylePrompt { get; set; } = string.Empty;
-    public bool DubbingPreprocessCinemaRewrite { get; set; } = true;
-    public bool DubbingAutoExtractGlossary { get; set; } = true;
-    public bool DubbingEnableVocalSeparation { get; set; } = true;
-    public string DubbingVocalSeparatorPath { get; set; } = string.Empty;
-    public bool DubbingUseSeparatedBgmInPlayer { get; set; } = true;
-    public bool DubbingEnableSpeakerDiarization { get; set; } = true;
-    public bool DubbingEnablePerSpeakerCloning { get; set; } = false;
-    public string DubbingOpenAiCompatEndpoint { get; set; } = "http://127.0.0.1:17493/v1";
-    public string DubbingOpenAiCompatModel { get; set; } = "tts-1";
-    public string DubbingOpenAiCompatApiKey { get; set; } = string.Empty;
-
-    // Editable Sub & Dub Studio presets
-    public List<SubDubPreset> SubDubPresets { get; set; } = [];
-
     /// <summary>
     /// Returns a deep copy of this configuration with normalized favorite slots.
     /// </summary>
@@ -122,15 +91,6 @@ public sealed class AppConfig
 
         clone.FavoriteFolders = favoritesCopy;
         clone.RecentPlaylists = RecentPlaylists is { Count: > 0 } ? [.. RecentPlaylists] : [];
-        clone.SubDubPresets = [];
-        if (SubDubPresets is not null)
-        {
-            foreach (var preset in SubDubPresets)
-            {
-                clone.SubDubPresets.Add(preset?.Clone()!);
-            }
-        }
-
         return clone;
     }
 }
